@@ -787,6 +787,9 @@ fn filter_any_message_like_event_content(
             }
         }
 
+        // maser: `m.reaction` is suitable, so a room's preview can say who reacted to what.
+        AnyMessageLikeEventContent::Reaction(_) => filter_break(),
+
         // `m.room.encrypted`
         AnyMessageLikeEventContent::RoomEncrypted(_) => {
             // **explicitly** not suitable.
