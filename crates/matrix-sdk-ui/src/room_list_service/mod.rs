@@ -238,6 +238,7 @@ impl RoomListService {
                         DEFAULT_REQUIRED_STATE
                             .iter()
                             .map(|(state_event, value)| (state_event.clone(), (*value).to_owned()))
+                            .chain(custom_required_state())
                             .collect(),
                     )
                     .filters(Some(assign!(http::request::ListFilters::default(), {
@@ -558,6 +559,12 @@ impl RoomListService {
     }
 }
 
+/// maser: state of types ruma has no name for (so not in the consts above): MSC2545 image packs,
+/// for custom emoji.
+fn custom_required_state() -> impl Iterator<Item = (StateEventType, String)> {
+    [(StateEventType::from("im.ponies.room_emotes"), "*".to_owned())].into_iter()
+}
+
 fn room_subscription_settings() -> http::request::RoomSubscription {
     assign!(http::request::RoomSubscription::default(), {
         required_state: DEFAULT_REQUIRED_STATE.iter().map(|(state_event, value)| {
@@ -568,6 +575,7 @@ fn room_subscription_settings() -> http::request::RoomSubscription {
                 (state_event.clone(), (*value).to_owned())
             })
         )
+        .chain(custom_required_state())
         .collect(),
         timeline_limit: UInt::from(DEFAULT_ROOM_SUBSCRIPTION_TIMELINE_LIMIT),
     })
