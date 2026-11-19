@@ -514,16 +514,34 @@ async fn listen_to_updates(
 ) -> ControlFlow<()> {
     select! {
         room_event_cache_generic_update = event_cache_generic_updates_subscriber.recv() => {
-            if let Ok(RoomEventCacheGenericUpdate { room_id }) = room_event_cache_generic_update {
-                if registered_rooms.read().await.contains_key(&room_id) {
-                    let _ = latest_event_queue_sender.send(LatestEventQueueUpdate::EventCache {
-                        room_id
-                    });
+            match room_event_cache_generic_update {
+                Ok(RoomEventCacheGenericUpdate { room_id }) => {
+                    if registered_rooms.read().await.contains_key(&room_id) {
+                        let _ = latest_event_queue_sender.send(LatestEventQueueUpdate::EventCache {
+                            room_id
+                        });
+                    }
                 }
-            } else {
-                warn!("`event_cache_generic_updates` channel has been closed");
 
-                return ControlFlow::Break(());
+                // Updates were missed (a sync that touched more rooms than the
+                // channel holds, say): which rooms is not known, so every
+                // registered room is computed again. Stopping here would
+                // freeze every latest event for good.
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    warn!(missed, "`event_cache_generic_updates` lagged; recomputing all rooms");
+
+                    for room_id in registered_rooms.read().await.keys() {
+                        let _ = latest_event_queue_sender.send(LatestEventQueueUpdate::EventCache {
+                            room_id: room_id.clone()
+                        });
+                    }
+                }
+
+                Err(broadcast::error::RecvError::Closed) => {
+                    warn!("`event_cache_generic_updates` channel has been closed");
+
+                    return ControlFlow::Break(());
+                }
             }
         }
 
@@ -535,6 +553,9 @@ async fn listen_to_updates(
                         update
                     });
                 }
+            } else if let Err(broadcast::error::RecvError::Lagged(missed)) = send_queue_generic_update {
+                // (Not a reason to stop: see the event cache's above.)
+                warn!(missed, "`send_queue_generic_updates` lagged");
             } else {
                 warn!("`send_queue_generic_updates` channel has been closed");
 
@@ -564,6 +585,9 @@ async fn listen_to_updates(
                         reasons,
                     });
                 }
+            } else if let Err(broadcast::error::RecvError::Lagged(missed)) = room_info_update {
+                // (Not a reason to stop: see the event cache's above.)
+                warn!(missed, "`room_info_updates` lagged");
             } else {
                 warn!("`room_info_updates` channel has been closed");
 
@@ -929,6 +953,51 @@ mod tests {
             // A latest event computation has been triggered!
             assert!(latest_event_queue_receiver.is_empty().not());
         }
+    }
+
+    /// (maser) Missed updates are not the end: every registered room is
+    /// computed again, and the task goes on.
+    #[async_test]
+    async fn test_inputs_task_survives_a_lagging_room_event_cache() {
+        let room_id = owned_room_id!("!r0");
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let weak_room = WeakRoom::new(WeakClient::from_client(&client), room_id.clone());
+
+        let registered_rooms = RwLock::new(HashMap::new());
+        registered_rooms.write().await.insert(
+            room_id.clone(),
+            With::inner(RoomLatestEvents::new(weak_room, client.event_cache())),
+        );
+        let (room_event_cache_generic_update_sender, mut room_event_cache_generic_update_receiver) =
+            broadcast::channel(1);
+        let (_send_queue_generic_update_sender, mut send_queue_generic_update_receiver) =
+            broadcast::channel(1);
+        let (_room_info_update_sender, mut room_info_update_receiver) = broadcast::channel(1);
+        let (latest_event_queue_sender, latest_event_queue_receiver) = mpsc::unbounded_channel();
+
+        // More updates (for other rooms) than the channel holds.
+        for _ in 0..3 {
+            room_event_cache_generic_update_sender
+                .send(RoomEventCacheGenericUpdate { room_id: owned_room_id!("!other") })
+                .unwrap();
+        }
+
+        assert!(
+            listen_to_updates(
+                &registered_rooms,
+                &mut room_event_cache_generic_update_receiver,
+                &mut send_queue_generic_update_receiver,
+                &mut room_info_update_receiver,
+                &latest_event_queue_sender,
+            )
+            .await
+            .is_continue()
+        );
+
+        // The registered room is computed again.
+        assert!(latest_event_queue_receiver.is_empty().not());
     }
 
     #[async_test]
