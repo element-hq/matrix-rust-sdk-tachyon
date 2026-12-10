@@ -321,6 +321,11 @@ pub trait EventCacheStoreIntegrationTests {
     /// Test multiple things related to distinguishing a thread linked chunk
     /// from a room linked chunk.
     async fn test_thread_vs_room_linked_chunk(&self);
+
+    /// Test the photon DAG tables: events by id and time, the temporal state
+    /// table, the per-room value, and clearing.
+    #[cfg(feature = "experimental-photon")]
+    async fn test_photon_tables(&self);
 }
 
 impl EventCacheStoreIntegrationTests for DynEventCacheStore {
@@ -2806,6 +2811,146 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         );
     }
 
+    #[cfg(feature = "experimental-photon")]
+    async fn test_photon_tables(&self) {
+        use ruma::{MilliSecondsSinceUnixEpoch, owned_event_id, room_id, uint};
+
+        use super::photon::{PhotonChanges, PhotonEvent, PhotonEventRange, PhotonStateRow};
+
+        let room = room_id!("!photon:localhost");
+        let other = room_id!("!other:localhost");
+        let event = |id: &str, time: &str, state: bool, rejected: bool| PhotonEvent {
+            event_id: EventId::parse(id).unwrap(),
+            time: time.to_owned(),
+            origin_server_ts: MilliSecondsSinceUnixEpoch(uint!(1)),
+            state,
+            rejected,
+            soft_failed: false,
+            prev_events: vec![event_id!("$parent").to_owned()],
+            prev_state_events: Vec::new(),
+            auth_events: Vec::new(),
+        };
+        let row = |id: &str, start: &str, end: Option<&str>| PhotonStateRow {
+            event_type: "m.room.member".to_owned(),
+            state_key: "@alice:localhost".to_owned(),
+            event_id: EventId::parse(id).unwrap(),
+            start: start.to_owned(),
+            end: end.map(ToOwned::to_owned),
+        };
+        let ids = |events: Vec<PhotonEvent>| -> Vec<String> {
+            events.into_iter().map(|e| e.event_id.to_string()).collect()
+        };
+        let range = |after: Option<&str>, before: Option<&str>, descending, state_only, limit| {
+            PhotonEventRange {
+                after: after.map(ToOwned::to_owned),
+                before: before.map(ToOwned::to_owned),
+                descending,
+                accepted_state_only: state_only,
+                limit,
+            }
+        };
+
+        // Events, with one minted between two others.
+        let changes = PhotonChanges {
+            events: vec![
+                event("$a", "a0", true, false),
+                event("$c", "a1", false, false),
+                event("$b", "a0V", true, true),
+            ],
+            ..Default::default()
+        };
+        self.photon_save(room, changes).await.unwrap();
+        let wanted = [owned_event_id!("$b"), owned_event_id!("$x")];
+        let got = self.photon_events(room, &wanted).await.unwrap();
+        assert_eq!(got, vec![event("$b", "a0V", true, true)]);
+        assert!(self.photon_events(other, &[owned_event_id!("$a")]).await.unwrap().is_empty());
+
+        let all = self.photon_event_range(room, range(None, None, false, false, 10));
+        assert_eq!(ids(all.await.unwrap()), ["$a", "$b", "$c"]);
+        let last = self.photon_event_range(room, range(None, None, true, false, 1));
+        assert_eq!(ids(last.await.unwrap()), ["$c"]);
+        let middle = self.photon_event_range(room, range(Some("a0"), Some("a1"), false, false, 10));
+        assert_eq!(ids(middle.await.unwrap()), ["$b"]);
+        let before = self.photon_event_range(room, range(None, Some("a1"), true, false, 10));
+        assert_eq!(ids(before.await.unwrap()), ["$b", "$a"]);
+        // `$b` is rejected, `$c` isn't state.
+        let state = self.photon_event_range(room, range(None, None, false, true, 10));
+        assert_eq!(ids(state.await.unwrap()), ["$a"]);
+
+        // Replacing an event moves it if its time changed.
+        let changes =
+            PhotonChanges { events: vec![event("$b", "a2", false, false)], ..Default::default() };
+        self.photon_save(room, changes).await.unwrap();
+        let all = self.photon_event_range(room, range(None, None, false, false, 10));
+        assert_eq!(ids(all.await.unwrap()), ["$a", "$c", "$b"]);
+
+        // The temporal state table: `$1` held the slot until `a1`, then `$2`.
+        let changes = PhotonChanges {
+            state_rows: vec![row("$1", "a0", Some("a1")), row("$2", "a1", None)],
+            ..Default::default()
+        };
+        self.photon_save(room, changes).await.unwrap();
+        let at = async |time: &str| -> Vec<String> {
+            let rows = self.photon_state_at(room, time).await.unwrap();
+            rows.into_iter().map(|r| r.event_id.to_string()).collect()
+        };
+        assert!(at("0").await.is_empty());
+        assert_eq!(at("a0").await, ["$1"]);
+        assert_eq!(at("a0V").await, ["$1"]);
+        assert_eq!(at("a1").await, ["$2"]);
+        assert_eq!(at("a5").await, ["$2"]);
+        // Rows are replaced by their slot and start: close `$2`, open `$3`.
+        let changes = PhotonChanges {
+            state_rows: vec![row("$2", "a1", Some("a3")), row("$3", "a3", None)],
+            ..Default::default()
+        };
+        self.photon_save(room, changes).await.unwrap();
+        assert_eq!(at("a2").await, ["$2"]);
+        assert_eq!(at("a3").await, ["$3"]);
+        assert_eq!(self.photon_state_at(room, "a3").await.unwrap(), vec![row("$3", "a3", None)]);
+
+        // Contents saved with the records are ordinary cached events.
+        let content = make_test_event_with_event_id(room, "dag", Some(event_id!("$a")));
+        let changes = PhotonChanges { contents: vec![content], ..Default::default() };
+        self.photon_save(room, changes).await.unwrap();
+        self.save_event(room, make_test_event_with_event_id(room, "c", Some(event_id!("$c"))))
+            .await
+            .unwrap();
+        let found = self.find_event(room, event_id!("$a")).await.unwrap().unwrap();
+        check_test_event(&found, "dag");
+        let wanted = [owned_event_id!("$c"), owned_event_id!("$x"), owned_event_id!("$a")];
+        let mut found = self.photon_find_events(room, &wanted).await.unwrap();
+        found.sort_by_key(|e| e.event_id().map(|id| id.to_string()));
+        assert_eq!(found.len(), 2);
+        check_test_event(&found[0], "dag");
+        check_test_event(&found[1], "c");
+        assert!(self.photon_find_events(other, &wanted).await.unwrap().is_empty());
+
+        // The per-room value.
+        assert_eq!(self.photon_room(room).await.unwrap(), None);
+        let changes = PhotonChanges { room: Some(b"heads".to_vec()), ..Default::default() };
+        self.photon_save(room, changes).await.unwrap();
+        assert_eq!(self.photon_room(room).await.unwrap().as_deref(), Some(&b"heads"[..]));
+        assert_eq!(self.photon_room(other).await.unwrap(), None);
+
+        // Removing a room, and clearing the cache, forget it all.
+        let changes = PhotonChanges {
+            events: vec![event("$o", "a0", true, false)],
+            room: Some(b"other".to_vec()),
+            ..Default::default()
+        };
+        self.photon_save(other, changes).await.unwrap();
+        self.photon_remove_room(room).await.unwrap();
+        assert_eq!(self.photon_room(room).await.unwrap(), None);
+        assert!(self.photon_state_at(room, "a3").await.unwrap().is_empty());
+        let all = self.photon_event_range(room, range(None, None, false, false, 10));
+        assert!(all.await.unwrap().is_empty());
+        assert_eq!(self.photon_room(other).await.unwrap().as_deref(), Some(&b"other"[..]));
+        self.clear_all_events(None).await.unwrap();
+        assert_eq!(self.photon_room(other).await.unwrap(), None);
+        assert!(self.photon_events(other, &[owned_event_id!("$o")]).await.unwrap().is_empty());
+    }
+
     async fn test_save_event_updates_event_in_room_and_thread(&self) {
         let room_id = TestRoom::Default;
         let thread_root = event_id!("$thread_root");
@@ -3040,6 +3185,14 @@ macro_rules! event_cache_store_integration_tests {
             };
 
             use super::get_event_cache_store;
+
+            #[cfg(feature = "experimental-photon")]
+            #[async_test]
+            async fn test_photon_tables() {
+                let event_cache_store =
+                    get_event_cache_store().await.unwrap().into_event_cache_store();
+                event_cache_store.test_photon_tables().await;
+            }
 
             #[async_test]
             async fn test_handle_updates_and_rebuild_linked_chunk() {

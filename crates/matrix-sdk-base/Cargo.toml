@@ -34,6 +34,9 @@ experimental-send-custom-to-device = [
     "matrix-sdk-crypto?/experimental-send-custom-to-device",
 ]
 
+# Photon: client-side state resolution over Olm to-device messages.
+experimental-photon = ["e2e-encryption", "experimental-send-custom-to-device"]
+
 # Enable experimental support for encrypting state events; see
 # https://github.com/matrix-org/matrix-rust-sdk/issues/5397.
 experimental-encrypted-state-events = [

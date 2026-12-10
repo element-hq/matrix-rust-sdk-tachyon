@@ -27,6 +27,8 @@ mod controlled_memory_store;
 #[macro_use]
 pub mod integration_tests;
 mod memory_store;
+#[cfg(feature = "experimental-photon")]
+pub mod photon;
 mod traits;
 
 use matrix_sdk_common::cross_process_lock::{
@@ -195,6 +197,11 @@ pub enum EventCacheStoreError {
         /// Details why the data contained in the store was invalid.
         details: String,
     },
+
+    /// The store can't hold photon rooms.
+    #[cfg(feature = "experimental-photon")]
+    #[error("This event cache store doesn't support photon rooms")]
+    PhotonUnsupported,
 }
 
 impl EventCacheStoreError {
