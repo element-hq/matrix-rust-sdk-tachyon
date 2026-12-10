@@ -856,7 +856,7 @@ impl Photon {
     /// key is unlocked.
     async fn unwrap_snapshot_key(&self) -> Result<Option<Vec<u8>>> {
         let event_type = GlobalAccountDataEventType::from(KEY_TYPE);
-        let Some(raw) = self.client.account().fetch_account_data(event_type).await? else {
+        let Some(raw) = self.saved_get(event_type).await? else {
             return Ok(None);
         };
         let Ok(wrapped) = raw.deserialize_as_unchecked::<Wrapped>() else { return Ok(None) };
@@ -925,7 +925,7 @@ impl Photon {
             .await?;
         let Some(ours) = ours else { return Ok(true) };
         let event_type = GlobalAccountDataEventType::from(KEY_TYPE);
-        let kept = self.client.account().fetch_account_data(event_type).await?;
+        let kept = self.saved_get(event_type).await?;
         Ok(kept
             .and_then(|raw| raw.deserialize_as_unchecked::<Wrapped>().ok())
             .is_some_and(|wrapped| wrapped.by.as_deref() == Some(&ours)))
@@ -978,27 +978,34 @@ impl Photon {
         let Some((by, signature)) = by_leaf.or_else(by_key) else { return Ok(()) };
         let wrapped = Wrapped { to_succession, by, signature };
         let content = Raw::new(&wrapped).map_err(crate::Error::from)?.cast_unchecked();
-        self.client
-            .account()
-            .set_account_data_raw(GlobalAccountDataEventType::from(KEY_TYPE), content)
-            .await?;
+        self.saved_put(GlobalAccountDataEventType::from(KEY_TYPE), content).await?;
         Ok(())
     }
 
     /// The list of our saved rooms and the key it opened under. `None`:
     /// nothing is saved. `Some(None)`: it is, under a key we do not have.
     async fn open_index(&self) -> Result<Option<Option<(Vec<u8>, RoomIndex)>>> {
-        let event_type = GlobalAccountDataEventType::from(ROOMS_TYPE);
-        let Some(raw) = self.client.account().fetch_account_data(event_type).await? else {
-            return Ok(None);
-        };
-        let sealed: Sealed = raw.deserialize_as_unchecked().map_err(crate::Error::from)?;
+        // Look for each key's own copy (where the server has lockers,
+        // each key has a locker of its own: `saved_get_under`), starting
+        // with the key we save under. So what a device left on an older
+        // key wrote is read only while nothing is saved under a later one.
+        let mut found = false;
         for key in self.snapshot_keys().await? {
+            let event_type = GlobalAccountDataEventType::from(ROOMS_TYPE);
+            let Some(raw) = self.saved_get_under(event_type, Some(&key)).await? else {
+                continue;
+            };
+            found = true;
+            let sealed: Sealed = raw.deserialize_as_unchecked().map_err(crate::Error::from)?;
             if let Ok(plain) = open(&key, ROOMS_TYPE, &sealed) {
                 return Ok(Some(Some((key, serde_json::from_slice(&plain)?))));
             }
         }
-        Ok(Some(None))
+        if !found {
+            let event_type = GlobalAccountDataEventType::from(ROOMS_TYPE);
+            found = self.saved_get(event_type).await?.is_some();
+        }
+        Ok(found.then_some(None))
     }
 
     /// Test access: save under the keys a client outside tests would.
@@ -1013,7 +1020,7 @@ impl Photon {
             return Ok(false);
         }
         let event_type = GlobalAccountDataEventType::from(DEVICES_SNAPSHOT_TYPE);
-        Ok(self.client.account().fetch_account_data(event_type).await?.is_some())
+        Ok(self.saved_get(event_type).await?.is_some())
     }
 
     /// Save our rooms now rather than at the next resync: we just joined
@@ -1049,9 +1056,7 @@ impl Photon {
     async fn put_sealed(&self, key: &[u8], event_type: &str, value: &impl Serialize) -> Result<()> {
         let sealed = seal(key, event_type, &serde_json::to_vec(value)?)?;
         let content = Raw::new(&sealed).map_err(crate::Error::from)?.cast_unchecked();
-        self.client
-            .account()
-            .set_account_data_raw(GlobalAccountDataEventType::from(event_type), content)
+        self.saved_put_under(GlobalAccountDataEventType::from(event_type), Some(key), content)
             .await?;
         Ok(())
     }
@@ -1062,7 +1067,7 @@ impl Photon {
         event_type: &str,
     ) -> Result<Option<T>> {
         let event_type_id = GlobalAccountDataEventType::from(event_type);
-        let Some(raw) = self.client.account().fetch_account_data(event_type_id).await? else {
+        let Some(raw) = self.saved_get_under(event_type_id, Some(key)).await? else {
             return Ok(None);
         };
         let sealed: Sealed = raw.deserialize_as_unchecked().map_err(crate::Error::from)?;
@@ -1099,7 +1104,8 @@ impl Photon {
         if changed {
             *self.state().fermion.hadron.saved.lock().await = Default::default();
         }
-        // Anyone who can write our account data can overwrite the wrapped
+        // Anyone who can write our account data (or, where the server
+        // has lockers, holds the pointer key) can overwrite the wrapped
         // copy: a device behind on the leaf's key, or one since removed.
         // So write ours again whenever it is not the one there.
         if two_keys && (changed || !self.wrap_is_ours().await?) {

@@ -30,7 +30,10 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::{OpenMlsProvider as _, random::OpenMlsRand as _};
 use ruma::{
     OwnedServerName, OwnedUserId, RoomId, UserId,
-    events::{StaticEventContent as _, room::member::MembershipState},
+    events::{
+        AnyGlobalAccountDataEventContent, GlobalAccountDataEventType, StaticEventContent as _,
+        room::member::MembershipState,
+    },
     serde::{Base64, Raw},
 };
 use serde::{Deserialize, Serialize};
@@ -132,6 +135,14 @@ pub(crate) struct Held {
     /// again from the member event that still names them.
     #[serde(default)]
     gone: BTreeSet<String>,
+    /// The lockers we wrote or read, by name, and when to renew each.
+    #[serde(default)]
+    lockers: BTreeMap<String, u64>,
+    /// The key each locker's name and write key are derived from, for the
+    /// lockers that follow the key their content is sealed under (the
+    /// rest are derived from the pointer key, `Photon::pointer_key`).
+    #[serde(default)]
+    locker_roots: BTreeMap<String, Vec<u8>>,
 }
 
 /// A day, in seconds.
@@ -272,6 +283,21 @@ fn unblind(n: &BigUint, e: &BigUint, made: &Blinded, answer: &[u8]) -> Option<Ve
     let bytes = signature.to_bytes_be();
     let size = (n.bits() as usize).div_ceil(8);
     Some([vec![0u8; size.saturating_sub(bytes.len())], bytes].concat())
+}
+
+/// The id of the locker `name` is kept in, and the seed of its write key:
+/// both derived from `root`, so they mean nothing to anyone without it.
+fn locker_of(root: &[u8], name: &str) -> (String, [u8; 32]) {
+    use hmac::{KeyInit as _, Mac as _};
+    let derive = |label: &[u8]| -> [u8; 32] {
+        let mut mac =
+            hmac::Hmac::<Sha256>::new_from_slice(root).expect("HMAC takes any key length");
+        mac.update(label);
+        mac.update(name.as_bytes());
+        mac.finalize().into_bytes().into()
+    };
+    let id = Base64::<ruma::serde::base64::UrlSafe>::new(derive(b"axion.locker.id").to_vec());
+    (id.encode(), derive(b"axion.locker.key"))
 }
 
 /// Each member's mailbox, by every address of theirs, as the room's
@@ -878,6 +904,101 @@ impl Photon {
         Ok(taken)
     }
 
+    /// Renew the lease of one mailbox or locker that is due, if any is:
+    /// one at a time, so a request does not name several of ours.
+    pub(crate) async fn renew_a_lease(&self) -> Result<()> {
+        let now = now_s();
+        let due = self
+            .with_held(|held| {
+                let mailbox = held.boxes.iter().find(|(_, read)| read.renew <= now);
+                let due =
+                    mailbox.map(|(id, read)| (true, id.clone(), read.seed.clone())).or_else(|| {
+                        let locker = held.lockers.iter().find(|(_, at)| **at <= now);
+                        locker.map(|(name, _)| (false, name.clone(), Vec::new()))
+                    });
+                (due, false)
+            })
+            .await?;
+        let Some((is_mailbox, name, seed)) = due else { return Ok(()) };
+        let renewed = async {
+            if is_mailbox {
+                let token = self.token().await?;
+                // By its key: nobody else keeps a mailbox of ours alive.
+                let (ts, signature) = signed(&seed, &format!("axion.mailbox.renew|{name}"))
+                    .ok_or_else(|| mls_err("no mailbox key"))?;
+                let body =
+                    json!({ "mailbox_id": name, "token": token, "ts": ts, "signature": signature });
+                self.post("mailboxes_renew", body).await?;
+                return Ok(renew_at(&seed));
+            }
+            let root = match self
+                .with_held(|held| (held.locker_roots.get(&name).cloned(), false))
+                .await?
+            {
+                // One that went with a key we no longer save under: left
+                // to lapse, with whatever a device that kept the key
+                // may have put there since.
+                Some(root) if self.snapshot_key().await?.as_ref() != Some(&root) => {
+                    self.with_held(|held| {
+                        held.lockers.remove(&name);
+                        held.locker_roots.remove(&name);
+                        ((), true)
+                    })
+                    .await?;
+                    return Ok(now + 3600);
+                }
+                Some(root) => root,
+                None => self.locker_root().await?.ok_or_else(|| mls_err("no locker key"))?,
+            };
+            let token = self.token().await?;
+            let (id, seed) = locker_of(&root, &name);
+            let (ts, signature) = signed(&seed, &format!("axion.locker.renew|{id}"))
+                .ok_or_else(|| mls_err("no locker key"))?;
+            let body = json!({ "locker_id": id, "token": token, "ts": ts, "signature": signature });
+            self.post("lockers_renew", body).await?;
+            Ok::<_, crate::photon::Error>(renew_at(&seed))
+        }
+        .await;
+        // One that could not be renewed (gone, or no server) is left an
+        // hour: a mailbox that is gone is dropped by the fetch that finds
+        // it so, and a locker is made again by its next write.
+        let next = *renewed.as_ref().unwrap_or(&(now + 3600));
+        self.with_held(|held| {
+            match is_mailbox {
+                true => held.boxes.get_mut(&name).map(|read| read.renew = next),
+                false => held.lockers.get_mut(&name).map(|at| *at = next),
+            };
+            ((), true)
+        })
+        .await?;
+        renewed.map(|_| ())
+    }
+
+    /// Note a locker as ours to keep alive, when first seen.
+    async fn keep_locker(
+        &self,
+        name: &str,
+        seed: &[u8],
+        under: Option<&[u8]>,
+        written: bool,
+    ) -> Result<()> {
+        self.with_held(|held| {
+            let known = held.lockers.contains_key(name)
+                && held.locker_roots.get(name).map(Vec::as_slice) == under;
+            match under {
+                Some(root) => held.locker_roots.insert(name.to_owned(), root.to_vec()),
+                None => held.locker_roots.remove(name),
+            };
+            if written || !known {
+                // One only read may be near its end: renew within a day.
+                let at = if written { renew_at(seed) } else { now_s() + spread(seed) % DAY_S };
+                held.lockers.insert(name.to_owned(), at);
+            }
+            ((), written || !known)
+        })
+        .await
+    }
+
     /// One entry of a mailbox: what a to-device event would have carried.
     /// Nothing says who wrote it but what it holds.
     async fn receive_entry_of_mailbox(&self, entry: &str) {
@@ -923,6 +1044,9 @@ impl Photon {
                     break;
                 }
                 let fetched = photon.fetch_mailboxes(POLL_MS).await;
+                if let Err(error) = photon.renew_a_lease().await {
+                    debug!(?error, "axion: could not renew a lease");
+                }
                 let reading = photon.with_held(|held| (!held.boxes.is_empty(), false)).await;
                 drop(photon);
                 drop(client);
@@ -945,11 +1069,118 @@ impl Photon {
         });
     }
 
+    /// The secret the names and keys of our lockers derive from: one every
+    /// device of ours with the cross-signing keys holds, so a new device
+    /// finds them. None where the server has no lockers.
+    async fn locker_root(&self) -> Result<Option<Vec<u8>>> {
+        match self.unlinkable().await {
+            true => self.pointer_key().await,
+            false => Ok(None),
+        }
+    }
+
+    /// What we saved as `name`: read from a locker where the server has
+    /// them (nothing there says whose it is). Account data is read if the
+    /// server has no lockers or the locker is empty (a client whose server
+    /// had none saved it there).
+    pub(crate) async fn saved_get(
+        &self,
+        name: GlobalAccountDataEventType,
+    ) -> Result<Option<Raw<AnyGlobalAccountDataEventContent>>> {
+        self.saved_get_under(name, None).await
+    }
+
+    /// [`Self::saved_get`], for what is sealed under `under` (`None`: what
+    /// is not sealed, or is sealed under the pointer key). The locker's
+    /// name and write key are derived from that key, so they change when
+    /// it does, and a device that was not given the new key can neither
+    /// find the locker nor write to it (`docs/axion/INVARIANTS.md` U18).
+    pub(crate) async fn saved_get_under(
+        &self,
+        name: GlobalAccountDataEventType,
+        under: Option<&[u8]>,
+    ) -> Result<Option<Raw<AnyGlobalAccountDataEventContent>>> {
+        if let Some(pointer) = self.locker_root().await? {
+            let under = under.filter(|key| *key != pointer.as_slice());
+            let (id, seed) = locker_of(under.unwrap_or(&pointer), &name.to_string());
+            let got = self.post("lockers_get", json!({ "locker_ids": [id] })).await?;
+            if let Some(value) = got["lockers"][&id].as_str() {
+                self.keep_locker(&name.to_string(), &seed, under, false).await?;
+                return Ok(Some(Raw::from_json_string(value.to_owned())?));
+            }
+        }
+        Ok(self.client.account().fetch_account_data(name).await?)
+    }
+
+    /// Save `content` as `name`: in a locker where the server has them,
+    /// else in account data.
+    pub(crate) async fn saved_put(
+        &self,
+        name: GlobalAccountDataEventType,
+        content: Raw<AnyGlobalAccountDataEventContent>,
+    ) -> Result<()> {
+        self.saved_put_under(name, None, content).await
+    }
+
+    /// [`Self::saved_put`], as [`Self::saved_get_under`].
+    pub(crate) async fn saved_put_under(
+        &self,
+        name: GlobalAccountDataEventType,
+        under: Option<&[u8]>,
+        content: Raw<AnyGlobalAccountDataEventContent>,
+    ) -> Result<()> {
+        let Some(pointer) = self.locker_root().await? else {
+            self.client.account().set_account_data_raw(name, content).await?;
+            return Ok(());
+        };
+        let under = under.filter(|key| *key != pointer.as_slice());
+        let (id, seed) = locker_of(under.unwrap_or(&pointer), &name.to_string());
+        let value = content.json().get();
+        let digest =
+            Base64::<ruma::serde::base64::Standard>::new(Sha256::digest(value).to_vec()).encode();
+        let (ts, signature) = signed(&seed, &format!("axion.locker.put|{id}|{digest}"))
+            .ok_or_else(|| mls_err("no locker key"))?;
+        let write_key = Base64::<ruma::serde::base64::Standard>::new(
+            secret(&seed).expect("32 bytes").public_key().as_bytes().to_vec(),
+        );
+        let mut body = json!({
+            "locker_id": id,
+            "value": value,
+            "write_key": write_key,
+            "ts": ts,
+            "signature": signature,
+        });
+        match self.post("lockers_put", body.clone()).await {
+            Ok(_) => self.keep_locker(&name.to_string(), &seed, under, true).await,
+            // Its first write: a locker costs a token.
+            Err(crate::photon::Error::Sdk(error))
+                if error.as_client_api_error().is_some_and(|e| e.status_code == 401) =>
+            {
+                body["token"] = serde_json::to_value(self.token().await?)?;
+                self.post("lockers_put", body).await?;
+                self.keep_locker(&name.to_string(), &seed, under, true).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Test access: forget what this session learnt of whether our
     /// homeserver has mailboxes, as a restart does.
     #[cfg(any(test, feature = "testing"))]
     pub fn forget_mailboxes_known_for_testing(&self) {
         *self.mailboxes().supported.lock().unwrap() = None;
+    }
+
+    /// Test access: the ids of the lockers we keep that go with a key
+    /// their content is sealed under (our saved rooms and their list).
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn keyed_locker_ids_for_testing(&self) -> Vec<String> {
+        self.with_held(|held| {
+            let ids = held.locker_roots.iter().map(|(name, root)| locker_of(root, name).0);
+            (ids.collect(), false)
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Test access: whether we take our homeserver to have mailboxes.
@@ -963,6 +1194,22 @@ impl Photon {
     #[cfg(any(test, feature = "testing"))]
     pub fn stop_mailbox_loop_for_testing(&self) {
         self.mailboxes().no_loop.store(true, Ordering::Relaxed);
+    }
+
+    /// Test access: renew every lease we hold, as if all were due.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn renew_leases_for_testing(&self) -> Result<usize> {
+        let count = self
+            .with_held(|held| {
+                held.boxes.values_mut().for_each(|read| read.renew = 0);
+                held.lockers.values_mut().for_each(|at| *at = 0);
+                (held.boxes.len() + held.lockers.len(), true)
+            })
+            .await?;
+        for _ in 0..count {
+            self.renew_a_lease().await?;
+        }
+        Ok(count)
     }
 
     /// Test access: read our mailboxes once, without waiting.

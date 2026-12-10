@@ -1140,7 +1140,7 @@ impl Photon {
             Admit { signatures: self.sign(&admit_signable(me, device, &key, &group)).await? };
         let content = Raw::new(&admit).map_err(crate::Error::from)?.cast_unchecked();
         let event_type = format!("{ADMIT_TYPE_PREFIX}{device}");
-        self.client.account().set_account_data_raw(event_type.into(), content).await?;
+        self.saved_put(event_type.into(), content).await?;
         info!(%device, "hadron: admitted a device of ours");
         Ok(())
     }
@@ -1159,7 +1159,7 @@ impl Photon {
         let Some(key) = self.own_ed25519().await else { return Ok(None) };
         let signed = admit_signable(me, device, &key, group);
         let event_type = format!("{ADMIT_TYPE_PREFIX}{device}");
-        let left = self.client.account().fetch_account_data(event_type.into()).await?;
+        let left = self.saved_get(event_type.into()).await?;
         let Some(mut admit) = left.and_then(|raw| raw.deserialize_as_unchecked::<Admit>().ok())
         else {
             return Ok(None);
