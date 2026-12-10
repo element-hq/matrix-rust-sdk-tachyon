@@ -27,6 +27,11 @@
 //! the tree from the invite, so until they join the room writes to the
 //! reception mailbox published with their KeyPackage
 //! (`docs/axion/INVARIANTS.md` U8).
+//!
+//! The same server API keeps *lockers* (a value under a name derived from
+//! a key, used in place of account data for what hadron saves) and files,
+//! and has a device woken by push when a mailbox of its user's is written
+//! to ([`Pusher`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -145,10 +150,67 @@ struct Read {
     /// KeyPackage: when the package can no longer be used.
     #[serde(default)]
     until: Option<u64>,
+    /// When to tell the server again whom to wake for it (seconds): at
+    /// once, for one it has not been told of.
+    #[serde(default)]
+    wake_at: u64,
     /// When we first saw that no member event of ours names it (seconds):
     /// our leaf moved to another key and another mailbox, or we left.
     #[serde(default)]
     superseded: Option<u64>,
+}
+
+/// Where a wake-up for this device goes: its push gateway, the key that
+/// gateway takes sealed devices under, and what the gateway needs to push
+/// to it (as a Matrix pusher's `app_id`, `pushkey` and `data`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pusher {
+    /// The gateway's `…/_matrix/push/v1/notify`.
+    pub gateway: String,
+    /// The gateway's X25519 key (base64), from its
+    /// `…/_matrix/push/v1/axion_key`.
+    pub gateway_key: String,
+    /// The app the gateway pushes to.
+    pub app_id: String,
+    /// This device's token with the push provider.
+    pub pushkey: String,
+    /// What else the gateway is to be given for this device.
+    #[serde(default)]
+    pub data: Option<Value>,
+}
+
+/// HPKE's `info` for a device sealed to a push gateway.
+const PUSH_INFO: &[u8] = b"io.element.axion.push";
+
+/// How long a handle is good for at the gateway (seconds): longer than
+/// the interval at which we give the server a new one ([`renew_at`]).
+const HANDLE_LIFE_S: u64 = 45 * DAY_S;
+
+/// A handle: `pusher`'s device sealed to its gateway (RFC 9180, X25519,
+/// HKDF-SHA256, AES-128-GCM), so that the homeserver that passes it on
+/// learns nothing from it, and no two are alike.
+fn seal_handle(
+    crypto: &impl openmls_traits::crypto::OpenMlsCrypto,
+    pusher: &Pusher,
+    until: u64,
+) -> Result<String> {
+    use openmls_traits::types::{HpkeAeadType, HpkeConfig, HpkeKdfType, HpkeKemType};
+    let config =
+        HpkeConfig(HpkeKemType::DhKem25519, HpkeKdfType::HkdfSha256, HpkeAeadType::AesGcm128);
+    let key = Base64::<ruma::serde::base64::Standard>::parse(&pusher.gateway_key)
+        .map_err(mls_err)?
+        .into_inner();
+    let device = json!({
+        "app_id": pusher.app_id,
+        "pushkey": pusher.pushkey,
+        "data": pusher.data,
+        "until": until,
+    });
+    let sealed = crypto
+        .hpke_seal(config, &key, PUSH_INFO, &[], &serde_json::to_vec(&device)?)
+        .map_err(mls_err)?;
+    let bytes = [sealed.kem_output.as_slice(), sealed.ciphertext.as_slice()].concat();
+    Ok(Base64::<ruma::serde::base64::Standard>::new(bytes).encode())
 }
 
 /// What this device keeps: the mailboxes it reads and its stock of tokens.
@@ -172,6 +234,9 @@ pub(crate) struct Held {
     /// rest are derived from the pointer key, `Photon::pointer_key`).
     #[serde(default)]
     locker_roots: BTreeMap<String, Vec<u8>>,
+    /// Where a wake-up for this device goes, if the app said.
+    #[serde(default)]
+    pusher: Option<Pusher>,
 }
 
 /// A day, in seconds.
@@ -617,6 +682,125 @@ impl Photon {
         Ok(all)
     }
 
+    /// Have the homeserver wake this device when a mailbox of ours is
+    /// written to by a send that asks (`docs/axion/DESIGN.md` §12), by
+    /// way of `pusher`; `None`: no longer. The server is given a handle
+    /// for each mailbox, which only the gateway can open and which matches
+    /// no other; the gateway is never told a mailbox.
+    pub async fn set_pusher(&self, pusher: Option<Pusher>) -> Result<()> {
+        let was = self
+            .with_held(|held| {
+                if held.pusher == pusher {
+                    return (None, false);
+                }
+                held.boxes.values_mut().for_each(|read| read.wake_at = 0);
+                (Some(std::mem::replace(&mut held.pusher, pusher.clone())), true)
+            })
+            .await?;
+        // The pusher was removed, or its gateway changed: clear what the
+        // server holds for the old gateway.
+        if let Some(Some(was)) = was
+            && pusher.as_ref().is_none_or(|now| now.gateway != was.gateway)
+        {
+            let boxes: Vec<(String, Vec<u8>)> = self
+                .with_held(|held| {
+                    (
+                        held.boxes
+                            .iter()
+                            .map(|(id, read)| (id.clone(), read.seed.clone()))
+                            .collect(),
+                        false,
+                    )
+                })
+                .await?;
+            for (id, seed) in boxes {
+                if let Err(error) = self.set_wake(&id, &seed, &was.gateway, None).await {
+                    debug!(mailbox = %id, ?error, "axion: could not clear a wake-up");
+                }
+            }
+        }
+        self.register_wakes().await
+    }
+
+    /// Tell the server whom to wake for each mailbox it has not been
+    /// told of, or was told long enough ago that the handle wants
+    /// replacing.
+    // Shortcut: one request a mailbox, one after another (a server that
+    // watches sees them together, as it does the fetch that names them
+    // all); and each device of ours has a slot of its own, so the server
+    // sees how many of them take push. Share pushers in the device group
+    // and write one padded set to hide that.
+    async fn register_wakes(&self) -> Result<()> {
+        let now = now_s();
+        let (pusher, due): (Option<Pusher>, Vec<(String, Vec<u8>)>) = self
+            .with_held(|held| {
+                let due = held
+                    .boxes
+                    .iter()
+                    .filter(|(_, read)| read.wake_at <= now)
+                    .map(|(id, read)| (id.clone(), read.seed.clone()))
+                    .collect();
+                ((held.pusher.clone(), due), false)
+            })
+            .await?;
+        let Some(pusher) = pusher else { return Ok(()) };
+        for (id, seed) in due {
+            let handle = self
+                .with_loaded(|mls| seal_handle(mls.provider.crypto(), &pusher, now + HANDLE_LIFE_S))
+                .await?;
+            // If the server no longer has the mailbox, the fetch finds
+            // that out; this is not tried again before then.
+            if let Err(error) = self.set_wake(&id, &seed, &pusher.gateway, Some(handle)).await {
+                debug!(mailbox = %id, ?error, "axion: could not say whom to wake");
+            }
+            let again = renew_at(&seed);
+            self.with_held(|held| {
+                if let Some(read) = held.boxes.get_mut(&id) {
+                    read.wake_at = again;
+                }
+                ((), true)
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Tell the server the handle to wake this device by when `mailbox_id`
+    /// is written to (`None`: none any longer), signed with the mailbox's
+    /// read key.
+    async fn set_wake(
+        &self,
+        mailbox_id: &str,
+        seed: &[u8],
+        gateway: &str,
+        handle: Option<String>,
+    ) -> Result<()> {
+        let device = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
+        // This device's slot at the mailbox: only this device writes it,
+        // and its name cannot be linked to our slot at another mailbox.
+        let slot = Sha256::new()
+            .chain_update(b"axion.wake.slot")
+            .chain_update(seed)
+            .chain_update(device.as_bytes())
+            .finalize();
+        let slot = Base64::<ruma::serde::base64::UrlSafe>::new(slot.to_vec()).encode();
+        let said = format!("{slot}|{gateway}|{}", handle.as_deref().unwrap_or_default());
+        let digest =
+            Base64::<ruma::serde::base64::Standard>::new(Sha256::digest(&said).to_vec()).encode();
+        let (ts, signature) = signed(seed, &format!("axion.mailbox.wake|{mailbox_id}|{digest}"))
+            .ok_or_else(|| mls_err("no mailbox key"))?;
+        let body = json!({
+            "mailbox_id": mailbox_id,
+            "slot": slot,
+            "gateway": gateway,
+            "handle": handle,
+            "ts": ts,
+            "signature": signature,
+        });
+        self.post("mailboxes_wake", body).await?;
+        Ok(())
+    }
+
     /// Remember which room each file named in `pdus` was sent to: a
     /// fetch is vouched for by our mailbox there ([`Self::get_file`]).
     pub(crate) async fn note_files(&self, room_id: &RoomId, pdus: &[crate::photon::event::Pdu]) {
@@ -780,6 +964,7 @@ impl Photon {
             after: Some(0),
             renew: renew_at(&seed),
             until,
+            wake_at: 0,
             superseded: None,
         };
         self.with_held(|held| (held.boxes.insert(mailbox_id.clone(), read), true)).await?;
@@ -858,8 +1043,14 @@ impl Photon {
             debug!(mailbox = %address.id, "axion: reading a mailbox another device of ours made");
             // We do not know how long its lease has left: renew within a day.
             let renew = now_s() + spread(&seed) % DAY_S;
-            let read =
-                Read { seed: seed.to_vec(), after: None, renew, until: None, superseded: None };
+            let read = Read {
+                seed: seed.to_vec(),
+                after: None,
+                renew,
+                until: None,
+                wake_at: 0,
+                superseded: None,
+            };
             self.with_held(|held| (held.boxes.insert(address.id.clone(), read), true)).await?;
         }
         Ok(())
@@ -1074,6 +1265,9 @@ impl Photon {
         self.take_up_mailboxes().await;
         if let Err(error) = self.retire_mailboxes().await {
             debug!(?error, "axion: could not retire mailboxes");
+        }
+        if let Err(error) = self.register_wakes().await {
+            debug!(?error, "axion: could not say whom to wake");
         }
         let reading: Vec<(String, Read)> = self
             .with_held(|held| {
@@ -1690,6 +1884,46 @@ pub mod api {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `sygnal/axion.py` sealed (`SUITE.encrypt`, to the key whose
+    /// private half is the bytes 0 to 31) opens here, and what we seal
+    /// opens as it would there: one HPKE.
+    #[test]
+    fn test_a_handle_is_what_the_gateway_opens() {
+        use openmls_traits::{
+            crypto::OpenMlsCrypto as _,
+            types::{HpkeAeadType, HpkeCiphertext, HpkeConfig, HpkeKdfType, HpkeKemType},
+        };
+        let crypto = crate::photon::fermion::new_crypto();
+        let config = || {
+            HpkeConfig(HpkeKemType::DhKem25519, HpkeKdfType::HkdfSha256, HpkeAeadType::AesGcm128)
+        };
+        let private: Vec<u8> = (0..32).collect();
+        let open = |handle: &str| {
+            let bytes =
+                Base64::<ruma::serde::base64::Standard>::parse(handle).unwrap().into_inner();
+            let sealed = HpkeCiphertext {
+                kem_output: bytes[..32].to_vec().into(),
+                ciphertext: bytes[32..].to_vec().into(),
+            };
+            let plain = crypto.hpke_open(config(), &sealed, &private, PUSH_INFO, &[]).unwrap();
+            serde_json::from_slice::<Value>(&plain).unwrap()
+        };
+        let theirs = "P4EsB5vXlSM2snCtp+HqMc1R3vUn1QZl4oryY3Sypivfp7JyCsmOmXlk7AU7g0LdgZ5rznYQzNxZn+Rb8HtLUwHjbHghCbSk3FO8sOS4clqLHgEDFS4=";
+        assert_eq!(open(theirs), json!({ "app_id": "a", "pushkey": "p", "until": 1 }));
+        let pusher = Pusher {
+            gateway: "https://push.example.org/_matrix/push/v1/notify".to_owned(),
+            gateway_key: "j0DFrbaPJWJK5bIU6nZ6bslNgp09e14a0bpvPiE4KF8=".to_owned(),
+            app_id: "app".to_owned(),
+            pushkey: "key".to_owned(),
+            data: None,
+        };
+        let (one, two) =
+            (seal_handle(&crypto, &pusher, 7).unwrap(), seal_handle(&crypto, &pusher, 7).unwrap());
+        assert_ne!(one, two);
+        assert_eq!(open(&one)["pushkey"], "key");
+        assert_eq!(open(&two)["until"], 7);
+    }
 
     #[test]
     fn test_a_blinded_token_hides_what_is_signed_and_unblinds_to_its_signature() {

@@ -812,3 +812,65 @@ async fn test_an_attachment_is_fetched_by_the_rooms_mailbox() {
         .collect();
     assert!(media.is_empty(), "{media:?}");
 }
+
+/// A device that wants push notifications registers an opaque handle for
+/// each of its mailboxes, which does not reveal its push token. Sending a
+/// room event asks the server to wake the mailboxes it is written to;
+/// other traffic, such as a commit, does not.
+#[async_test]
+async fn test_an_event_wakes_the_mailboxes_it_is_written_to() {
+    use matrix_sdk::photon::axion::Pusher;
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+    let room_id = alice.photon().create_axion_only_room(Some("push")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let his = bob.photon().mailbox_for_testing(&room_id).await.unwrap().id;
+    let hers = alice.photon().mailbox_for_testing(&room_id).await.unwrap().id;
+
+    let pusher = Pusher {
+        gateway: "https://push.example.org/_matrix/push/v1/notify".to_owned(),
+        gateway_key: "j0DFrbaPJWJK5bIU6nZ6bslNgp09e14a0bpvPiE4KF8=".to_owned(),
+        app_id: "io.element.test".to_owned(),
+        pushkey: "bobs-push-token".to_owned(),
+        data: None,
+    };
+    bob.photon().set_pusher(Some(pusher.clone())).await.unwrap();
+    let handles = |id: &str| -> Vec<String> {
+        let rig = rig.lock().unwrap();
+        rig.wakes.iter().filter(|((mailbox, _), _)| mailbox == id).map(|(_, h)| h.clone()).collect()
+    };
+    // Every mailbox bob reads has a handle, including those his
+    // KeyPackages were published with. No two handles are alike, and none
+    // contains his push token.
+    let all: Vec<String> = rig.lock().unwrap().wakes.values().cloned().collect();
+    assert_eq!(handles(&his).len(), 1);
+    assert!(all.len() > 1);
+    assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), all.len());
+    assert!(all.iter().all(|handle| !handle.contains("bobs-push-token")));
+    assert!(handles(&hers).is_empty());
+    // Setting the same pusher again sends nothing.
+    let asked = rig.lock().unwrap().asked.len();
+    bob.photon().set_pusher(Some(pusher)).await.unwrap();
+    assert_eq!(rig.lock().unwrap().asked.len(), asked);
+
+    // A commit does not wake a mailbox; a room event does.
+    settle(&server, &queue, &[&alice, &bob]).await;
+    rig.lock().unwrap().woken.clear();
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    assert!(!rig.lock().unwrap().woken.contains(&his), "{:?}", rig.lock().unwrap().woken);
+    say(&alice, &room_id, "wake up").await;
+    assert!(rig.lock().unwrap().woken.contains(&his));
+
+    // Removing the pusher removes every handle.
+    bob.photon().set_pusher(None).await.unwrap();
+    assert!(rig.lock().unwrap().wakes.is_empty());
+}

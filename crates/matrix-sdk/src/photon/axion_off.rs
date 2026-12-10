@@ -31,7 +31,27 @@ pub(crate) fn is_nobody(_sender: &UserId) -> bool {
     false
 }
 
+/// Where a wake-up for this device goes (axion: unused without it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pusher {
+    /// The gateway's `…/_matrix/push/v1/notify`.
+    pub gateway: String,
+    /// The gateway's X25519 key (base64).
+    pub gateway_key: String,
+    /// The app the gateway pushes to.
+    pub app_id: String,
+    /// This device's token with the push provider.
+    pub pushkey: String,
+    /// What else the gateway is to be given for this device.
+    pub data: Option<Value>,
+}
+
 impl Photon {
+    /// Axion's wake-ups: nothing without it.
+    pub async fn set_pusher(&self, _pusher: Option<Pusher>) -> Result<()> {
+        Ok(())
+    }
+
     /// There are no mailboxes to fetch.
     pub(crate) fn start_mailbox_loop(&self) {}
 
