@@ -512,6 +512,10 @@ impl Recovery {
             self.client.encryption().secret_storage().open_secret_store(recovery_key).await?;
 
         store.import_secrets().await?;
+        // Hadron: the recovery key also unlocks the succession key, which
+        // lets this device take up the user's rooms.
+        #[cfg(feature = "experimental-hadron")]
+        self.client.photon().recover_with(&store, false).await;
         self.update_recovery_state().await?;
 
         Ok(())

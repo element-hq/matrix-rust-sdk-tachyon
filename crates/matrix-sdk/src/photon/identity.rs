@@ -346,6 +346,14 @@ pub(crate) fn new_succession_secret(
     serde_json::to_string(&SuccessionSecret { seed: key.to_base64(), signature, seal }).ok()
 }
 
+/// The seed of the succession key in `secret`. The private key for
+/// [`SuccessionKey::seal`] is derived from it.
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn succession_seed(secret: &str) -> Option<Vec<u8>> {
+    let secret: SuccessionSecret = serde_json::from_str(secret).ok()?;
+    Some(Ed25519SecretKey::from_base64(&secret.seed).ok()?.to_bytes().to_vec())
+}
+
 /// The certificate, signed by the succession key in `secret` (from secret
 /// storage), for `key` as the first key of `user`'s line of leaf keys that
 /// began at `recovery`, together with the succession key's public form.
@@ -365,6 +373,14 @@ pub(crate) fn succession_cert(
     };
     let label = format!("{LEAF_LABEL}|{recovery}");
     Some((certify(&label, user, &signer, Value::Null, key.to_base64()), by))
+}
+
+/// The succession key's signature (base64) over `message`.
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn succession_sign(secret: &str, message: &str) -> Option<String> {
+    let secret: SuccessionSecret = serde_json::from_str(secret).ok()?;
+    let signer = Ed25519SecretKey::from_base64(&secret.seed).ok()?;
+    Some(signer.sign(message.as_bytes()).to_base64())
 }
 
 /// The public form of the succession key in `secret`.

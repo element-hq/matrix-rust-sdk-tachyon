@@ -157,6 +157,10 @@ impl<'a> IntoFuture for Enable<'a> {
             }
 
             let key = store.secret_storage_key();
+            // Hadron: keep the user's succession key in the new secret
+            // storage, creating it if they have none.
+            #[cfg(feature = "experimental-hadron")]
+            recovery.client.photon().store_succession_key(&store).await;
 
             progress.set(EnableProgress::Done { recovery_key: key });
             recovery.update_recovery_state().await?;
@@ -217,6 +221,8 @@ impl<'a> IntoFuture for Reset<'a> {
             };
 
             let store: SecretStore = create_store.await?;
+            #[cfg(feature = "experimental-hadron")]
+            recovery.client.photon().store_succession_key(&store).await;
             recovery.update_recovery_state().await?;
 
             Ok(store.secret_storage_key())
@@ -271,6 +277,15 @@ impl<'a> IntoFuture for RecoverAndReset<'a> {
 
         let future = async move {
             recovery.recover(old_recovery_key).await?;
+            // Hadron: the succession key lives only in secret storage, so
+            // read it with the old recovery key and keep it unlocked until
+            // the reset below has written it to the new storage.
+            #[cfg(feature = "experimental-hadron")]
+            {
+                let storage = recovery.client.encryption().secret_storage();
+                let old = storage.open_secret_store(old_recovery_key).await?;
+                recovery.client.photon().recover_with(&old, true).await;
+            }
 
             let reset = match key {
                 KeyOrPassphrase::None => recovery.reset_key(),
