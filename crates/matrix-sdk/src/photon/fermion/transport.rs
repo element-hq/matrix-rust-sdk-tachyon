@@ -239,6 +239,13 @@ impl Photon {
             return Ok(Ingested::Parked);
         };
         let room_id = &*room_id;
+        // A commit we refused leaves an epoch behind (kept so the branch
+        // stays readable), in which leaves nobody checked can speak: there
+        // a sender's leaf is weighed again.
+        let wanted = match self.epochs(room_id).await?.is_some_and(|h| h.is_tainted(&epoch)) {
+            true => self.wanted_devices(room_id).await?,
+            false => None,
+        };
         let decrypted = self
             .with_group_at(room_id, &epoch, |group, provider, _| {
                 let bytes = match restore_header(
@@ -259,10 +266,20 @@ impl Photon {
                 };
                 // Every leaf in the group was checked, on its Add or in the
                 // Welcome's tree, to be bound to the device it names
-                // (`bound_device`), so the credential is the sender.
+                // (`bound_device`), so the credential is the sender; except
+                // in an epoch a refused commit made (`wanted`, above).
                 let Some(sender) = device_of(processed.credential()) else {
                     return Ok(Err("sender credential".into()));
                 };
+                let key = match processed.sender() {
+                    Sender::Member(index) => group.member_at(*index).map(|m| m.signature_key),
+                    _ => None,
+                };
+                if let Some(wanted) = &wanted
+                    && !key.as_ref().is_some_and(|k| wanted.accepts(processed.credential(), k))
+                {
+                    return Ok(Err("from a leaf the room does not want".into()));
+                }
                 match processed.into_content() {
                     ProcessedMessageContent::ApplicationMessage(message) => {
                         Ok(Ok((sender, message.into_bytes())))

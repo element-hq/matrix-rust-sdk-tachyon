@@ -18,7 +18,7 @@ use std::{
 
 use matrix_sdk_common::{executor::spawn, sleep::sleep};
 use openmls::prelude::*;
-use openmls_traits::dmls_traits::DmlsEpoch;
+use openmls_traits::{dmls_traits::DmlsEpoch, types::SignatureScheme};
 use ruma::{
     OwnedRoomId, OwnedUserId, RoomId,
     events::{StaticEventContent as _, macros::EventContent, room::member::MembershipState},
@@ -195,6 +195,9 @@ impl Photon {
     #[instrument(skip(self), fields(me = ?self.client.user_id()))]
     async fn reconcile_as(&self, room_id: &RoomId, elected: bool) -> Result<()> {
         let _one_at_a_time = self.state().fermion.reconciling.lock().await;
+        // A commit refused for want of state (an invite or a device list we
+        // lacked) gets another look whenever the room moves.
+        self.catch_up(room_id).await?;
         let own_device = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
         let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
         let Some(wanted) = self.wanted_devices(room_id).await? else { return Ok(()) };
@@ -326,6 +329,51 @@ impl Photon {
     #[cfg(any(test, feature = "testing"))]
     pub async fn reconcile_now_for_testing(&self, room_id: &RoomId) -> Result<()> {
         self.reconcile_as(room_id, true).await
+    }
+
+    /// Test access: commit adding `device`, whatever the room's membership
+    /// says, as a misbehaving member would.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn commit_add_for_testing(&self, room_id: &RoomId, device: &Device) -> Result<()> {
+        let _one_at_a_time = self.state().fermion.reconciling.lock().await;
+        let claimed = self.claim_key_packages(std::slice::from_ref(device)).await?;
+        let packages = claimed.into_iter().map(|(_, p)| p).collect();
+        self.commit(room_id, packages, Vec::new(), vec![device.clone()], Vec::new(), false).await
+    }
+
+    /// Test access: commit adding a leaf that claims `device` under a fresh
+    /// MLS key of ours, its identity signed by our own device rather than
+    /// the claimed one, as a member planting a leaf in someone else's name
+    /// would.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn commit_forged_add_for_testing(
+        &self,
+        room_id: &RoomId,
+        device: &Device,
+    ) -> Result<()> {
+        let _one_at_a_time = self.state().fermion.reconciling.lock().await;
+        // A fresh MLS key, as a forger's would be (the group refuses a
+        // duplicate of ours).
+        let forged = openmls_basic_credential::SignatureKeyPair::new(SignatureScheme::ED25519)
+            .map_err(mls_err)?;
+        let key = forged.public().to_vec();
+        let signable = super::Identity::signable(device.user_id(), device.device_id(), &key);
+        let signatures = self.sign(&signable).await?;
+        let identity = super::identity(device.user_id(), device.device_id(), &key, signatures);
+        let package = self
+            .with_mls(|provider, _, _| {
+                let credential = CredentialWithKey {
+                    credential: BasicCredential::new(identity).into(),
+                    signature_key: forged.public().into(),
+                };
+                let bundle = KeyPackage::builder()
+                    .build(super::CIPHERSUITE, provider, &forged, credential)
+                    .map_err(mls_err)?;
+                Ok(bundle.key_package().clone())
+            })
+            .await?;
+        self.commit(room_id, vec![package], Vec::new(), vec![device.clone()], Vec::new(), false)
+            .await
     }
 
     /// Test access: label the Welcomes we send as `room_id`'s, whatever
