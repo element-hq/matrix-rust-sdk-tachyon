@@ -741,6 +741,13 @@ impl OutboundGroupSession {
         )
     }
 
+    /// Whether this session was shared (or a share is pending) with `device`
+    /// at its current curve25519 key, i.e. whether it can decrypt what we
+    /// encrypt with it.
+    pub fn is_shared_with(&self, device: &DeviceData) -> bool {
+        matches!(self.sharing_view().get_share_state(device), ShareState::Shared { .. })
+    }
+
     /// Create a read-only view into the device sharing state of this session.
     /// This view includes pending requests, so it is not guaranteed that the
     /// represented state has been fully propagated yet.
