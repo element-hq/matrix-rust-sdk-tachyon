@@ -116,6 +116,41 @@ impl SyncBody {
     }
 }
 
+/// Typing and read receipts: a Megolm plaintext like
+/// [`PhotonEventContent`], sent to the joined members' devices only and never
+/// part of the DAG.
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
+#[ruma_event(type = "org.matrix.experimental.photon.v1.ephemeral", kind = ToDevice)]
+pub struct PhotonEphemeralContent {
+    /// What it says.
+    pub edu: Edu,
+}
+
+/// The ephemeral data photon carries.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Edu {
+    /// The sender started or stopped typing.
+    Typing {
+        /// Whether they are typing.
+        typing: bool,
+        /// How long to show them as typing without an update.
+        timeout_ms: u64,
+    },
+    /// The sender read up to an event.
+    Receipt {
+        /// `m.read` (private receipts are never sent).
+        receipt_type: ruma::events::receipt::ReceiptType,
+        /// The event read.
+        event_id: OwnedEventId,
+        /// The thread, if a threaded receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        /// When.
+        ts: ruma::MilliSecondsSinceUnixEpoch,
+    },
+}
+
 /// The field every photon payload carries with [`device_list_hash`] of its
 /// sender's own devices, so recipients notice device-list changes without
 /// polling.

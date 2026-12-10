@@ -13,6 +13,7 @@
 //! See `docs/photon/DESIGN.md` for the design.
 
 pub mod dag;
+pub mod ephemeral;
 pub mod event;
 pub mod identity;
 pub mod inject;
@@ -57,9 +58,9 @@ use self::{
     event::{Pdu, PduError, PduWire},
     inject::RoomUpdate,
     transport::{
-        DEVICES_FIELD, PhotonEncryptedContent, PhotonEventContent, PhotonInviteContent,
-        PhotonSyncContent, Recipient, SHARED_TO_DEVICE_FEATURE, device_list_hash,
-        recipient_set_hash, shared_to_device,
+        DEVICES_FIELD, PhotonEncryptedContent, PhotonEphemeralContent, PhotonEventContent,
+        PhotonInviteContent, PhotonSyncContent, Recipient, SHARED_TO_DEVICE_FEATURE,
+        device_list_hash, recipient_set_hash, shared_to_device,
     },
 };
 use crate::{
@@ -162,6 +163,8 @@ pub(crate) struct PhotonState {
     /// them, so a claim we can't match (their view is stale, or the server
     /// hides a device) isn't re-queried on every message.
     claims: Mutex<HashMap<OwnedUserId, String>>,
+    /// Who is typing in each room, until when.
+    typing: Mutex<HashMap<OwnedRoomId, HashMap<OwnedUserId, ruma::time::Instant>>>,
     /// The recipient set we last sent each room's events to, as a base for
     /// the next delta when the server supports shared to-device content.
     sent_sets: Mutex<HashMap<OwnedRoomId, BTreeSet<Recipient>>>,
@@ -994,6 +997,18 @@ impl Photon {
             }
         };
         let event_type = decrypted.event.get_field::<String>("type")?;
+        if event_type.as_deref() == Some(PhotonEphemeralContent::TYPE) {
+            let sender = match self.authenticate(&sender, Some(&decrypted.encryption_info)).await {
+                Ok(sender) => sender,
+                Err(reason) => return Ok(Ingested::Dropped(reason)),
+            };
+            let Some(content) = decrypted.event.get_field::<PhotonEphemeralContent>("content")?
+            else {
+                return Ok(Ingested::Dropped("no content".into()));
+            };
+            self.check_devices(&sender, claim(decrypted.event.json())).await;
+            return self.receive_ephemeral(&room_id, &sender, content.edu).await;
+        }
         if event_type.as_deref() != Some(PhotonEventContent::TYPE) {
             return Ok(Ingested::Dropped("not a photon event".into()));
         }
