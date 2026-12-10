@@ -539,6 +539,17 @@ impl Photon {
         Ok(pdu)
     }
 
+    /// Test access: join the room's group by an external commit on a
+    /// ticket of `giver`'s, replacing our user's leaf with one under the
+    /// key we hold whether or not that leaf may give way to it, as a
+    /// device that was logged out and kept its keys would.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn usurp_leaf_for_testing(&self, giver: &crate::Client, room_id: &RoomId) {
+        let ticket = giver.photon().ticket(room_id).await.unwrap().expect("a ticket");
+        self.state().fermion.usurper.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.rejoin(room_id, ticket).await;
+    }
+
     /// Test access: try to join the room's group on a ticket of `giver`'s
     /// whose GroupInfo no longer verifies.
     #[cfg(any(test, feature = "testing"))]

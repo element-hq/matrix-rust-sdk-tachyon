@@ -26,7 +26,7 @@
 // Shortcut: first devices starting at once each make a device group and the
 // lowest room id is used; a device in only the other is not heard.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 use openmls::{
     group::dmls::{LISTEN, SLOTS, dmls_group::DmlsGroup},
@@ -54,6 +54,27 @@ pub(crate) const DEVICES_TYPE: &str = "io.element.hadron.devices";
 /// State store key: the devices seen in our device group since our leaf's
 /// key was last changed, with that key's generation.
 const DEVICES_SEEN_KEY: &[u8] = b"hadron/devices_seen";
+
+/// State store key: when we first held the key our leaf signs with, and
+/// when we first saw each key it no longer signs with. These are times on
+/// this device's own clock, which decides what this device does and never
+/// what it accepts.
+const LEAF_KEY_AGES_KEY: &[u8] = b"hadron/leaf_key_ages";
+
+/// How long our leaf signs with one key before it is moved to the next,
+/// which bounds how long a copy of the key that somebody took stays the
+/// current one (`docs/hadron/INVARIANTS.md` S19).
+pub(super) const LEAF_KEY_LIFE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// How long a key our leaf no longer signs with in any room is kept.
+/// Until then we can open what a member who has not yet seen our member
+/// event naming the new key still seals to the old inbox key.
+// Shortcut: two members cut off from each other for longer than this,
+// whose leaves both moved meanwhile, hold no key the other seals to and
+// cannot repair between them (a third member, or a new invite, can);
+// seal heads to a claimed KeyPackage of theirs when nothing sealed to
+// their inbox key is answered.
+pub(super) const LEAF_KEY_GRACE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// The message type of [`LeafContent`].
 pub(crate) const LEAF_TYPE: &str = "io.element.hadron.leaf";
@@ -265,6 +286,182 @@ fn own_identity(identity: &[u8], device: &DeviceId) -> Option<Vec<u8>> {
 
 impl Photon {
 
+    /// Test access: [`Self::rekey_leaves`], as a device that was logged
+    /// out and kept its keys might.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn rekey_leaves_for_testing(&self) -> Result<()> {
+        self.rekey_leaves().await
+    }
+
+    /// Test access: change our leaf's key and move no room's leaf to it,
+    /// as a device that stopped half way through [`Self::rekey_leaves`].
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn move_leaf_key_only_for_testing(&self) -> Result<()> {
+        let (signer, identity) = self.with_loaded(|mls| mls.next_leaf_key(None)).await?;
+        self.with_loaded(|mls| Ok(mls.adopt_leaf_key(signer, identity))).await?;
+        Ok(())
+    }
+
+    /// Test access: how long our leaf signs with one key, and how long a
+    /// key it left is kept.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_leaf_key_ages_ms(&self, life: u64, grace: u64) {
+        self.state().fermion.leaf_key_life_ms.store(life, Ordering::Relaxed);
+        self.state().fermion.leaf_key_grace_ms.store(grace, Ordering::Relaxed);
+    }
+
+    /// Test access: how many keys our leaf signed with before are held.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn old_leaf_keys_for_testing(&self) -> usize {
+        self.with_loaded(|mls| Ok(mls.leaf_keys.len())).await.unwrap_or(0)
+    }
+
+    /// Change our leaf's key, on a task of its own, unless that is under
+    /// way.
+    fn rekey_leaves_later(&self) {
+        if self.state().fermion.rekeying.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let client = self.client.downgrade();
+        matrix_sdk_common::executor::spawn(async move {
+            let Some(client) = client.get() else { return };
+            let photon = client.photon();
+            if let Err(error) = photon.rekey_leaves().await {
+                warn!(?error, "hadron: could not change our leaf's key");
+            }
+            photon.state().fermion.rekeying.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Whether this is the device of the lowest id in our device group:
+    /// the one that changes our leaf's key.
+    async fn lowest_of_ours(&self) -> Result<bool> {
+        let own = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
+        let Some(group) = self.device_group().await else { return Ok(false) };
+        let lowest = self
+            .with_group(&group, |group, _, _| {
+                Ok(group
+                    .is_active()
+                    .then(|| {
+                        group
+                            .members()
+                            .filter_map(|m| super::device_of(&m.credential))
+                            .map(|(_, d)| d)
+                            .min()
+                    })
+                    .flatten())
+            })
+            .await?
+            .flatten();
+        Ok(lowest.as_deref() == Some(own))
+    }
+
+    /// Limit how long a copy of our leaf's key is of use (it opens what is
+    /// sealed to our inbox key): drop each key
+    /// our leaf has signed with in no room for [`LEAF_KEY_GRACE_MS`], and
+    /// move our leaf to a new key once it has signed with one for
+    /// [`LEAF_KEY_LIFE_MS`]. Called periodically.
+    // Shortcut: only the device of the lowest id moves the key, as when a
+    // device leaves; while it is away the key stays. Let any device do it
+    // after a longer wait, if that leaves keys in place too long.
+    pub(crate) async fn age_leaf_keys(&self) -> Result<()> {
+        if !self.shared_leaf() {
+            return Ok(());
+        }
+        let fermion = &self.state().fermion;
+        let life = fermion.leaf_key_life_ms.load(Ordering::Relaxed);
+        let grace = fermion.leaf_key_grace_ms.load(Ordering::Relaxed);
+        let (current, old) = self
+            .with_loaded(|mls| {
+                let old: Vec<Vec<u8>> =
+                    mls.leaf_keys.iter().map(|(key, _)| key.public().to_vec()).collect();
+                Ok((mls.signer.public().to_vec(), old))
+            })
+            .await?;
+        let now = super::now_ms();
+        type Ages = ((Vec<u8>, u64), BTreeMap<Vec<u8>, u64>);
+        let store = self.client.state_store();
+        let stored: Option<Ages> = match store.get_custom_value(LEAF_KEY_AGES_KEY).await? {
+            Some(blob) => rmp_serde::from_slice(&blob).ok(),
+            None => None,
+        };
+        let mut ages = stored.clone().unwrap_or_default();
+        if ages.0.0 != current {
+            ages.0 = (current, now);
+        }
+        ages.1.retain(|key, _| old.contains(key));
+        for key in old {
+            ages.1.entry(key).or_insert(now);
+        }
+        let mut due: Vec<Vec<u8>> = ages
+            .1
+            .iter()
+            .filter(|(_, since)| now.saturating_sub(**since) >= grace)
+            .map(|(key, _)| key.clone())
+            .collect();
+        if !due.is_empty() {
+            // Never drop a key a leaf of ours still signs with (in a room
+            // the move has not reached yet).
+            for room in self.client.rooms().into_iter().filter(|r| r.is_photon()) {
+                let own = self
+                    .with_group(room.room_id(), |group, _, _| {
+                        Ok(group
+                            .own_leaf_node()
+                            .map(|leaf| leaf.signature_key().as_slice().to_vec()))
+                    })
+                    .await?
+                    .flatten();
+                due.retain(|key| Some(key) != own.as_ref());
+            }
+            self.with_loaded(|mls| {
+                mls.drop_leaf_keys(&due);
+                Ok(())
+            })
+            .await?;
+            info!(dropped = due.len(), "hadron: dropped keys our leaf no longer signs with");
+            ages.1.retain(|key, _| !due.contains(key));
+        }
+        let since = ages.0.1;
+        if stored.as_ref() != Some(&ages) {
+            let blob = rmp_serde::to_vec(&ages).map_err(mls_err)?;
+            store.set_custom_value_no_read(LEAF_KEY_AGES_KEY, blob).await?;
+        }
+        if now.saturating_sub(since) >= life && self.lowest_of_ours().await? {
+            info!("hadron: our leaf has signed with one key long enough");
+            self.rekey_leaves_later();
+        }
+        Ok(())
+    }
+
+    /// Change the key our leaf signs with and move every room's leaf to
+    /// it: done when a device leaves our device group, and when the key is
+    /// old ([`Self::age_leaf_keys`]). A device that left holds neither the
+    /// new key nor anything our device group says afterwards.
+    // Shortcut: one device does all of it, at once; if it stops half way
+    // the rest is left to whichever device of ours next reconciles each
+    // room (`reconcile_as`: `behind`). Rate-limit and order by activity
+    // for many rooms.
+    pub(crate) async fn rekey_leaves(&self) -> Result<()> {
+        // The key we hold signs for the next one, so no long-lived secret
+        // of the user's is needed.
+        let grace_ms = self.key_package_grace_ms();
+        let (signer, identity) = self.with_loaded(|mls| mls.next_leaf_key(None)).await?;
+        // Have our homeserver witness that a session still logged in made
+        // the move: a device that was logged out cannot get that for a
+        // move of its own (`docs/hadron/INVARIANTS.md` S15).
+        let identity = self.witnessed(identity).await;
+        self.with_loaded(|mls| {
+            mls.adopt_leaf_key(signer, identity);
+            mls.retire_key_packages(grace_ms);
+            Ok(())
+        })
+        .await?;
+        info!("hadron: changing our leaf's key");
+        self.rotate_leaves().await?;
+        self.republish_key_packages();
+        Ok(())
+    }
+
     /// Where a user's devices share a leaf: fail unless our leaf's line
     /// names a succession key (the user set recovery up). Until it does,
     /// our leaf goes into no room and no KeyPackage is published for it.
@@ -369,6 +566,7 @@ impl Photon {
         let pin = crate::photon::identity::succession_public(&secret)
             .ok_or_else(|| mls_err("a succession key we cannot read back"))?;
         let (signer, identity) = self.with_loaded(|mls| mls.next_leaf_key(Some(pin))).await?;
+        let identity = self.witnessed(identity).await;
         self.with_loaded(|mls| {
             mls.adopt_leaf_key(signer, identity);
             Ok(())
@@ -478,6 +676,7 @@ impl Photon {
             None => None,
         };
         let mut seen = stored.clone().filter(|(at, _)| *at == generation).unwrap_or_default().1;
+        let left = seen.iter().any(|device| !now.contains(device));
         // A device new to the group has seen nothing said in it earlier,
         // so the device of the lowest id among those already there sends
         // it the KeyPackages published for our leaf, with the key they
@@ -498,6 +697,9 @@ impl Photon {
             if let Err(error) = self.share_key_packages(&packed).await {
                 warn!(?error, "hadron: could not give a new device of ours our key packages");
             }
+        }
+        if left && now.first().map(|lowest| &**lowest) == Some(own) {
+            self.rekey_leaves_later();
         }
         Ok(())
     }

@@ -510,6 +510,9 @@ impl Photon {
                 let vanilla = held.vanilla;
                 // Hadron: the epoch an external commit started, if this is one.
                 let mut joined = None;
+                // One leaf per user: the identity the commit moved its
+                // author's leaf to, if to another key.
+                let mut moved = None;
                 let outcome = mls.apply(
                     room_id,
                     &pdu.event_id,
@@ -590,6 +593,12 @@ impl Photon {
                         };
                         let usurps = match (&was, staged.update_path_leaf_node()) {
                             (Some(was), Some(leaf)) => {
+                                if was.signature_key != leaf.signature_key().as_slice()
+                                    && device_of(leaf.credential())
+                                        .is_some_and(|(_, device)| device == super::SHARED)
+                                {
+                                    moved = Some(leaf.credential().serialized_content().to_vec());
+                                }
                                 !super::succeeds(&was.credential, leaf.credential())
                             }
                             _ => false,
@@ -712,6 +721,13 @@ impl Photon {
                     .filter(|o| !matches!(o, Err((reason, ..)) if reason == AWAITS_LEAF_KEY));
                 if let (Some(epoch), Some(held)) = (joined, mls.epochs.get_mut(room_id)) {
                     held.note_external(epoch);
+                    mls.epochs_dirty = true;
+                }
+                if let (Some(identity), Some(Ok(_)), Some(held)) =
+                    (moved, &outcome, mls.epochs.get_mut(room_id))
+                    && let Some(epoch) = held.epoch_opened_by(&pdu.event_id)
+                {
+                    held.note_moved(epoch, identity);
                     mls.epochs_dirty = true;
                 }
                 match &outcome {

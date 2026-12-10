@@ -216,6 +216,73 @@ pub struct WelcomePayload {
     pub ruling: Option<Ruling>,
 }
 
+/// `POST …/hadron.v1/witness`: have our homeserver sign that a session of
+/// ours, logged in now, said `statement` ([`super::Witness`]).
+pub mod witness {
+    use ruma::{
+        api::{
+            IncomingResponse, Metadata, OutgoingBodyJson, OutgoingRequest,
+            auth_scheme::AccessToken,
+            error::{DeserializationError, IntoHttpError},
+            path_builder::PathBuilder,
+        },
+        exports::http,
+        metadata,
+    };
+    use serde::{Deserialize, Serialize};
+
+    use crate::RumaApiError;
+
+    metadata! {
+        @for Request,
+        method: POST,
+        rate_limited: false,
+        authentication: AccessToken,
+        history: {
+            unstable => "/_matrix/client/unstable/org.matrix.experimental.hadron.v1/witness",
+        },
+    }
+
+    /// The request.
+    #[derive(Clone, Debug, Serialize, OutgoingBodyJson)]
+    pub struct Request {
+        /// What to sign for.
+        pub statement: String,
+    }
+
+    impl OutgoingRequest for Request {
+        type Body = Self;
+        type EndpointError = RumaApiError;
+        type IncomingResponse = Response;
+
+        fn try_into_http_request_inner(
+            self,
+            base_url: &str,
+            path_builder_input: <Self::PathBuilder as PathBuilder>::Input<'_>,
+        ) -> Result<http::Request<Self::Body>, IntoHttpError> {
+            let url = Self::make_endpoint_url(path_builder_input, base_url, &[], "")?;
+            Ok(http::Request::builder().method(Self::METHOD).uri(url).body(self)?)
+        }
+    }
+
+    /// The response.
+    #[derive(Clone, Debug, Deserialize)]
+    pub struct Response {
+        /// The server's word.
+        pub witness: super::super::Witness,
+    }
+
+    impl IncomingResponse for Response {
+        type EndpointError = RumaApiError;
+
+        fn try_from_http_response_inner(
+            response: http::Response<&[u8]>,
+        ) -> Result<Self, DeserializationError> {
+            Ok(serde_json::from_slice(response.body())?)
+        }
+    }
+}
+
 /// `POST …/rooms/{room_id}/commits`: report a commit to the room's arbiter
 /// through our own homeserver.
 pub mod report {
@@ -669,6 +736,9 @@ impl Photon {
                 true => self.master_in(room_id, user).await?,
                 false => None,
             };
+            if shared {
+                self.note_witness_keys(user.server_name()).await;
+            }
             if let (Some(master), Some(masters)) = (master, &mut wanted.masters) {
                 // No device of theirs is looked for: a leaf is checked
                 // against the master key alone, and a KeyPackage of theirs
@@ -1490,6 +1560,20 @@ impl Photon {
             )
             .await?
             .flatten();
+        if rekeyed {
+            let commit = pdu.event_id.clone();
+            self.with_loaded(|mls| {
+                let identity = mls.identity.clone();
+                if let Some(held) = mls.epochs.get_mut(room_id)
+                    && let Some(epoch) = held.epoch_opened_by(&commit)
+                {
+                    held.note_moved(epoch, identity);
+                    mls.epochs_dirty = true;
+                }
+                Ok(())
+            })
+            .await?;
+        }
         // Our other devices follow the commit with the leaf's new key.
         let signer = match (rekeyed, &newer) {
             (true, Some(newer)) => Some(rmp_serde::to_vec(newer).map_err(mls_err)?),
@@ -1760,12 +1844,74 @@ impl Photon {
         self.pull_log(room_id).await;
     }
 
-    /// A server's ed25519 signing keys (the arbiter's), fetched through our
-    /// homeserver and kept until the key object's `valid_until_ts` (or
-    /// until `fresh` asks again, after a signature failed against what we
-    /// hold: a key rotated before the old one expired): the current and
-    /// old keys of each key object that carries the server's own signature
-    /// by a current key.
+    /// Have our homeserver witness the last link of `identity` (a shared
+    /// leaf's, JSON): the key our leaf just moved to. Unchanged if it will
+    /// not (no such endpoint, or unreachable after a few tries).
+    // Shortcut: best effort. A move left unwitnessed loses to a fork of
+    // the same key that a device got witnessed while it was still logged
+    // in; witness the link again at resync if that bites.
+    pub(crate) async fn witnessed(&self, identity: Vec<u8>) -> Vec<u8> {
+        let Ok(mut parsed) = serde_json::from_slice::<super::Identity>(&identity) else {
+            return identity;
+        };
+        let Some(statement) = parsed.link_statement(parsed.chain.len().wrapping_sub(1)) else {
+            return identity;
+        };
+        for attempt in 0..3u64 {
+            let request = witness::Request { statement: statement.clone() };
+            match self.client.send(request).await {
+                Ok(response) => {
+                    if let Some(link) = parsed.chain.last_mut() {
+                        link.witness = Some(response.witness);
+                    }
+                    return serde_json::to_vec(&parsed).unwrap_or(identity);
+                }
+                // It answered, and will not: no such endpoint, most likely.
+                Err(error) if error.as_client_api_error().is_some() => {
+                    debug!(?error, "hadron: our homeserver witnesses nothing");
+                    break;
+                }
+                Err(error) => {
+                    warn!(
+                        ?error,
+                        attempt, "hadron: our homeserver did not witness our leaf's move"
+                    );
+                    let wait = Duration::from_millis(500 * (attempt + 1));
+                    sleep(wait).await;
+                }
+            }
+        }
+        identity
+    }
+
+    /// Hold `server`'s keys where [`super::succeeds`] can read them: it
+    /// judges witnesses, and cannot wait for a fetch.
+    // Shortcut: asked for once a session per server; a key the server
+    // rotates to after that is not known until restart.
+    pub(crate) async fn note_witness_keys(&self, server: &ServerName) {
+        if !self.state().fermion.witness_asked.lock().unwrap().insert(server.to_owned()) {
+            return;
+        }
+        match self.server_keys(server, false).await {
+            Ok(keys) => {
+                let mut known = super::WITNESS_KEYS.lock().unwrap();
+                let known = known.entry(server.to_owned()).or_default();
+                for key in keys {
+                    if !known.contains(&key) {
+                        known.push(key);
+                    }
+                }
+            }
+            Err(error) => debug!(%server, ?error, "hadron: no keys to judge its witnesses by"),
+        }
+    }
+
+    /// A server's ed25519 signing keys (the arbiter's, or a homeserver's
+    /// whose witnesses we judge), fetched through our homeserver and kept
+    /// until the key object's `valid_until_ts` (or until `fresh` asks
+    /// again, after a signature failed against what we hold: a key rotated
+    /// before the old one expired): the current and old keys of each key
+    /// object that carries the server's own signature by a current key.
     async fn server_keys(&self, server: &ServerName, fresh: bool) -> Result<Vec<Ed25519PublicKey>> {
         let mut cache = self.state().fermion.server_keys.lock().await;
         if !fresh
