@@ -431,6 +431,12 @@ impl Photon {
         let Plaintext { event_type, content } = serde_json::from_slice(plaintext)?;
         let claim = content.get("devices").and_then(|d| d.as_str()).map(ToOwned::to_owned);
         self.check_devices(&user, claim).await;
+        // Where the sending device takes a sealed request, if it said.
+        let reply_to = content
+            .get(crate::photon::transport::REPLY_FIELD)
+            .and_then(|key| key.as_str())
+            .and_then(|key| Base64::<ruma::serde::base64::Standard>::parse(key).ok())
+            .map(Base64::into_inner);
         if event_type == PhotonEphemeralContent::TYPE {
             let content: PhotonEphemeralContent = serde_json::from_value(content)?;
             return self.receive_ephemeral(room_id, &user, content.edu).await;
@@ -461,14 +467,29 @@ impl Photon {
             logged.push((event_id.clone(), ruling));
         }
         let outcome = self.ingest(&user, pdu).await?;
-        let device: Option<crate::photon::Peer> = self
-            .client
-            .encryption()
-            .get_device(&user, &device_id)
-            .await
-            .ok()
-            .flatten()
-            .map(Into::into);
+        // A shared leaf does not say which device sent this.
+        // Shortcut: any device of theirs; the sender's slot names the one.
+        let device: Option<crate::photon::Peer> = match device_id == super::SHARED {
+            true => match reply_to {
+                // The device that sent this, whatever the room's state
+                // says of its user by now (a joiner's message may beat
+                // its join, and with it the inbox key).
+                Some(inbox) => Some(crate::photon::Peer::User {
+                    user: user.clone(),
+                    device: super::SHARED.into(),
+                    inbox,
+                }),
+                None => self.user_peer(room_id, &user).await?,
+            },
+            false => self
+                .client
+                .encryption()
+                .get_device(&user, &device_id)
+                .await
+                .ok()
+                .flatten()
+                .map(Into::into),
+        };
         if outcome == Ingested::Parked
             && let Some(device) = device
         {

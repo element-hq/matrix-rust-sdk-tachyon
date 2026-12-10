@@ -260,7 +260,8 @@ impl Photon {
         };
         let _one_at_a_time = self.state().fermion.reconciling.lock().await;
         let _one_epoch = self.state().sending.lock().await;
-        let content = self.my_member_content(MembershipState::Join).await?;
+        let mut content = self.my_member_content(MembershipState::Join).await?;
+        self.with_inbox(Some(room_id), &mut content).await?;
         let (join, _) =
             self.author_as(room_id, &me, "m.room.member", Some(me.as_str()), &content).await?;
         let all: Vec<Pdu> = self

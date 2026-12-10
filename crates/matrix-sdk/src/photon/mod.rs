@@ -156,7 +156,7 @@ pub(crate) struct PhotonState {
     #[cfg(not(feature = "experimental-fermion"))]
     handler: OnceLock<[EventHandlerHandle; 3]>,
     #[cfg(feature = "experimental-fermion")]
-    handler: OnceLock<[EventHandlerHandle; 5]>,
+    handler: OnceLock<[EventHandlerHandle; 6]>,
     /// Event ids we asked a peer for, and which device we asked: we may
     /// accept them from any answer until they arrive.
     wanted: Mutex<HashMap<OwnedRoomId, HashMap<OwnedEventId, OwnedDeviceId>>>,
@@ -389,7 +389,14 @@ impl Client {
                 },
             );
             #[cfg(feature = "experimental-fermion")]
-            return [events, invites, sync, welcomes, mls];
+            let sealed = self.add_event_handler(
+                |event: ToDeviceEvent<fermion::inbox::SealedContent>, client: Client| async move {
+                    let photon = client.photon();
+                    handled(&client, "sealed", photon.receive_sealed(event)).await;
+                },
+            );
+            #[cfg(feature = "experimental-fermion")]
+            return [events, invites, sync, welcomes, mls, sealed];
             #[cfg(not(feature = "experimental-fermion"))]
             [events, invites, sync]
         });
@@ -402,18 +409,31 @@ impl Client {
 pub(crate) enum Peer {
     /// A device, reached by Olm.
     Device(Device),
+    /// A user whose devices share a leaf (hadron): reached by a message
+    /// sealed to their inbox key, see `fermion::inbox`.
+    #[cfg_attr(not(feature = "experimental-fermion"), allow(dead_code))]
+    User {
+        /// The user.
+        user: OwnedUserId,
+        /// The device that spoke, as it names itself; `*` if none did.
+        device: OwnedDeviceId,
+        /// Their inbox key.
+        inbox: Vec<u8>,
+    },
 }
 
 impl Peer {
     pub(crate) fn user_id(&self) -> &UserId {
         match self {
             Self::Device(device) => device.user_id(),
+            Self::User { user, .. } => user,
         }
     }
 
     pub(crate) fn device_id(&self) -> &DeviceId {
         match self {
             Self::Device(device) => device.device_id(),
+            Self::User { device, .. } => device,
         }
     }
 }
@@ -788,9 +808,30 @@ impl Photon {
         });
     }
 
+    /// Whether Olm is unused and device lists are irrelevant: where a
+    /// user's devices share a leaf, every message is either sealed to an
+    /// inbox key or an MLS message (`docs/hadron/DESIGN.md` §6.6).
+    pub(crate) fn olm_off(&self) -> bool {
+        #[cfg(feature = "experimental-fermion")]
+        return self.shared_leaf();
+        #[cfg(not(feature = "experimental-fermion"))]
+        false
+    }
+
     /// Add the hash of our own devices to an outbound payload. The server
-    /// always reports our own device-list changes, so this is fresh.
+    /// always reports our own device-list changes, so this is fresh. Where
+    /// leaves are shared ([`Self::olm_off`]) the payload instead carries
+    /// the key to seal a reply to this device with.
     async fn stamp<T>(&self, content: Raw<T>) -> Result<Raw<T>> {
+        #[cfg(feature = "experimental-fermion")]
+        if self.olm_off() {
+            let mut object: serde_json::Map<String, serde_json::Value> =
+                content.deserialize_as_unchecked().map_err(crate::Error::from)?;
+            let reply =
+                ruma::serde::Base64::<ruma::serde::base64::Standard>::new(self.reply_key().await?);
+            object.insert(transport::REPLY_FIELD.to_owned(), reply.encode().into());
+            return Ok(Raw::new(&object).map_err(crate::Error::from)?.cast_unchecked());
+        }
         let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
         let mut object: serde_json::Map<String, serde_json::Value> =
             content.deserialize_as_unchecked().map_err(crate::Error::from)?;
@@ -801,6 +842,9 @@ impl Photon {
     /// Re-query `sender`'s device list if the hash of its devices that it
     /// claims differs from ours, unless we already did for that claim.
     pub(crate) async fn check_devices(&self, sender: &UserId, claim: Option<String>) {
+        if self.olm_off() {
+            return;
+        }
         let Some(claim) = claim else { return };
         if self.devices_hash(sender).await.is_ok_and(|ours| ours == claim) {
             return;
@@ -1017,6 +1061,10 @@ impl Photon {
         if devices.is_empty() {
             return Ok(());
         }
+        if self.olm_off() {
+            warn!(event_type, "hadron: not sent: nothing goes by Olm where leaves are shared");
+            return Ok(());
+        }
         let failures = self
             .client
             .encryption()
@@ -1040,6 +1088,9 @@ impl Photon {
         claimed_sender: &UserId,
         info: Option<&EncryptionInfo>,
     ) -> std::result::Result<OwnedUserId, String> {
+        if self.olm_off() {
+            return Err("nothing is heard by Olm where leaves are shared".into());
+        }
         let Some(info) = info else {
             return Err("not encrypted".into());
         };
@@ -2145,6 +2196,33 @@ mod send_tests {
         // Still unmatched after the re-query: don't ask again for it.
         photon.check_devices(&bob, Some("changed".into())).await;
         photon.check_devices(&bob, Some("changed again".into())).await;
+    }
+
+    #[cfg(feature = "experimental-fermion")]
+    #[async_test]
+    async fn test_nothing_is_olm_where_leaves_are_shared() {
+        let (client, server) = logged_in_client_with_server().await;
+        // Nobody's keys are asked for.
+        Mock::given(method("POST"))
+            .and(path_regex("/_matrix/client/.*/keys/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let photon = client.photon();
+        photon.share_leaf();
+        let bob = ruma::owned_user_id!("@bob:localhost");
+        let stamped = photon
+            .stamp(ruma::serde::Raw::new(&json!({"body": "hi"})).unwrap().cast_unchecked::<()>())
+            .await
+            .unwrap();
+        // No hash of our devices: only where to answer this device.
+        let stamped: serde_json::Value = stamped.deserialize_as_unchecked().unwrap();
+        assert_eq!(stamped["body"], "hi");
+        assert!(stamped.get("devices").is_none());
+        assert!(stamped["io.element.hadron.reply_to"].is_string());
+        photon.check_devices(&bob, Some("changed".into())).await;
+        assert!(photon.authenticate(&bob, None).await.unwrap_err().contains("Olm"));
     }
 
     #[async_test]

@@ -203,6 +203,17 @@ impl Photon {
             #[cfg(feature = "experimental-fermion")]
             SyncBody::Join { events } => self.on_join(&room_id, &sender, &device, events).await,
             #[cfg(feature = "experimental-fermion")]
+            SyncBody::Invite { bundle } => {
+                let bundle: PhotonInviteContent =
+                    serde_json::from_slice(&self.unpack(bundle).await?)?;
+                if bundle.room_id != room_id {
+                    return Ok(Ingested::Dropped("an invite to another room".into()));
+                }
+                self.ingest_invite(&sender, bundle).await
+            }
+            #[cfg(feature = "experimental-fermion")]
+            SyncBody::Welcome { payload } => self.on_welcome(&room_id, device, payload).await,
+            #[cfg(feature = "experimental-fermion")]
             SyncBody::GetGroup => {
                 if !self.is_member(&room_id, &sender).await? {
                     return Ok(Ingested::Dropped("not a member".into()));
@@ -690,14 +701,49 @@ impl Photon {
         Ok(removal.flatten())
     }
 
-    /// Send a repair message to every one of `users`, Olm-encrypted to each
-    /// of their devices.
+    /// Send a repair message to every one of `users`: sealed to those the
+    /// room gives an inbox key (hadron, one leaf per user), Olm-encrypted
+    /// to each device of the rest.
     pub(crate) async fn send_sync_to_users(
         &self,
         users: &[OwnedUserId],
         content: &PhotonSyncContent,
     ) -> Result<()> {
-        self.send_to_users(users, PhotonSyncContent::TYPE, content).await
+        let mut rest = Vec::new();
+        for user in users {
+            #[cfg(feature = "experimental-fermion")]
+            {
+                let inboxes = self.inboxes_of(&content.room_id, user).await?;
+                for inbox in &inboxes {
+                    if let Err(error) = self.seal(user, inbox, None, content).await {
+                        warn!(%user, ?error, "hadron: could not seal a message to a user");
+                    }
+                }
+                if !inboxes.is_empty() {
+                    continue;
+                }
+            }
+            // Our own devices, where they share a leaf: sealed to the
+            // key they all hold, not Olm to each.
+            #[cfg(feature = "experimental-fermion")]
+            if self.shared_leaf()
+                && Some(&**user) == self.client.user_id()
+                && self.seal_to_devices(None, content).await?
+            {
+                continue;
+            }
+            // Nobody else is reached by Olm there: an invitee has their
+            // Welcome, and hears the rest once their join gives a key.
+            if self.olm_off() {
+                continue;
+            }
+            #[cfg(feature = "experimental-fermion")]
+            if Some(&**user) == self.client.user_id() {
+                self.state().fermion.olm_to_own.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            rest.push(user.clone());
+        }
+        self.send_to_users(&rest, PhotonSyncContent::TYPE, content).await
     }
 
     pub(crate) async fn send_sync(
@@ -707,7 +753,33 @@ impl Photon {
         body: SyncBody,
     ) -> Result<()> {
         let content = PhotonSyncContent { room_id: room_id.to_owned(), body };
-        let Peer::Device(device) = device;
+        let device = match device {
+            Peer::Device(device) => device,
+            #[cfg(feature = "experimental-fermion")]
+            Peer::User { user, device, inbox } => {
+                return self.seal(user, inbox, Some(device), &content).await;
+            }
+            #[cfg(not(feature = "experimental-fermion"))]
+            Peer::User { .. } => return Ok(()),
+        };
+        #[cfg(feature = "experimental-fermion")]
+        if self.shared_leaf()
+            && Some(device.user_id()) == self.client.user_id()
+            && self.seal_to_devices(Some(device.device_id()), &content).await?
+        {
+            return Ok(());
+        }
+        if self.olm_off() {
+            warn!(
+                kind = content.body.kind(),
+                "hadron: not sent: nothing goes by Olm where leaves are shared"
+            );
+            return Ok(());
+        }
+        #[cfg(feature = "experimental-fermion")]
+        if Some(device.user_id()) == self.client.user_id() {
+            self.state().fermion.olm_to_own.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let failures = self
             .client
             .encryption()
