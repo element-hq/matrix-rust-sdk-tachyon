@@ -246,6 +246,26 @@ impl MatrixMockServer {
         new_client
     }
 
+    /// Delete one of `user`'s devices from the server, as a logout does,
+    /// and sync the device list change to `clients_to_update`.
+    pub async fn delete_device(
+        &self,
+        user: &UserId,
+        device_id: &DeviceId,
+        clients_to_update: Vec<&Client>,
+    ) {
+        if let Some(devices) = self.keys.lock().unwrap().device.get_mut(user) {
+            devices.remove(device_id.as_str());
+        }
+        for client in clients_to_update {
+            self.mock_sync()
+                .ok_and_run(client, |builder| {
+                    builder.add_change_device(user);
+                })
+                .await;
+        }
+    }
+
     /// Serve no device keys for `user` from now on, as when their server
     /// cannot be reached over federation. Clients that have already
     /// queried them keep what they hold.
@@ -1028,6 +1048,11 @@ pub struct MockArbiter {
     pub stale_reads: Arc<std::sync::atomic::AtomicUsize>,
     /// The log of each room, by room id.
     pub rooms: Arc<Mutex<BTreeMap<String, MockLog>>>,
+    /// Access tokens of sessions the homeserver has logged out, for which
+    /// hadron's `/witness` endpoint signs nothing.
+    pub logged_out: Arc<Mutex<Vec<String>>>,
+    /// How many statements `/witness` has signed.
+    pub witnessed: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A mock arbiter's log for one room: its rulings in order, and for a
@@ -1092,8 +1117,9 @@ impl MatrixMockServer {
     /// per room and answers every commit reported to it with a signed
     /// ruling (the same ruling again if the commit is reported twice). It
     /// also serves its signing keys at `/_matrix/key/v2/server` and
-    /// `/_matrix/key/v2/query`, under whatever server name it is asked for.
-    /// Returns its state and the switches that make it misbehave.
+    /// `/_matrix/key/v2/query`, under whatever server name it is asked for,
+    /// and hadron's `/witness` endpoint. Returns its state and the switches
+    /// that make it misbehave.
     pub async fn mock_fermion_arbiter(&self) -> MockArbiter {
         let handle = MockArbiter::default();
         let rooms = handle.rooms.clone();
@@ -1107,6 +1133,37 @@ impl MatrixMockServer {
         };
         let fermion =
             r"^/_matrix/client/unstable/org\.matrix\.experimental\.fermion\.v1/rooms/[^/]+";
+
+        // Hadron's `/witness`: the homeserver signs a statement made by a
+        // session that is logged in, with a running count (kept per server
+        // here, per user on a real homeserver).
+        let (witness_sign, witness_tokens) = (sign.clone(), token_map.clone());
+        let (logged_out, witnessed) = (handle.logged_out.clone(), handle.witnessed.clone());
+        Mock::given(method("POST"))
+            .and(path_regex(
+                r"^/_matrix/client/unstable/org\.matrix\.experimental\.hadron\.v1/witness$",
+            ))
+            .respond_with(move |request: &Request| {
+                let auth = request.headers.get("authorization").unwrap().to_str().unwrap();
+                let user = witness_tokens.lock().unwrap().get(auth).cloned();
+                let out = logged_out.lock().unwrap().iter().any(|token| auth.ends_with(token));
+                let (Some(user), false) = (user, out) else {
+                    return ResponseTemplate::new(401)
+                        .set_body_json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "out" }));
+                };
+                let body: serde_json::Value = request.body_json().unwrap();
+                let witness = witness_sign(
+                    user.server_name().as_str(),
+                    json!({
+                        "user_id": user,
+                        "statement": body["statement"],
+                        "index": witnessed.fetch_add(1, Ordering::Relaxed),
+                    }),
+                );
+                ResponseTemplate::new(200).set_body_json(json!({ "witness": witness }))
+            })
+            .mount(&self.server)
+            .await;
 
         let submit_rooms = rooms.clone();
         let submit_sign = sign.clone();
