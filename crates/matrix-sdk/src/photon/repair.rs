@@ -47,6 +47,8 @@ impl Photon {
     /// tells us. Call on startup and every so often.
     #[instrument(skip(self), fields(me = ?self.client.user_id()))]
     pub async fn resync(&self) -> Result<()> {
+        #[cfg(feature = "experimental-fermion")]
+        self.top_up_key_packages().await?;
         for room in self.client.joined_rooms().into_iter().filter(|r| r.is_photon()) {
             let room_id = room.room_id();
             let Some(found) = self

@@ -1,0 +1,430 @@
+//! MLS KeyPackages published as Matrix one-time keys.
+//!
+//! A device publishes fresh KeyPackages under the one-time key algorithm
+//! [`KEY_PACKAGE_ALGORITHM`], plus one last-resort package as its fallback
+//! key, each signed with the device's ed25519 key in the shape of a
+//! `signed_curve25519` key (`{"key", "signatures", "fallback"}`), so servers
+//! and clients that handle one-time keys generically need no changes. A
+//! member about to add the device claims one with `/keys/claim` and checks
+//! the signature against the device's key from `/keys/query`: the server
+//! can't substitute a package of its own, and the package's credential must
+//! name the device.
+
+use std::collections::BTreeMap;
+
+use matrix_sdk_base::crypto::vodozemac::Ed25519Signature;
+use openmls::prelude::{
+    tls_codec::{Deserialize as _, Serialize as _},
+    *,
+};
+use ruma::{
+    DeviceKeyAlgorithm, DeviceKeyId, OneTimeKeyAlgorithm, OneTimeKeyId, OwnedDeviceKeyId,
+    OwnedUserId, UInt,
+    api::client::keys::{claim_keys, upload_keys},
+    canonical_json::to_canonical_value,
+    encryption::OneTimeKey,
+    serde::{Base64, Raw},
+};
+use serde::{Deserialize, Serialize};
+use tracing::{debug, warn};
+
+use super::{CIPHERSUITE, mls_err as mls, verify_identity};
+use crate::{
+    encryption::identities::Device,
+    photon::{Photon, Result},
+};
+
+/// The one-time key algorithm KeyPackages are published under.
+pub const KEY_PACKAGE_ALGORITHM: &str = "org.matrix.experimental.fermion.v1.key_package";
+
+/// How many packages to keep on the server.
+pub(super) const WANTED: u64 = 10;
+
+/// The packages' lifetimes: a year for the fallback, twelve weeks (OpenMLS's
+/// default) for a one-time one. A bundle's private keys are deleted when
+/// its lifetime ends, or, for a fallback, a grace period after the next
+/// fallback is uploaded (see [`super::TrackedKeyPackage`]).
+const FALLBACK_LIFETIME_SECS: u64 = 60 * 60 * 24 * 365;
+const ONE_TIME_LIFETIME_SECS: u64 = 60 * 60 * 24 * 7 * 12;
+
+/// A published KeyPackage: a signed one-time key whose `key` is the
+/// TLS-serialised package.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PublishedKeyPackage {
+    /// The KeyPackage.
+    pub key: Base64,
+    /// Device signatures over the canonical JSON of the other fields.
+    pub signatures: BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceKeyId, String>>,
+    /// Whether this is the last-resort package.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
+}
+
+impl PublishedKeyPackage {
+    fn signable(&self) -> Result<String> {
+        let mut object = serde_json::json!({ "key": self.key });
+        if self.fallback {
+            object["fallback"] = true.into();
+        }
+        Ok(to_canonical_value(object).map_err(mls)?.to_string())
+    }
+}
+
+fn lifetime_of(fallback: bool) -> u64 {
+    if fallback { FALLBACK_LIFETIME_SECS } else { ONE_TIME_LIFETIME_SECS }
+}
+
+impl Photon {
+    /// Keep [`WANTED`] KeyPackages on the server, and a fallback one.
+    /// Call once syncing works and every so often: there is no cheaper
+    /// count than an empty upload's response.
+    // Shortcut: the fallback is re-uploaded every time packages run low;
+    // read the sync key counts instead if that gets noisy.
+    pub async fn top_up_key_packages(&self) -> Result<()> {
+        let count = self.upload_key_packages(0).await?;
+        if count * 2 < WANTED {
+            self.upload_key_packages(WANTED - count).await?;
+        }
+        Ok(())
+    }
+
+    /// Publish `count` fresh KeyPackages (and, if any, a fresh fallback).
+    /// Returns how many one-time ones the server now holds.
+    pub(crate) async fn upload_key_packages(&self, count: u64) -> Result<u64> {
+        let mut request = upload_keys::v3::Request::new();
+        if count > 0 {
+            let grace_ms = self.key_package_grace_ms();
+            let packages = self
+                .with_loaded(|state| {
+                    let (provider, signer, credential) =
+                        (&state.provider, &state.signer, state.credential());
+                    let mut packages = Vec::new();
+                    for fallback in (0..count).map(|_| false).chain([true]) {
+                        let mut builder = KeyPackage::builder()
+                            .key_package_lifetime(Lifetime::new(lifetime_of(fallback)));
+                        if fallback {
+                            // The fork checks a KeyPackage's extensions
+                            // against its leaf's capabilities, which do not
+                            // list LastResort by default.
+                            builder = builder.mark_as_last_resort().leaf_node_capabilities(
+                                Capabilities::new(
+                                    None,
+                                    None,
+                                    Some(&[ExtensionType::LastResort]),
+                                    None,
+                                    None,
+                                ),
+                            );
+                        }
+                        let bundle = builder
+                            .build(CIPHERSUITE, provider, signer, credential.clone())
+                            .map_err(mls)?;
+                        let package = bundle.key_package();
+                        let id = package.hash_ref(provider.crypto()).map_err(mls)?;
+                        let bytes = package.tls_serialize_detached().map_err(mls)?;
+                        packages.push((id, bytes, fallback));
+                    }
+                    for (id, _, fallback) in &packages {
+                        state.track_key_package(
+                            id.clone(),
+                            *fallback,
+                            lifetime_of(*fallback) * 1000,
+                            grace_ms,
+                        );
+                    }
+                    Ok(packages)
+                })
+                .await?;
+            for (id, bytes, fallback) in packages {
+                let mut published = PublishedKeyPackage {
+                    key: Base64::new(bytes),
+                    signatures: BTreeMap::new(),
+                    fallback,
+                };
+                published.signatures = self.sign(&published.signable()?).await?;
+                let name: String = id.as_slice().iter().map(|b| format!("{b:02x}")).collect();
+                let key_id = OneTimeKeyId::from_parts(
+                    OneTimeKeyAlgorithm::from(KEY_PACKAGE_ALGORITHM),
+                    name.as_str().into(),
+                );
+                let keys =
+                    if fallback { &mut request.fallback_keys } else { &mut request.one_time_keys };
+                keys.insert(key_id, Raw::from_json(serde_json::value::to_raw_value(&published)?));
+            }
+        }
+        let response = self.client.send(request).await.map_err(crate::Error::from)?;
+        let held = response
+            .one_time_key_counts
+            .get(&OneTimeKeyAlgorithm::from(KEY_PACKAGE_ALGORITHM))
+            .copied()
+            .unwrap_or(UInt::MIN)
+            .into();
+        debug!(uploaded = count, held, "fermion: key packages on the server");
+        Ok(held)
+    }
+
+    /// Sign `message` with our device key, as `{user: {"ed25519:DEVICE":
+    /// sig}}`.
+    pub(super) async fn sign(
+        &self,
+        message: &str,
+    ) -> Result<BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceKeyId, String>>> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(crate::Error::NoOlmMachine)?;
+        let signatures = olm.sign(message).await.map_err(crate::Error::from)?;
+        // Only the device's own signature: the master key's is of no use to
+        // a verifier that only has the device list.
+        let device_key_id = DeviceKeyId::from_parts(
+            DeviceKeyAlgorithm::Ed25519,
+            self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?,
+        );
+        let mut map: BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceKeyId, String>> =
+            serde_json::from_value(serde_json::to_value(&signatures)?)?;
+        for signatures in map.values_mut() {
+            signatures.retain(|key_id, _| *key_id == device_key_id);
+        }
+        Ok(map)
+    }
+
+    /// Claim and verify a KeyPackage of each of `devices`. Devices that have
+    /// none on the server, or whose package fails to verify, are left out
+    /// (and logged); the caller tries again another time.
+    #[allow(dead_code)] // Until the first commit that adds a device.
+    pub(crate) async fn claim_key_packages(
+        &self,
+        devices: &[Device],
+    ) -> Result<Vec<(Device, KeyPackage)>> {
+        if devices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut wanted: BTreeMap<OwnedUserId, BTreeMap<_, _>> = BTreeMap::new();
+        for device in devices {
+            wanted.entry(device.user_id().to_owned()).or_default().insert(
+                device.device_id().to_owned(),
+                OneTimeKeyAlgorithm::from(KEY_PACKAGE_ALGORITHM),
+            );
+        }
+        let one_time_keys = self
+            .client
+            .send(claim_keys::v3::Request::new(wanted))
+            .await
+            .map_err(crate::Error::from)?
+            .one_time_keys;
+        let mut claimed = Vec::new();
+        for device in devices {
+            let found = one_time_keys
+                .get(device.user_id())
+                .and_then(|devices| devices.get(device.device_id()))
+                .and_then(|keys| keys.values().next());
+            let Some(raw) = found else {
+                warn!(user = %device.user_id(), device = %device.device_id(), "fermion: no key package to claim");
+                continue;
+            };
+            match self.verify_key_package(device, raw).await {
+                Ok(package) => claimed.push((device.clone(), package)),
+                Err(error) => {
+                    warn!(user = %device.user_id(), device = %device.device_id(), ?error, "fermion: claimed key package refused");
+                }
+            }
+        }
+        Ok(claimed)
+    }
+
+    /// Check a claimed package is signed by `device` and that its leaf's
+    /// identity names the device and carries its signature over the leaf's
+    /// MLS key (what every receiver of the Add will check too).
+    async fn verify_key_package(
+        &self,
+        device: &Device,
+        raw: &Raw<OneTimeKey>,
+    ) -> Result<KeyPackage> {
+        let published: PublishedKeyPackage = raw.deserialize_as_unchecked()?;
+        let key_id = DeviceKeyId::from_parts(DeviceKeyAlgorithm::Ed25519, device.device_id());
+        let signature = published
+            .signatures
+            .get(device.user_id())
+            .and_then(|s| s.get(&key_id))
+            .ok_or_else(|| mls("no device signature"))?;
+        let signature = Ed25519Signature::from_base64(signature).map_err(mls)?;
+        device
+            .ed25519_key()
+            .ok_or_else(|| mls("device has no ed25519 key"))?
+            .verify(published.signable()?.as_bytes(), &signature)
+            .map_err(mls)?;
+        let package = self
+            .with_mls(|provider, _, _| {
+                KeyPackageIn::tls_deserialize_exact(published.key.as_bytes())
+                    .map_err(mls)?
+                    .validate(provider.crypto(), ProtocolVersion::Mls10)
+                    .map_err(mls)
+            })
+            .await?;
+        if package.ciphersuite() != CIPHERSUITE {
+            return Err(mls("unsupported ciphersuite"));
+        }
+        let leaf = package.leaf_node();
+        let key = leaf.signature_key().as_slice();
+        let ed25519 = device.ed25519_key().ok_or_else(|| mls("device has no ed25519 key"))?;
+        let named = verify_identity(leaf.credential(), key, &ed25519);
+        if named.as_ref().map(|(u, d)| (u.as_ref(), d.as_ref()))
+            != Some((device.user_id(), device.device_id()))
+        {
+            return Err(mls("key package leaf is not bound to the device"));
+        }
+        Ok(package)
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use matrix_sdk_test::async_test;
+    use serde_json::json;
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path_regex},
+    };
+
+    use super::*;
+    use crate::test_utils::{
+        client::mock_matrix_session, logged_in_client_with_server, no_retry_test_client_with_server,
+    };
+
+    #[async_test]
+    async fn test_packages_are_signed_by_the_device_and_claimed_only_when_valid() {
+        // Bob publishes: the upload carries WANTED signed packages and a
+        // last-resort fallback.
+        let (bob, bob_server) = no_retry_test_client_with_server().await;
+        let mut session = mock_matrix_session();
+        session.meta.user_id = ruma::owned_user_id!("@bob:localhost");
+        session.meta.device_id = ruma::owned_device_id!("BOBDEVICE");
+        bob.matrix_auth()
+            .restore_session(session, crate::store::RoomLoadSettings::default())
+            .await
+            .unwrap();
+        let uploads: Arc<Mutex<Vec<serde_json::Value>>> = Default::default();
+        let seen = uploads.clone();
+        Mock::given(method("POST"))
+            .and(path_regex("/_matrix/client/.*/keys/upload"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                let count = body["one_time_keys"].as_object().map_or(0, |o| o.len());
+                let held = seen.lock().unwrap().iter().fold(count, |n, b: &serde_json::Value| {
+                    n + b["one_time_keys"].as_object().map_or(0, |o| o.len())
+                });
+                seen.lock().unwrap().push(body);
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"one_time_key_counts": {KEY_PACKAGE_ALGORITHM: held}}))
+            })
+            .mount(&bob_server)
+            .await;
+        bob.photon().top_up_key_packages().await.unwrap();
+        bob.photon().top_up_key_packages().await.unwrap();
+        let uploads = uploads.lock().unwrap().clone();
+        // An empty count query, the top-up, then only a count query.
+        assert_eq!(uploads.len(), 3);
+        let otks = uploads[1]["one_time_keys"].as_object().unwrap();
+        assert_eq!(otks.len(), WANTED as usize);
+        assert!(otks.keys().all(|k| k.starts_with(&format!("{KEY_PACKAGE_ALGORITHM}:"))));
+        let fallbacks = uploads[1]["fallback_keys"].as_object().unwrap();
+        assert_eq!(fallbacks.len(), 1);
+        assert_eq!(fallbacks.values().next().unwrap()["fallback"], json!(true));
+        assert!(uploads[2].get("one_time_keys").is_none_or(|o| o.as_object().unwrap().is_empty()));
+        let (key_id, package) = otks.iter().next().unwrap();
+        let bob_id = bob.user_id().unwrap();
+        let signed_by: Vec<_> =
+            package["signatures"][bob_id.as_str()].as_object().unwrap().keys().cloned().collect();
+        assert_eq!(signed_by, [format!("ed25519:{}", bob.device_id().unwrap())]);
+
+        // Every published bundle is tracked; a new fallback starts the old
+        // one's grace period, and with none it goes at once, one-time
+        // packages and the new fallback staying.
+        let tracked = bob.photon().key_packages_for_testing().await;
+        assert_eq!(tracked.len(), WANTED as usize + 1);
+        let old_fallback = tracked.iter().find(|p| p.fallback).unwrap().id.clone();
+        assert!(bob.photon().key_package_held_for_testing(&old_fallback).await);
+        bob.photon().set_key_package_grace_ms(0);
+        bob.photon().upload_key_packages(1).await.unwrap();
+        let tracked = bob.photon().key_packages_for_testing().await;
+        assert_eq!(tracked.len(), WANTED as usize + 2);
+        assert!(!bob.photon().key_package_held_for_testing(&old_fallback).await);
+        for package in &tracked {
+            assert!(bob.photon().key_package_held_for_testing(&package.id).await);
+        }
+
+        // Alice learns bob's device from the server, then claims.
+        let (alice, alice_server) = logged_in_client_with_server().await;
+        alice.photon().set_require_cross_signed_devices(false);
+        let device_keys = bob.encryption().get_own_device().await.unwrap().unwrap();
+        let device_keys = serde_json::to_value(device_keys.as_device_keys()).unwrap();
+        Mock::given(method("POST"))
+            .and(path_regex("/_matrix/client/.*/keys/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "device_keys": {bob_id: {bob.device_id().unwrap(): device_keys}}
+            })))
+            .mount(&alice_server)
+            .await;
+        let served: Arc<Mutex<serde_json::Value>> = Arc::new(Mutex::new(package.clone()));
+        let serving = served.clone();
+        let (bob_id, bob_device, key_id) =
+            (bob_id.to_owned(), bob.device_id().unwrap().to_owned(), key_id.clone());
+        Mock::given(method("POST"))
+            .and(path_regex("/_matrix/client/.*/keys/claim"))
+            .respond_with(move |_: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "one_time_keys": {&bob_id: {&bob_device: {&key_id: serving.lock().unwrap().clone()}}}
+                }))
+            })
+            .mount(&alice_server)
+            .await;
+        let devices = alice.photon().devices(&[bob.user_id().unwrap().to_owned()]).await.unwrap();
+        assert_eq!(devices.len(), 1);
+        let claimed = alice.photon().claim_key_packages(&devices).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(
+            super::super::device_of(claimed[0].1.leaf_node().credential()),
+            Some((bob.user_id().unwrap().to_owned(), bob.device_id().unwrap().to_owned()))
+        );
+
+        // A package the server swapped for one of its own is refused: the
+        // signature no longer matches bob's device key.
+        let (mallory, _) = logged_in_client_with_server().await;
+        let forged = mallory
+            .photon()
+            .with_mls(|provider, signer, _| {
+                let credential = CredentialWithKey {
+                    credential: BasicCredential::new(super::super::identity(
+                        bob.user_id().unwrap(),
+                        bob.device_id().unwrap(),
+                        signer.public(),
+                        BTreeMap::new(),
+                    ))
+                    .into(),
+                    signature_key: signer.public().into(),
+                };
+                let bundle = KeyPackage::builder()
+                    .build(CIPHERSUITE, provider, signer, credential)
+                    .map_err(mls)?;
+                bundle.key_package().tls_serialize_detached().map_err(mls)
+            })
+            .await
+            .unwrap();
+        let mut swapped = package.clone();
+        swapped["key"] = json!(Base64::<ruma::serde::base64::Standard>::new(forged.clone()));
+        *served.lock().unwrap() = swapped;
+        assert!(alice.photon().claim_key_packages(&devices).await.unwrap().is_empty());
+
+        // Even re-signed as a one-time key by bob's device, the package is
+        // refused: its leaf's identity carries no signature of bob's over
+        // mallory's MLS key.
+        let mut resigned = PublishedKeyPackage {
+            key: Base64::new(forged),
+            signatures: BTreeMap::new(),
+            fallback: false,
+        };
+        resigned.signatures = bob.photon().sign(&resigned.signable().unwrap()).await.unwrap();
+        *served.lock().unwrap() = serde_json::to_value(&resigned).unwrap();
+        assert!(alice.photon().claim_key_packages(&devices).await.unwrap().is_empty());
+    }
+}
