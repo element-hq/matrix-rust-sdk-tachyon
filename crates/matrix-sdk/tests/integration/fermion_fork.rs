@@ -28,6 +28,7 @@ use matrix_sdk::{
             member::{MembershipState, RoomMemberEventContent},
             message::RoomMessageEventContent,
         },
+        int,
         serde::Base64,
     },
     test_utils::mocks::{
@@ -1194,4 +1195,125 @@ async fn test_a_joiner_is_sent_state_concurrent_with_its_invite() {
     let bob_seen =
         carl.get_room(&room_id).unwrap().get_member_no_sync(bob.user_id().unwrap()).await;
     assert_eq!(bob_seen.unwrap().unwrap().display_name(), Some("early"));
+}
+
+/// An honest state change made concurrently with a commit counts under
+/// that commit's seal, because the sealed state still authorises its
+/// sender, so the room ends up with both changes.
+#[async_test]
+async fn test_a_state_change_concurrent_with_a_commit_counts() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, _arbiter) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+    let bob_room = bob.get_room(&room_id).unwrap();
+
+    alice_room.update_power_levels(vec![(bob.user_id().unwrap(), int!(50))]).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    deliver(&server, &queue, &bob).await;
+
+    // Alice sets the topic and seals it; bob, not knowing, renames the
+    // room and seals that: a fork, and alice's commit had not seen bob's
+    // rename.
+    alice_room.set_room_topic("sealed").await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    bob_room.set_name("late".to_owned()).await.unwrap();
+    bob.photon().reconcile_now_for_testing(&room_id).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob], &room_id).await;
+    for _ in 0..3 {
+        for client in [&alice, &bob] {
+            client.photon().reconcile(&room_id).await.unwrap();
+            deliver(&server, &queue, client).await;
+        }
+    }
+    for room in [&alice_room, &bob_room] {
+        assert_eq!(room.name().as_deref(), Some("late"));
+        assert_eq!(room.topic().as_deref(), Some("sealed"));
+    }
+}
+
+/// Two halves of a partitioned room that each kick a member of the other
+/// merge again when the partition heals. With membership decided by the
+/// MLS tree alone, each half would remove the other from its tree, encrypt
+/// only to itself, and never hear from the other again. Here membership is
+/// room state, resolved over the whole DAG by every client, and the arbiter
+/// names one branch among the commits: alice's kick of bob stands, bob's
+/// kick of carl (made by a user who had already been kicked) does not, and
+/// alice and carl go on talking.
+#[async_test]
+async fn test_two_camps_kicking_each_other_merge_after_the_split() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, carl, room_id, arbiter) = joined_trio(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+    let bob_room = bob.get_room(&room_id).unwrap();
+    alice_room.update_power_levels(vec![(bob.user_id().unwrap(), int!(50))]).await.unwrap();
+    deliver(&server, &queue, &bob).await;
+    deliver(&server, &queue, &carl).await;
+
+    // The partition: {alice, carl} and {bob}, with bob cut off from the
+    // arbiter too.
+    arbiter.cut.lock().unwrap().push(bob.user_id().unwrap().to_owned());
+    alice_room.kick_user(bob.user_id().unwrap(), None).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    deliver(&server, &queue, &carl).await;
+    bob_room.kick_user(carl.user_id().unwrap(), None).await.unwrap();
+    // Bob is leaf 1, so left to himself he would commit only after the
+    // delay for his rank.
+    bob.photon().reconcile_now_for_testing(&room_id).await.unwrap();
+    assert_eq!(group(&alice, &room_id).await.1, {
+        let mut v = vec![device(&alice), device(&carl)];
+        v.sort();
+        v
+    });
+    assert_eq!(group(&bob, &room_id).await.1, {
+        let mut v = vec![device(&alice), device(&bob)];
+        v.sort();
+        v
+    });
+    send(&alice, &room_id, "in camp a").await;
+    send(&bob, &room_id, "in camp b").await;
+    deliver(&server, &queue, &carl).await;
+    assert_eq!(timeline_bodies(&carl, &room_id).await.last().unwrap(), "in camp a");
+
+    // The partition heals: everything queued is delivered, and the room
+    // settles.
+    arbiter.cut.lock().unwrap().clear();
+    settle(&server, &queue, &[&alice, &carl], &room_id).await;
+    for _ in 0..3 {
+        for client in [&alice, &bob, &carl] {
+            deliver(&server, &queue, client).await;
+        }
+        bob.photon().reconcile(&room_id).await.unwrap();
+    }
+    let mut camp_a = vec![device(&alice), device(&carl)];
+    camp_a.sort();
+    assert_eq!(group(&alice, &room_id).await.1, camp_a);
+    assert_eq!(group(&carl, &room_id).await.1, camp_a);
+    for client in [&alice, &carl] {
+        let room = client.get_room(&room_id).unwrap();
+        let bob_seen = room.get_member_no_sync(bob.user_id().unwrap()).await.unwrap().unwrap();
+        assert_eq!(*bob_seen.membership(), MembershipState::Leave, "{}", client.user_id().unwrap());
+        let carl_seen = room.get_member_no_sync(carl.user_id().unwrap()).await.unwrap().unwrap();
+        assert_eq!(*carl_seen.membership(), MembershipState::Join, "{}", client.user_id().unwrap());
+    }
+    assert_eq!(bobs_group(&bob, &room_id).await, None, "bob is out");
+    send(&alice, &room_id, "merged").await;
+    send(&carl, &room_id, "both ways").await;
+    deliver(&server, &queue, &carl).await;
+    deliver(&server, &queue, &alice).await;
+    // Concurrent, so canonical order decides which comes last.
+    for client in [&alice, &carl] {
+        let bodies = timeline_bodies(client, &room_id).await;
+        let tail = &bodies[bodies.len() - 2..];
+        assert!(tail.contains(&"merged".to_owned()), "{}: {bodies:?}", client.user_id().unwrap());
+        assert!(
+            tail.contains(&"both ways".to_owned()),
+            "{}: {bodies:?}",
+            client.user_id().unwrap()
+        );
+    }
+    assert!(!timeline_bodies(&bob, &room_id).await.contains(&"merged".to_owned()));
 }

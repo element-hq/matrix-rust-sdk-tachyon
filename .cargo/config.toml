@@ -14,3 +14,8 @@ rustflags = ["-C", "target-feature=+neon,+aes,+sha2,+pmuv3"]
 
 [env]
 IPHONEOS_DEPLOYMENT_TARGET = "16.0"
+# In debug builds the futures of the largest photon integration tests (for
+# example fermion_fork::test_two_camps_kicking_each_other_merge_after_the_split)
+# overflow the 2 MiB default stack of a test thread, which is where
+# `block_on` polls them.
+RUST_MIN_STACK = "8388608"
