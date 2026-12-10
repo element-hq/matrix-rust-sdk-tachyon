@@ -22,7 +22,14 @@ use matrix_sdk::{
         arbiter::{COMMIT_TYPE, CommitContent},
         arbiter_room, commit_name,
     },
-    ruma::{OwnedRoomId, UserId, events::room::message::RoomMessageEventContent, serde::Base64},
+    ruma::{
+        OwnedRoomId, UserId,
+        events::room::{
+            member::{MembershipState, RoomMemberEventContent},
+            message::RoomMessageEventContent,
+        },
+        serde::Base64,
+    },
     test_utils::mocks::{
         MatrixMockServer,
         encryption::{MockArbiter, PendingToDeviceMessages},
@@ -789,4 +796,402 @@ async fn test_a_deep_fork_keeps_every_branchs_messages() {
     assert_eq!(resolution_base(&alice, &room_id).await, alices_branch);
     assert_eq!(group(&alice, &room_id).await.0, 4);
     assert_eq!(bobs_group(&bob, &room_id).await, Some(4));
+}
+
+/// A joiner whose Welcome arrives late, after commits and messages built on
+/// events from an epoch it never held, still converges on the room. What
+/// lies between its invite bundle and its Welcome, and the parents of every
+/// later commit, reach it through repair (`docs/boson/DESIGN.md` §5).
+#[async_test]
+async fn test_a_joiner_behind_a_gap_it_cannot_read_catches_up_by_repair() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, _arbiter) = joined_pair_with(&server, &queue).await;
+    let carl = carl_for(&server, &alice, &bob).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+
+    // Alice renames the room and rotates (epoch 2). The invite bundle is a
+    // snapshot of that epoch; what follows under it carl will never read.
+    alice_room.set_name("renamed".to_owned()).await.unwrap();
+    rotate(&alice, &room_id).await;
+    deliver(&server, &queue, &bob).await;
+    alice_room.invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    // The invite's reconcile adds carl (epoch 3) while bob, not yet
+    // knowing, chats under 2: a parent of everything after it that carl
+    // is never sent.
+    send(&bob, &room_id, "under one").await;
+    deliver(&server, &queue, &alice).await;
+    deliver(&server, &queue, &bob).await;
+    // Alice chats under 3, rotates (epoch 4, sent under 3) and bob chats
+    // under 4, all before carl hears a thing.
+    send(&alice, &room_id, "under two").await;
+    deliver(&server, &queue, &bob).await;
+    rotate(&alice, &room_id).await;
+    deliver(&server, &queue, &bob).await;
+    send(&bob, &room_id, "under three").await;
+    deliver(&server, &queue, &alice).await;
+    // Carl's inbox: the invite, the Welcome, the epoch 4 commit and bob's
+    // message. Reorder it so that the Welcome arrives last.
+    {
+        let mut queue = queue.lock().unwrap();
+        let inbox = queue
+            .get_mut(carl.user_id().unwrap())
+            .unwrap()
+            .get_mut(carl.device_id().unwrap())
+            .unwrap();
+        let types: Vec<String> = inbox
+            .iter()
+            .map(|m| {
+                m.deserialize_as::<serde_json::Value>().unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        // Two Olm envelopes from alice: the invite bundle, then the Welcome.
+        let at = types
+            .iter()
+            .rposition(|t| t == "m.room.encrypted")
+            .unwrap_or_else(|| panic!("{types:?}"));
+        assert_eq!(types.iter().filter(|t| *t == "m.room.encrypted").count(), 2, "{types:?}");
+        let welcome = inbox.remove(at);
+        inbox.push(welcome);
+    }
+    deliver(&server, &queue, &carl).await;
+    assert_eq!(bobs_group(&carl, &room_id).await, Some(3), "epoch 4 waits for its parents");
+    let carl_room = carl.get_room(&room_id).unwrap();
+    carl_room.join().await.unwrap();
+
+    // Repair: carl asks for the commit's parents and the peers answer,
+    // until nothing more is sent.
+    for _ in 0..6 {
+        let mut moved = false;
+        for client in [&alice, &bob, &carl] {
+            moved |= deliver(&server, &queue, client).await > 0;
+        }
+        if !moved {
+            break;
+        }
+    }
+    assert_eq!(carl_room.name().as_deref(), Some("renamed"));
+    assert_eq!(timeline_bodies(&carl, &room_id).await, ["under one", "under two", "under three"]);
+    assert_eq!(bobs_group(&carl, &room_id).await, Some(4));
+    let joined = carl_room.members(matrix_sdk::RoomMemberships::JOIN).await.unwrap();
+    assert_eq!(joined.len(), 3);
+    settle(&server, &queue, &[&alice, &bob, &carl], &room_id).await;
+}
+
+/// A Welcome carries the ancestry of the commit that added the joiner. The
+/// events sent between the joiner's invite bundle and that commit were
+/// encrypted in an epoch the joiner never held, and would otherwise reach
+/// it only through repair, which costs round trips to peers.
+#[async_test]
+async fn test_the_welcome_carries_the_gap_since_the_invite() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, _arbiter) = joined_pair_with(&server, &queue).await;
+    // Carl, with no KeyPackage yet: the invite's reconcile cannot add him.
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    carl.photon().set_require_cross_signed_devices(false);
+    carl.photon().set_commit_delay_ms(u64::MAX / 2);
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+
+    alice_room.invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    deliver(&server, &queue, &bob).await;
+    send(&bob, &room_id, "before").await;
+    deliver(&server, &queue, &alice).await;
+    alice_room.set_name("renamed".to_owned()).await.unwrap();
+    // Alice rotates (epoch 2): the rename is in the commit's ancestry.
+    rotate(&alice, &room_id).await;
+    deliver(&server, &queue, &bob).await;
+    assert_eq!(group(&alice, &room_id).await.0, 2, "carl not added yet");
+    // Now he can be: the commit's ancestry is the chat above.
+    carl.photon().top_up_key_packages().await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    deliver(&server, &queue, &bob).await;
+    // The invite bundle and the Welcome, nothing else.
+    deliver(&server, &queue, &carl).await;
+    assert_eq!(bobs_group(&carl, &room_id).await, Some(3));
+    let carl_room = carl.get_room(&room_id).unwrap();
+    carl_room.join().await.unwrap();
+    assert_eq!(carl_room.name().as_deref(), Some("renamed"));
+    assert_eq!(timeline_bodies(&carl, &room_id).await, ["before"]);
+}
+
+/// A request for missing events that goes unanswered (the peer's server may
+/// be unreachable) does not stop the member asking others. Once the
+/// patience window has passed, a peer whose announced heads the member
+/// lacks is asked too, while the first request is still open.
+#[async_test]
+async fn test_an_unanswered_ask_does_not_block_asking_a_peer_that_is_ahead() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, carl, room_id, _arbiter) = joined_trio(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+
+    // Two of alice's messages never reach carl; the third parks, and carl
+    // asks alice, who never answers.
+    send(&alice, &room_id, "one").await;
+    send(&alice, &room_id, "two").await;
+    deliver(&server, &queue, &bob).await;
+    lose(&queue, &carl);
+    send(&alice, &room_id, "three").await;
+    deliver(&server, &queue, &bob).await;
+    deliver(&server, &queue, &carl).await;
+    assert!(timeline_bodies(&carl, &room_id).await.is_empty());
+    assert_eq!(lose(&queue, &alice), 1, "carl's ask");
+
+    // Bob's heads show him ahead: within the patience window, carl waits
+    // on alice (one ask per room at a time).
+    bob.photon().resync().await.unwrap();
+    deliver(&server, &queue, &carl).await;
+    deliver(&server, &queue, &bob).await;
+    deliver(&server, &queue, &carl).await;
+    assert!(timeline_bodies(&carl, &room_id).await.is_empty(), "nothing asked of bob yet");
+    // Past it, carl asks bob too.
+    carl.photon().set_ask_patience_ms(0);
+    bob.photon().resync().await.unwrap();
+    deliver(&server, &queue, &carl).await;
+    deliver(&server, &queue, &bob).await;
+    deliver(&server, &queue, &carl).await;
+    assert_eq!(timeline_bodies(&carl, &room_id).await, ["one", "two", "three"]);
+}
+
+/// Messages concurrent with a joiner's invite are withheld from it by every
+/// peer, yet later events name them as parents. Once one peer has been
+/// asked for such a parent and has answered without it, the parent counts
+/// as a gap for every event waiting on it, whichever peer sent that event,
+/// and those events are accepted over the gap.
+#[async_test]
+async fn test_a_parent_one_peer_was_asked_for_and_lacked_is_a_gap_for_all() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, _arbiter) = joined_pair_with(&server, &queue).await;
+    let carl = carl_for(&server, &alice, &bob).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+
+    // Bob's "secret" predates carl's invite but reaches alice after she
+    // committed the add, so her next message cites it; no peer will ever
+    // send it to carl.
+    send(&bob, &room_id, "secret").await;
+    alice.get_room(&room_id).unwrap().invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    deliver(&server, &queue, &bob).await;
+    deliver(&server, &queue, &carl).await;
+    carl.get_room(&room_id).unwrap().join().await.unwrap();
+    deliver(&server, &queue, &alice).await;
+    deliver(&server, &queue, &bob).await;
+    bob.photon().reconcile(&room_id).await.unwrap();
+    deliver(&server, &queue, &carl).await;
+
+    // Both cite the secret. Carl parks both and asks alice for it; bob is
+    // not asked while alice's ask is open.
+    send(&alice, &room_id, "m1").await;
+    send(&bob, &room_id, "m2").await;
+    deliver(&server, &queue, &carl).await;
+    assert!(timeline_bodies(&carl, &room_id).await.is_empty());
+    // Alice's answer has nothing: both are accepted over the gap, bob's
+    // too, without asking him as well.
+    deliver(&server, &queue, &alice).await;
+    deliver(&server, &queue, &carl).await;
+    assert_eq!(timeline_bodies(&carl, &room_id).await, ["m1", "m2"]);
+}
+
+/// A chain of events, each waiting on a gap and on the event before it, is
+/// accepted in full once the answer that establishes the gaps arrives. An
+/// answer that brings no events is not followed by another request, so
+/// accepting one link per answer would leave the rest of the chain waiting.
+#[async_test]
+async fn test_a_chain_of_events_over_gaps_goes_in_with_one_answer() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, _arbiter) = joined_pair_with(&server, &queue).await;
+    let carl = carl_for(&server, &alice, &bob).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+
+    // As in the test above: "secret" is a parent of alice's next message
+    // and is withheld from carl.
+    send(&bob, &room_id, "secret").await;
+    alice.get_room(&room_id).unwrap().invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    deliver(&server, &queue, &bob).await;
+    deliver(&server, &queue, &carl).await;
+    carl.get_room(&room_id).unwrap().join().await.unwrap();
+    deliver(&server, &queue, &alice).await;
+    deliver(&server, &queue, &bob).await;
+    bob.photon().reconcile(&room_id).await.unwrap();
+    deliver(&server, &queue, &carl).await;
+
+    // "lost" reaches nobody. "m2" cites it and "m1", which cites the
+    // secret; carl gets m2 alone, and his ask of bob goes astray.
+    send(&bob, &room_id, "lost").await;
+    lose(&queue, &alice);
+    lose(&queue, &carl);
+    send(&alice, &room_id, "m1").await;
+    lose(&queue, &carl);
+    deliver(&server, &queue, &bob).await;
+    send(&bob, &room_id, "m2").await;
+    lose(&queue, &alice);
+    deliver(&server, &queue, &carl).await;
+    lose(&queue, &bob);
+    assert!(timeline_bodies(&carl, &room_id).await.is_empty());
+    // Alice's heads have him ask her. She sends m1, which waits on the
+    // secret; asked for that, she has nothing to send. Now m1 goes in
+    // over its gap, and m2 over its own (she had no "lost" either) in the
+    // same round: no other ask would follow an answer with nothing in it.
+    carl.photon().set_ask_patience_ms(0);
+    carl.photon().set_ask_timeout_ms(0);
+    alice.photon().resync().await.unwrap();
+    lose(&queue, &bob);
+    for _ in 0..2 {
+        deliver(&server, &queue, &carl).await;
+        lose(&queue, &bob);
+        deliver(&server, &queue, &alice).await;
+        lose(&queue, &bob);
+    }
+    deliver(&server, &queue, &carl).await;
+    assert_eq!(timeline_bodies(&carl, &room_id).await, ["m1", "m2"]);
+}
+
+/// A member that accepted an event over a gap remembers the hole and keeps
+/// asking for it until it is filled. A peer assumes the asker holds every
+/// ancestor of the events it says it holds, so without that the events
+/// behind the gap would never be sent.
+#[async_test]
+async fn test_a_hole_left_by_a_gap_is_asked_for_until_filled() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, carl, room_id, _arbiter) = joined_trio(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+
+    // "one" reaches nobody; "two" reaches carl, who parks it and asks
+    // alice for "one"; alice never answers.
+    send(&alice, &room_id, "one").await;
+    lose(&queue, &bob);
+    lose(&queue, &carl);
+    send(&alice, &room_id, "two").await;
+    lose(&queue, &bob);
+    deliver(&server, &queue, &carl).await;
+    assert_eq!(lose(&queue, &alice), 1, "carl's ask");
+    // Bob's heads lead carl to ask him instead; bob has nothing, so "two"
+    // is accepted over the gap.
+    carl.photon().set_ask_patience_ms(0);
+    bob.photon().resync().await.unwrap();
+    deliver(&server, &queue, &carl).await;
+    deliver(&server, &queue, &bob).await;
+    deliver(&server, &queue, &carl).await;
+    assert_eq!(timeline_bodies(&carl, &room_id).await, ["two"]);
+    // Alice's heads name nothing carl lacks, but the hole is still asked
+    // for (her unanswered ask has timed out), and she fills it.
+    carl.photon().set_ask_timeout_ms(0);
+    alice.photon().resync().await.unwrap();
+    deliver(&server, &queue, &carl).await;
+    deliver(&server, &queue, &alice).await;
+    deliver(&server, &queue, &carl).await;
+    assert_eq!(timeline_bodies(&carl, &room_id).await, ["one", "two"]);
+}
+
+/// A heads announcement names the announcer's epoch extremities and the
+/// commits that started them, so a peer that missed a commit which no
+/// later event refers to fetches it and reaches the epoch.
+#[async_test]
+async fn test_a_heads_exchange_brings_a_missed_commit_and_its_epoch() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, _arbiter) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+
+    rotate(&alice, &room_id).await;
+    lose(&queue, &bob);
+    assert_ne!(extremities(&alice, &room_id).await, extremities(&bob, &room_id).await);
+    alice.photon().resync().await.unwrap();
+    deliver(&server, &queue, &bob).await;
+    deliver(&server, &queue, &alice).await;
+    deliver(&server, &queue, &bob).await;
+    assert_eq!(extremities(&alice, &room_id).await, extremities(&bob, &room_id).await);
+}
+
+/// A joiner is sent no message from before its invite, by any route. Here
+/// the earlier messages are too many for one chunk of the Welcome's
+/// history, so the joiner would get some with the Welcome and ask peers for
+/// the rest; neither route may send them.
+#[async_test]
+async fn test_a_joiner_reads_nothing_from_before_its_invite() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, _arbiter) = joined_pair_with(&server, &queue).await;
+    let carl = carl_for(&server, &alice, &bob).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+
+    let mut secrets = Vec::new();
+    for i in 0..25 {
+        send(&bob, &room_id, &format!("secret {i} {}", "x".repeat(2048))).await;
+        secrets
+            .extend(bob.photon().with_dag_for_testing(&room_id, |d| d.event_extremities()).await);
+    }
+    deliver(&server, &queue, &alice).await;
+    assert_eq!(timeline_bodies(&alice, &room_id).await.len(), 25);
+
+    alice.get_room(&room_id).unwrap().invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    deliver(&server, &queue, &bob).await;
+    send(&alice, &room_id, "after").await;
+    deliver(&server, &queue, &bob).await;
+    deliver(&server, &queue, &carl).await;
+    carl.get_room(&room_id).unwrap().join().await.unwrap();
+    // Whatever the Welcome left out, carl asks for; alice answers.
+    for _ in 0..3 {
+        carl.photon().resync().await.unwrap();
+        deliver(&server, &queue, &alice).await;
+        deliver(&server, &queue, &carl).await;
+    }
+    assert_eq!(timeline_bodies(&carl, &room_id).await, ["after"]);
+    // Carl's DAG starts at the invite bundle, so he would not keep them,
+    // but sending them at all would hand their plaintext to a device that
+    // never held their epochs.
+    let fetched = carl.photon().fetched_for_testing().await;
+    let leaked = secrets.iter().filter(|id| fetched.contains(id)).count();
+    assert_eq!(leaked, 0, "pre-invite events were sent to the joiner");
+}
+
+/// A joiner is sent state events that are concurrent with its invite, even
+/// though they sort before it. An invitee is given the room's whole state
+/// DAG in its invite bundle anyway, so only messages from before the invite
+/// are withheld; a state event the bundle lacked may be a parent of what
+/// follows.
+#[async_test]
+async fn test_a_joiner_is_sent_state_concurrent_with_its_invite() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, _arbiter) = joined_pair_with(&server, &queue).await;
+    let carl = carl_for(&server, &alice, &bob).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+
+    // Bob changes his display name before the invite, but alice sees it
+    // after: carl's bundle lacks it and it sorts before his invite.
+    let mut early = RoomMemberEventContent::new(MembershipState::Join);
+    early.displayname = Some("early".to_owned());
+    bob.get_room(&room_id)
+        .unwrap()
+        .send_state_event_for_key(bob.user_id().unwrap(), early)
+        .await
+        .unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    deliver(&server, &queue, &alice).await;
+    deliver(&server, &queue, &bob).await;
+    deliver(&server, &queue, &carl).await;
+    carl.get_room(&room_id).unwrap().join().await.unwrap();
+    // Alice's next message names the rename as state; carl parks it and
+    // asks her.
+    send(&alice, &room_id, "later").await;
+    deliver(&server, &queue, &carl).await;
+    for _ in 0..3 {
+        deliver(&server, &queue, &alice).await;
+        deliver(&server, &queue, &carl).await;
+    }
+    assert_eq!(timeline_bodies(&carl, &room_id).await, ["later"]);
+    let bob_seen =
+        carl.get_room(&room_id).unwrap().get_member_no_sync(bob.user_id().unwrap()).await;
+    assert_eq!(bob_seen.unwrap().unwrap().display_name(), Some("early"));
 }
