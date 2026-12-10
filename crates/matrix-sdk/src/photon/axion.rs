@@ -60,6 +60,10 @@ use crate::photon::{
     transport::Recipient,
 };
 
+/// State store key prefix: the room a file (by its `mxc://` URI) was
+/// sent to.
+const FILE_ROOM_KEY: &[u8] = b"axion/file_room/";
+
 /// The create event's mark for a room only ever reached by mailbox.
 pub(crate) const ONLY: &str = "io.element.axion.only";
 
@@ -226,6 +230,15 @@ fn period_is_now(period: u64, now: u64) -> bool {
 
 fn now_s() -> u64 {
     super::fermion::now_ms() / 1000
+}
+
+/// The `Authorization` header of a request whose body is a file's bytes,
+/// so cannot carry `auth` (a token, or a mailbox's signature).
+fn authorization(auth: &Value) -> String {
+    format!(
+        "Axion {}",
+        Base64::<ruma::serde::base64::Standard>::new(auth.to_string().into_bytes()).encode()
+    )
 }
 
 /// `(ts, signature)`: the signature over `message|ts` by the key with
@@ -602,6 +615,113 @@ impl Photon {
             all &= answered?;
         }
         Ok(all)
+    }
+
+    /// Remember which room each file named in `pdus` was sent to: a
+    /// fetch is vouched for by our mailbox there ([`Self::get_file`]).
+    pub(crate) async fn note_files(&self, room_id: &RoomId, pdus: &[crate::photon::event::Pdu]) {
+        for pdu in pdus {
+            let content = pdu.content.get();
+            for (at, _) in content.match_indices("mxc://") {
+                let uri = content[at..].split(['"', '\\']).next().unwrap_or_default();
+                let key = [FILE_ROOM_KEY, uri.as_bytes()].concat();
+                let store = self.client.state_store();
+                if let Err(error) =
+                    store.set_custom_value_no_read(&key, room_id.as_bytes().to_vec()).await
+                {
+                    debug!(?error, "axion: could not note a file's room");
+                }
+            }
+        }
+    }
+
+    /// Upload `bytes` to our homeserver as nobody, for a token. `None`
+    /// where the server has no such endpoint or refuses: the caller
+    /// uploads as our account.
+    // Shortcut: the room it is for is not known here, so a room reached
+    // by mailbox only cannot refuse the fallback.
+    pub(crate) async fn put_file(&self, bytes: &[u8]) -> Option<ruma::OwnedMxcUri> {
+        if !self.unlinkable().await {
+            return None;
+        }
+        let asked = async {
+            let authorization = authorization(&json!({ "token": self.token().await? }));
+            let request = api::put_media::Request { authorization, file: bytes.to_vec() };
+            let config = self
+                .client
+                .request_config()
+                .timeout(crate::media::Media::reasonable_upload_timeout(bytes));
+            let sent = self.client.send(request).with_request_config(config).await;
+            Ok::<_, crate::photon::Error>(serde_json::from_value(
+                sent.map_err(crate::Error::from)?.0["content_uri"].clone(),
+            )?)
+        };
+        asked
+            .await
+            .inspect_err(|error| {
+                warn!(?error, "axion: could not upload as nobody; uploading as ourselves")
+            })
+            .ok()
+    }
+
+    /// Fetch a file as nobody: vouched for by our mailbox in the room it
+    /// was sent to, if we know of one, else for a token. `None` where the
+    /// server will not (the caller fetches as our account), unless the
+    /// room is reached by mailbox only: then that is an error.
+    pub(crate) async fn get_file(&self, uri: &ruma::MxcUri) -> Result<Option<Vec<u8>>> {
+        if !self.unlinkable().await {
+            return Ok(None);
+        }
+        let key = [FILE_ROOM_KEY, uri.as_str().as_bytes()].concat();
+        let room_id = self.client.state_store().get_custom_value(&key).await.ok().flatten();
+        let room_id =
+            room_id.and_then(|id| ruma::OwnedRoomId::try_from(String::from_utf8(id).ok()?).ok());
+        match self.get_file_inner(uri, room_id.as_deref()).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) => match &room_id {
+                Some(room_id) if self.axion_only(room_id).await => Err(error),
+                _ => {
+                    warn!(%uri, ?error, "axion: could not fetch a file as nobody; fetching as ourselves");
+                    Ok(None)
+                }
+            },
+        }
+    }
+
+    async fn get_file_inner(
+        &self,
+        uri: &ruma::MxcUri,
+        room_id: Option<&RoomId>,
+    ) -> Result<Vec<u8>> {
+        let (server, media_id) = uri.parts().map_err(mls_err)?;
+        let ours = match room_id {
+            Some(room_id) => self.mailbox_said(room_id, false).await?,
+            None => None,
+        };
+        let seed = match &ours {
+            Some(ours) => {
+                self.with_held(|held| {
+                    (held.boxes.get(&ours.id).map(|read| read.seed.clone()), false)
+                })
+                .await?
+            }
+            None => None,
+        };
+        let auth = match ours.zip(seed) {
+            Some((ours, seed)) => {
+                let message = format!("axion.media.get|{}|{server}/{media_id}", ours.id);
+                let (ts, signature) =
+                    signed(&seed, &message).ok_or_else(|| mls_err("no mailbox key"))?;
+                json!({ "from": ours.id, "ts": ts, "signature": signature })
+            }
+            None => json!({ "token": self.token().await? }),
+        };
+        let request = api::get_media::Request {
+            authorization: authorization(&auth),
+            server: server.to_string(),
+            media_id: media_id.to_owned(),
+        };
+        Ok(self.client.send(request).await.map_err(crate::Error::from)?.0)
     }
 
     /// Whether `user`'s keys need not be asked for again: we hold their
@@ -1418,6 +1538,149 @@ pub mod api {
                 }
             }
         };
+    }
+
+    /// `POST …/org.matrix.experimental.axion.v1/media`: the body is the file.
+    pub mod put_media {
+        use ruma::{
+            api::{
+                BytesBody, IncomingResponse, Metadata, OutgoingRequest,
+                auth_scheme::NoAuthentication,
+                error::{DeserializationError, IntoHttpError},
+                path_builder::PathBuilder,
+            },
+            exports::http::{self, header::AUTHORIZATION},
+            metadata,
+        };
+
+        use crate::RumaApiError;
+
+        metadata! {
+            @for Request,
+            method: POST,
+            rate_limited: false,
+            authentication: NoAuthentication,
+            history: {
+                unstable => "/_matrix/client/unstable/org.matrix.experimental.axion.v1/media",
+            },
+        }
+
+        /// The request.
+        #[derive(Clone, Debug)]
+        pub struct Request {
+            /// `Axion <base64 of a JSON object>`: who may.
+            pub authorization: String,
+            /// The file.
+            pub file: Vec<u8>,
+        }
+
+        impl OutgoingRequest for Request {
+            type Body = BytesBody;
+            type EndpointError = RumaApiError;
+            type IncomingResponse = Response;
+
+            fn try_into_http_request_inner(
+                self,
+                base_url: &str,
+                path_builder_input: <Self::PathBuilder as PathBuilder>::Input<'_>,
+            ) -> Result<http::Request<Self::Body>, IntoHttpError> {
+                let url = Self::make_endpoint_url(path_builder_input, base_url, &[], "")?;
+                Ok(http::Request::builder()
+                    .method(Self::METHOD)
+                    .uri(url)
+                    .header(AUTHORIZATION, self.authorization)
+                    .body(BytesBody(self.file))?)
+            }
+        }
+
+        /// The response: what the server answers.
+        #[derive(Clone, Debug)]
+        pub struct Response(pub serde_json::Value);
+
+        impl IncomingResponse for Response {
+            type EndpointError = RumaApiError;
+
+            fn try_from_http_response_inner(
+                response: http::Response<&[u8]>,
+            ) -> Result<Self, DeserializationError> {
+                Ok(Self(serde_json::from_slice(response.body())?))
+            }
+        }
+    }
+
+    /// `GET …/org.matrix.experimental.axion.v1/media/{server}/{media_id}`.
+    pub mod get_media {
+        use ruma::{
+            api::{
+                EmptyBody, IncomingResponse, Metadata, OutgoingRequest,
+                auth_scheme::NoAuthentication,
+                error::{DeserializationError, IntoHttpError},
+                path_builder::PathBuilder,
+            },
+            exports::http::{self, header::AUTHORIZATION},
+            metadata,
+        };
+
+        use crate::RumaApiError;
+
+        metadata! {
+            @for Request,
+            method: GET,
+            rate_limited: false,
+            authentication: NoAuthentication,
+            history: {
+                unstable => "/_matrix/client/unstable/org.matrix.experimental.axion.v1/media/{server}/{media_id}",
+            },
+        }
+
+        /// The request.
+        #[derive(Clone, Debug)]
+        pub struct Request {
+            /// `Axion <base64 of a JSON object>`: who may.
+            pub authorization: String,
+            /// The file's server.
+            pub server: String,
+            /// The file's id there.
+            pub media_id: String,
+        }
+
+        impl OutgoingRequest for Request {
+            type Body = EmptyBody;
+            type EndpointError = RumaApiError;
+            type IncomingResponse = Response;
+
+            fn try_into_http_request_inner(
+                self,
+                base_url: &str,
+                path_builder_input: <Self::PathBuilder as PathBuilder>::Input<'_>,
+            ) -> Result<http::Request<Self::Body>, IntoHttpError> {
+                let url = Self::make_endpoint_url(
+                    path_builder_input,
+                    base_url,
+                    &[&self.server, &self.media_id],
+                    "",
+                )?;
+                Ok(http::Request::builder()
+                    .method(Self::METHOD)
+                    .uri(url)
+                    .header(AUTHORIZATION, self.authorization)
+                    .body(EmptyBody)?)
+            }
+        }
+
+        /// The response: the file.
+        #[derive(Clone, Debug)]
+        pub struct Response(pub Vec<u8>);
+
+        impl IncomingResponse for Response {
+            type EndpointError = RumaApiError;
+
+            fn try_from_http_response_inner(
+                response: http::Response<&[u8]>,
+            ) -> Result<Self, DeserializationError> {
+                Ok(Self(response.body().to_vec()))
+            }
+        }
     }
 
     endpoint!(authed, AccessToken);

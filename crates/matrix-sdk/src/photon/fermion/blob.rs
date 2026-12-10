@@ -74,7 +74,26 @@ impl Photon {
         if deflated.len() <= self.state().fermion.inline_limit.0.load(Ordering::Relaxed) {
             return Ok(Blob::Deflated(Base64::new(deflated)));
         }
-        let file = self.client.upload_encrypted_file(&mut deflated.as_slice()).await?;
+        // Encrypted here, so it can be kept as nobody where the server
+        // has axion: an upload by our account, fetched by theirs, says who
+        // invited whom and who shares a room.
+        let mut reader = deflated.as_slice();
+        let mut encryptor = matrix_sdk_base::crypto::AttachmentEncryptor::new(&mut reader);
+        let mut sealed = Vec::new();
+        encryptor.read_to_end(&mut sealed).map_err(crate::Error::from)?;
+        let kept = self.put_file(&sealed).await;
+        let url = match kept {
+            Some(url) => url,
+            None => {
+                self.client
+                    .media()
+                    .upload(&mime::APPLICATION_OCTET_STREAM, sealed, None)
+                    .await?
+                    .content_uri
+            }
+        };
+        let keys = encryptor.finish();
+        let file = EncryptedFile::new(url, keys.encryption_info, keys.hashes);
         info!(bytes = deflated.len(), url = %file.url, "fermion: uploaded a payload");
         Ok(Blob::File(Box::new(file)))
     }
@@ -84,11 +103,27 @@ impl Photon {
         let deflated = match blob {
             Blob::Deflated(bytes) => bytes.into_inner(),
             Blob::File(file) => {
-                let request = MediaRequestParameters {
-                    source: MediaSource::Encrypted(file),
-                    format: MediaFormat::File,
-                };
-                self.client.media().get_media_content(&request, false).await?
+                let fetched = self.get_file(&file.url).await?;
+                match fetched {
+                    Some(sealed) => {
+                        let mut cursor = std::io::Cursor::new(sealed);
+                        let mut reader = matrix_sdk_base::crypto::AttachmentDecryptor::new(
+                            &mut cursor,
+                            (*file).into(),
+                        )
+                        .map_err(crate::Error::from)?;
+                        let mut opened = Vec::new();
+                        reader.read_to_end(&mut opened).map_err(crate::Error::from)?;
+                        opened
+                    }
+                    None => {
+                        let request = MediaRequestParameters {
+                            source: MediaSource::Encrypted(file),
+                            format: MediaFormat::File,
+                        };
+                        self.client.media().get_media_content(&request, false).await?
+                    }
+                }
             }
         };
         Ok(inflate(&deflated).map_err(crate::Error::from)?)

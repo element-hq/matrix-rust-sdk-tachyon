@@ -664,6 +664,45 @@ async fn test_a_mailbox_a_server_put_on_a_key_package_is_not_taken() {
     assert!(invited.is_err(), "invited by a package whose mailbox its leaf did not sign");
 }
 
+/// A payload too large to send inline (a Welcome or a commit) is uploaded
+/// and downloaded anonymously through axion's media endpoints. No request
+/// reaches the ordinary media repository, and none carries an access
+/// token.
+#[async_test]
+async fn test_a_big_payload_is_a_file_nobody_uploaded() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+    alice.photon().set_inline_limit_for_testing(64);
+    let room_id = alice.photon().create_room(Some("big")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    assert_eq!(group(&bob, &room_id).await, group(&alice, &room_id).await);
+    assert_eq!(bob.photon().refusals_for_testing(), 0);
+    {
+        let rig = rig.lock().unwrap();
+        assert!(!rig.files.is_empty());
+        assert!(rig.asked.iter().any(|what| what == "media_get"));
+        assert!(rig.named.iter().all(|what| what == "tokens"), "{:?}", rig.named);
+    }
+    let media: Vec<String> = server
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.url.path().to_owned())
+        .filter(|path| path.contains("/media/") && !path.contains("axion.v1"))
+        .collect();
+    assert!(media.is_empty(), "{media:?}");
+}
+
 /// A room created as reachable by mailbox only works like any other when
 /// every member has a mailbox. A user who has none cannot be invited at
 /// all, rather than being addressed as a user, and a client without
@@ -713,4 +752,63 @@ async fn test_a_room_reached_by_mailbox_only_refuses_what_would_name_a_user() {
 
     // And a client with no mailbox does not make such a room.
     assert!(carl.photon().create_axion_only_room(Some("no")).await.is_err());
+}
+
+/// An attachment is uploaded anonymously, and downloaded by naming the
+/// downloader's mailbox in the room it was sent to as authorisation. The
+/// media repository receives no request that carries an access token.
+#[async_test]
+async fn test_an_attachment_is_fetched_by_the_rooms_mailbox() {
+    use matrix_sdk::{
+        media::{MediaFormat, MediaRequestParameters},
+        ruma::events::room::{
+            MediaSource,
+            message::{FileMessageEventContent, MessageType, RoomMessageEventContent},
+        },
+    };
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+    let room_id = alice.photon().create_axion_only_room(Some("files")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+
+    let picture = b"not really a picture".to_vec();
+    let file = alice.upload_encrypted_file(&mut picture.as_slice()).await.unwrap();
+    let content = RoomMessageEventContent::new(MessageType::File(
+        FileMessageEventContent::encrypted("picture".to_owned(), file.clone()),
+    ));
+    alice.get_room(&room_id).unwrap().send(content).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+
+    let request = MediaRequestParameters {
+        source: MediaSource::Encrypted(Box::new(file)),
+        format: MediaFormat::File,
+    };
+    let fetched = bob.media().get_media_content(&request, false).await.unwrap();
+    assert_eq!(fetched, picture);
+    let his = bob.photon().mailbox_for_testing(&room_id).await.unwrap();
+    {
+        let rig = rig.lock().unwrap();
+        assert_eq!(rig.vouched, [his.id]);
+        assert!(rig.named.iter().all(|what| what == "tokens"), "{:?}", rig.named);
+    }
+    let media: Vec<String> = server
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.url.path().to_owned())
+        .filter(|path| {
+            path.contains("/media/") && !path.contains("axion.v1") && !path.ends_with("/config")
+        })
+        .collect();
+    assert!(media.is_empty(), "{media:?}");
 }

@@ -48,6 +48,16 @@ impl Photon {
         Ok(false)
     }
 
+    pub(crate) async fn note_files(&self, _room_id: &RoomId, _pdus: &[crate::photon::event::Pdu]) {}
+
+    pub(crate) async fn put_file(&self, _bytes: &[u8]) -> Option<ruma::OwnedMxcUri> {
+        None
+    }
+
+    pub(crate) async fn get_file(&self, _uri: &ruma::MxcUri) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
     pub(crate) async fn keys_held(&self, _user: &UserId) -> bool {
         false
     }

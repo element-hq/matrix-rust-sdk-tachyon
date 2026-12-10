@@ -264,6 +264,14 @@ impl IntoFuture for SendMediaUploadRequest {
         let send_request = self.send_request;
 
         Box::pin(async move {
+            // Axion: where the homeserver supports it, upload anonymously
+            // (paid for with a blind token) so that the media repository
+            // does not learn which account the file belongs to.
+            #[cfg(feature = "experimental-axion")]
+            if let Some(uri) = client.photon().put_file(&send_request.request.file).await {
+                return Ok(media::create_content::v3::Response::new(uri));
+            }
+
             let max_upload_size = client.load_or_fetch_max_upload_size().await?;
             let request_length = UInt::new_wrapping(request_length as u64);
             if request_length > max_upload_size {

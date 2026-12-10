@@ -1528,6 +1528,8 @@ impl Photon {
     /// re-sent tail lands in order. The state delta is unaffected either
     /// way: resolution, not timeline order, decides what the room shows.
     pub(crate) async fn show(&self, room_id: &RoomId, pdus: &[Pdu]) -> Result<()> {
+        #[cfg(feature = "experimental-fermion")]
+        self.note_files(room_id, pdus).await;
         if pdus.is_empty()
             || !self.client.get_room(room_id).is_some_and(|r| r.state() == RoomState::Joined)
         {
