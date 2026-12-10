@@ -52,6 +52,53 @@ impl Client {
         Ok(room_id.to_string())
     }
 
+    /// [`Self::photon_create_room`], for a room only ever reached by
+    /// mailbox (axion): nothing of it is sent to a user by name, and who
+    /// cannot be reached otherwise is not invited.
+    pub async fn photon_create_axion_only_room(
+        &self,
+        name: Option<String>,
+    ) -> Result<String, ClientError> {
+        let room_id = self
+            .inner
+            .photon()
+            .create_axion_only_room(name.as_deref())
+            .await
+            .map_err(matrix_sdk::Error::from)?;
+        Ok(room_id.to_string())
+    }
+
+    /// Axion: have this device woken when a message is written to one of
+    /// its mailboxes, by way of a push gateway that takes sealed devices
+    /// (`gateway`: its `…/_matrix/push/v1/notify`; `gateway_key`: what its
+    /// `…/_matrix/push/v1/axion_key` gives). `app_id`, `pushkey` and
+    /// `data` (JSON) are a Matrix pusher's. No `pushkey`: no longer. A no-op
+    /// without axion.
+    pub async fn photon_set_pusher(
+        &self,
+        gateway: String,
+        gateway_key: String,
+        app_id: String,
+        pushkey: Option<String>,
+        data: Option<String>,
+    ) -> Result<(), ClientError> {
+        #[cfg(feature = "experimental-axion")]
+        {
+            let data = data.map(|data| serde_json::from_str(&data)).transpose()?;
+            let pusher = pushkey.map(|pushkey| matrix_sdk::photon::axion::Pusher {
+                gateway,
+                gateway_key,
+                app_id,
+                pushkey,
+                data,
+            });
+            self.inner.photon().set_pusher(pusher).await.map_err(matrix_sdk::Error::from)?;
+        }
+        #[cfg(not(feature = "experimental-axion"))]
+        let _ = (gateway, gateway_key, app_id, pushkey, data);
+        Ok(())
+    }
+
     /// Hadron: one MLS leaf per user, shared by their devices. Call before
     /// [`Self::photon_enable`], then set recovery up
     /// (`Encryption::enable_recovery`) before creating or joining a room:
