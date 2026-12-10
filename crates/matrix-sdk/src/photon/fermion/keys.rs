@@ -8,7 +8,9 @@
 //! member about to add the device claims one with `/keys/claim` and checks
 //! the signature against the device's key from `/keys/query`: the server
 //! can't substitute a package of its own, and the package's credential must
-//! name the device.
+//! name the device. With one leaf per user (hadron), a package is signed
+//! by the shared leaf's key instead, and its leaf must chain to the user's
+//! master key.
 
 use std::collections::BTreeMap;
 
@@ -29,10 +31,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use super::{CIPHERSUITE, mls_err as mls, verify_identity};
-use crate::{
-    encryption::identities::Device,
-    photon::{Photon, Result},
-};
+use crate::photon::{Photon, Result};
 
 /// The one-time key algorithm KeyPackages are published under.
 pub const KEY_PACKAGE_ALGORITHM: &str = "org.matrix.experimental.fermion.v1.key_package";
@@ -92,7 +91,9 @@ impl Photon {
     /// Returns how many one-time ones the server now holds.
     pub(crate) async fn upload_key_packages(&self, count: u64) -> Result<u64> {
         let mut request = upload_keys::v3::Request::new();
-        if count > 0 {
+        // None while our shared leaf has no succession key
+        // (`require_pin`): such a leaf is accepted in no room.
+        if count > 0 && self.require_pin().await.is_ok() {
             let grace_ms = self.key_package_grace_ms();
             let packages = self
                 .with_loaded(|state| {
@@ -141,7 +142,13 @@ impl Photon {
                     signatures: BTreeMap::new(),
                     fallback,
                 };
-                published.signatures = self.sign(&published.signable()?).await?;
+                // One leaf per user: the leaf's own key signs, so the
+                // package says nothing of the device that published it
+                // and whoever is shown the leaf can check the rest.
+                published.signatures = match self.shared_leaf() {
+                    true => self.sign_as_leaf(&published.signable()?).await?,
+                    false => self.sign(&published.signable()?).await?,
+                };
                 let name: String = id.as_slice().iter().map(|b| format!("{b:02x}")).collect();
                 let key_id = OneTimeKeyId::from_parts(
                     OneTimeKeyAlgorithm::from(KEY_PACKAGE_ALGORITHM),
@@ -161,6 +168,27 @@ impl Photon {
             .into();
         debug!(uploaded = count, held, "fermion: key packages on the server");
         Ok(held)
+    }
+
+    /// Sign `message` with the key we make shared leaves with, as
+    /// `{user: {"ed25519:*": sig}}`.
+    async fn sign_as_leaf(
+        &self,
+        message: &str,
+    ) -> Result<BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceKeyId, String>>> {
+        use openmls_traits::signatures::Signer as _;
+        let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
+        let signature = self
+            .with_loaded(|held| {
+                held.signer.sign(message.as_bytes()).map_err(|e| mls(format!("{e:?}")))
+            })
+            .await?;
+        let key_id = DeviceKeyId::from_parts(DeviceKeyAlgorithm::Ed25519, super::SHARED.into());
+        Ok([(
+            me,
+            [(key_id, Base64::<ruma::serde::base64::Standard>::new(signature).encode())].into(),
+        )]
+        .into())
     }
 
     /// Sign `message` with our device key, as `{user: {"ed25519:DEVICE":
@@ -191,8 +219,8 @@ impl Photon {
     /// (and logged); the caller tries again another time.
     pub(crate) async fn claim_key_packages(
         &self,
-        devices: &[Device],
-    ) -> Result<Vec<(Device, KeyPackage)>> {
+        devices: &[super::Adding],
+    ) -> Result<Vec<(super::Adding, KeyPackage)>> {
         if devices.is_empty() {
             return Ok(Vec::new());
         }
@@ -234,22 +262,27 @@ impl Photon {
     /// MLS key (what every receiver of the Add will check too).
     async fn verify_key_package(
         &self,
-        device: &Device,
+        adding: &super::Adding,
         raw: &Raw<OneTimeKey>,
     ) -> Result<KeyPackage> {
         let published: PublishedKeyPackage = raw.deserialize_as_unchecked()?;
-        let key_id = DeviceKeyId::from_parts(DeviceKeyAlgorithm::Ed25519, device.device_id());
-        let signature = published
-            .signatures
-            .get(device.user_id())
-            .and_then(|s| s.get(&key_id))
-            .ok_or_else(|| mls("no device signature"))?;
-        let signature = Ed25519Signature::from_base64(signature).map_err(mls)?;
-        device
-            .ed25519_key()
-            .ok_or_else(|| mls("device has no ed25519 key"))?
-            .verify(published.signable()?.as_bytes(), &signature)
-            .map_err(mls)?;
+        // A user's (one leaf per user): whichever device published it is
+        // not ours to know, and the package's own signature, by a leaf
+        // bound to their master key, is what vouches for it.
+        if let Some(device) = adding.device() {
+            let key_id = DeviceKeyId::from_parts(DeviceKeyAlgorithm::Ed25519, device.device_id());
+            let signature = published
+                .signatures
+                .get(device.user_id())
+                .and_then(|s| s.get(&key_id))
+                .ok_or_else(|| mls("no device signature"))?;
+            let signature = Ed25519Signature::from_base64(signature).map_err(mls)?;
+            device
+                .ed25519_key()
+                .ok_or_else(|| mls("device has no ed25519 key"))?
+                .verify(published.signable()?.as_bytes(), &signature)
+                .map_err(mls)?;
+        }
         let package = self
             .with_mls(|provider, _, _| {
                 KeyPackageIn::tls_deserialize_exact(published.key.as_bytes())
@@ -263,10 +296,47 @@ impl Photon {
         }
         let leaf = package.leaf_node();
         let key = leaf.signature_key().as_slice();
-        let ed25519 = device.ed25519_key().ok_or_else(|| mls("device has no ed25519 key"))?;
-        let named = verify_identity(leaf.credential(), key, &ed25519);
+        // What comes with a shared leaf's package (whether it is the last
+        // resort) is the leaf's to say.
+        if adding.device().is_none() {
+            let key_id = DeviceKeyId::from_parts(DeviceKeyAlgorithm::Ed25519, super::SHARED.into());
+            let signature = published
+                .signatures
+                .get(adding.user_id())
+                .and_then(|s| s.get(&key_id))
+                .and_then(|s| Base64::<ruma::serde::base64::Standard>::parse(s).ok())
+                .ok_or_else(|| mls("no signature by the leaf"))?;
+            let signed = published.signable()?;
+            self.with_mls(|provider, _, _| {
+                provider
+                    .crypto()
+                    .verify_signature(
+                        CIPHERSUITE.signature_algorithm(),
+                        signed.as_bytes(),
+                        key,
+                        signature.as_bytes(),
+                    )
+                    .map_err(|_| mls("what comes with the package is not signed by its leaf"))
+            })
+            .await?;
+        }
+        // One leaf per user: bound to the user's master key, not the device.
+        let (named, device_id) = match adding.device() {
+            Some(device) if !self.shared_leaf() => {
+                let ed25519 =
+                    device.ed25519_key().ok_or_else(|| mls("device has no ed25519 key"))?;
+                (verify_identity(leaf.credential(), key, &ed25519), device.device_id())
+            }
+            _ => {
+                let master = self
+                    .master_key(adding.user_id())
+                    .await?
+                    .ok_or_else(|| mls("no master key to bind the leaf to"))?;
+                (super::verify_shared(leaf.credential(), key, &master), super::SHARED.into())
+            }
+        };
         if named.as_ref().map(|(u, d)| (u.as_ref(), d.as_ref()))
-            != Some((device.user_id(), device.device_id()))
+            != Some((adding.user_id(), device_id))
         {
             return Err(mls("key package leaf is not bound to the device"));
         }
@@ -378,6 +448,8 @@ mod tests {
             .mount(&alice_server)
             .await;
         let devices = alice.photon().devices(&[bob.user_id().unwrap().to_owned()]).await.unwrap();
+        let devices: Vec<_> =
+            devices.into_iter().map(crate::photon::fermion::Adding::Device).collect();
         assert_eq!(devices.len(), 1);
         let claimed = alice.photon().claim_key_packages(&devices).await.unwrap();
         assert_eq!(claimed.len(), 1);
