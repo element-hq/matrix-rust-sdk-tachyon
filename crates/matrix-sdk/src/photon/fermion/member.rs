@@ -264,7 +264,27 @@ impl Photon {
                 self.apply_commit(room_id, &pdu).await?;
             }
         }
-        Ok(())
+        self.reseal(room_id).await
+    }
+
+    /// Move the room's seal to the state heads of the commit that opened the
+    /// winning epoch (see `photon::dag`): what that committer had not seen,
+    /// was not built on it and the state there does not authorise is void.
+    pub(crate) async fn reseal(&self, room_id: &RoomId) -> Result<()> {
+        let opened = self
+            .with_loaded(|mls| {
+                Ok(mls.epochs.get(room_id).and_then(|h| h.opened_by(h.winner()).cloned()))
+            })
+            .await?;
+        let Some(commit) = opened else { return Ok(()) };
+        let heads = self
+            .with_dag(room_id, |dag| Ok(dag.get(&commit)?.map(|p| p.prev_state_events.clone())))
+            .await?
+            .flatten();
+        match heads {
+            Some(heads) => self.seal_at(room_id, heads).await,
+            None => Ok(()),
+        }
     }
 
     /// Process one commit event on the partition of its base epoch, if we
@@ -307,6 +327,27 @@ impl Photon {
         // sender is a member id, the signer's leaf names a crypto user.
         let sender_users = self
             .with_dag(room_id, |dag| identity::locators_of(dag, sender))
+            .await?
+            .unwrap_or_default();
+        // The members its committer saw (the state at the commit's heads,
+        // which seal the room if its epoch wins). A removal is judged on
+        // them as well as on ours: an invite the committer had not seen may
+        // be void once the seal moves, and refusing the removal for it would
+        // keep us off the very epoch that moves it (when a kick and a
+        // re-invite cross, say). Whoever is removed wrongly this way is
+        // added back by the next reconcile.
+        let seen = self
+            .with_dag(room_id, |dag| {
+                let state = dag.state_at(&pdu.prev_state_events)?;
+                identity::member_users_in(
+                    dag,
+                    &state,
+                    &[
+                        ruma::events::room::member::MembershipState::Join,
+                        ruma::events::room::member::MembershipState::Invite,
+                    ],
+                )
+            })
             .await?
             .unwrap_or_default();
         let epoch = content.epoch;
@@ -392,7 +433,9 @@ impl Photon {
                                 .members()
                                 .find(|m| m.index == removed)
                                 .and_then(|m| device_of(&m.credential))
-                                .is_some_and(|d| wanted.devices.contains_key(&d))
+                                .is_some_and(|d| {
+                                    wanted.devices.contains_key(&d) && seen.contains(&d.0)
+                                })
                         }) {
                             Some("removes a device the room wants")
                         } else {

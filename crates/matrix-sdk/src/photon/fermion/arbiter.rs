@@ -635,10 +635,32 @@ impl Photon {
                 }))
             })
             .await?;
+        // A state event of ours the seal's committer had not seen is sealed
+        // by a commit of ours; one a seal voided is re-issued, unless its
+        // slot has moved on since (see `photon::dag`).
+        let mine = me.to_owned();
+        let (voided, mut seal_mine) = self
+            .with_dag(room_id, |dag| Ok((dag.take_voided_by(&mine)?, dag.has_unsealed_by(&mine))))
+            .await?
+            .unwrap_or_default();
+        for pdu in voided {
+            if self.with_dag(room_id, |dag| Ok(dag.superseded(&pdu)?)).await?.unwrap_or(true) {
+                continue;
+            }
+            let state_key = pdu.wire.state_key.clone().unwrap_or_default();
+            info!(%room_id, event_id = %pdu.event_id, event_type = pdu.wire.event_type, "fermion: re-issuing a state event a seal voided");
+            match self
+                .send_event(room_id, &pdu.wire.event_type, Some(&state_key), &pdu.wire.content)
+                .await
+            {
+                Ok(_) => seal_mine |= crate::photon::dag::needs_sealing(&pdu),
+                Err(error) => debug!(%room_id, ?error, "fermion: could not re-issue it"),
+            }
+        }
         if !forked {
             self.state().fermion.restless.lock().unwrap().remove(room_id);
         }
-        if missing.is_empty() && removals.is_empty() && !forked {
+        if missing.is_empty() && removals.is_empty() && !forked && !seal_mine {
             return Ok(());
         }
         // Who commits: for a fork, the author of its lowest extremity (an
@@ -663,7 +685,7 @@ impl Photon {
             } else if forked && missing.is_empty() && removals.is_empty() {
                 self.reconcile_delayed(room_id, rank + 1).await;
                 return Ok(());
-            } else if rank > 0 {
+            } else if rank > 0 && !seal_mine {
                 self.reconcile_delayed(room_id, rank).await;
                 return Ok(());
             }
@@ -679,7 +701,7 @@ impl Photon {
                 .or_default() += 1;
         }
         let claimed = self.claim_key_packages(&missing).await?;
-        if claimed.is_empty() && removals.is_empty() && !forked {
+        if claimed.is_empty() && removals.is_empty() && !forked && !seal_mine {
             return Ok(());
         }
         let added: Vec<Device> = claimed.iter().map(|(d, _)| d.clone()).collect();
@@ -968,6 +990,7 @@ impl Photon {
             |group, provider, _| group.merge_pending_commit(provider).map_err(mls_err),
         )
         .await?;
+        self.reseal(room_id).await?;
         sent?;
         drop(sending);
         if let (Some(arbiter), Some(ruling)) = (&arbiter, &ruling)
