@@ -287,3 +287,35 @@ impl Thread {
         LinkedChunkId::Thread(&self.room_id, &self.thread_id)
     }
 }
+
+/// A photon event's DAG record, with the room it's in, which can be stored in
+/// IndexedDB.
+#[cfg(feature = "experimental-photon")]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PhotonEvent {
+    /// The room of the event.
+    pub room_id: OwnedRoomId,
+    /// The event's DAG record.
+    pub event: matrix_sdk_base::event_cache::store::photon::PhotonEvent,
+}
+
+/// A row of a photon room's temporal state table, with its room, which can be
+/// stored in IndexedDB.
+#[cfg(feature = "experimental-photon")]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PhotonStateRow {
+    /// The room of the row.
+    pub room_id: OwnedRoomId,
+    /// The row.
+    pub row: matrix_sdk_base::event_cache::store::photon::PhotonStateRow,
+}
+
+/// A photon room's opaque per-room value, which can be stored in IndexedDB.
+#[cfg(feature = "experimental-photon")]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PhotonRoom {
+    /// The room.
+    pub room_id: OwnedRoomId,
+    /// The value.
+    pub value: Vec<u8>,
+}
