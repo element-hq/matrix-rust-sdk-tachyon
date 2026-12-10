@@ -168,6 +168,11 @@ pub struct CommitContent {
     /// ruling names the commit by its hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ruling: Option<Ruling>,
+    /// Hadron: set on an external commit, the device that added itself
+    /// with it. A hint: a receiver that does not know the device yet looks
+    /// at its user's device list again before judging the commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joiner: Option<ruma::OwnedDeviceId>,
 }
 
 /// A Welcome for a device just added to a room's group, Olm-encrypted from
@@ -720,7 +725,7 @@ impl Photon {
         else {
             return Ok(());
         };
-        let missing: Vec<Device> = wanted
+        let mut missing: Vec<Device> = wanted
             .devices
             .iter()
             .filter(|(k, _)| **k != (me.to_owned(), own_device.to_owned()))
@@ -728,6 +733,13 @@ impl Photon {
             .map(|(_, d)| d.clone())
             .collect();
         let forked = !self.siblings(room_id).await?.is_empty();
+        // Hadron: a device adds itself, so nobody adds anybody, but for a
+        // fork: devices that added themselves at once sit on sibling epochs
+        // none of them can read (a joiner holds no base), and whoever does
+        // hold the base brings the rest over with a Welcome.
+        if !forked && self.hadron(room_id).await {
+            missing.clear();
+        }
         let lowest = self
             .with_loaded(|mls| {
                 Ok(mls.epochs.get(room_id).and_then(|h| {
@@ -1066,6 +1078,7 @@ impl Photon {
             base: Base64::new(base.0.clone()),
             resolves: resolves.iter().map(|e| Base64::new(e.0.clone())).collect(),
             ruling: None,
+            joiner: None,
         };
         // No event of ours is built on the old epoch and encrypted under
         // the new one: receivers apply commits after their parents.

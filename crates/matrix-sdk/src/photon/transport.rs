@@ -41,6 +41,28 @@ pub struct PhotonInviteContent {
     /// Every accepted state event of the room, any order; must contain the
     /// `m.room.create` and the invite itself.
     pub events: Vec<PduWire>,
+    /// Hadron: what the invitee needs to add itself to the room's group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupTicket>,
+}
+
+/// Hadron: what a device needs to join a room's MLS group by an external
+/// commit, as of one epoch. Never sent in the clear (it travels encrypted
+/// to a member, or sealed in the user's account data): the GroupInfo
+/// carries the ratchet tree, which lists the group's members.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct GroupTicket {
+    /// The TLS-serialised `MLSMessage` carrying the epoch's GroupInfo, with
+    /// the ratchet tree.
+    pub group_info: ruma::serde::Base64,
+    /// The DMLS epoch id: the `base` of a commit built on it.
+    pub epoch: ruma::serde::Base64,
+    /// The epoch's name to the arbiter.
+    pub name: String,
+    /// The commit event whose state heads are the room's seal at this
+    /// epoch, if there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_by: Option<OwnedEventId>,
 }
 
 /// Repair traffic between two members' devices, addressed to one device
@@ -116,6 +138,24 @@ pub enum SyncBody {
     Room {
         /// Every accepted state event.
         events: Vec<PduWire>,
+        /// Hadron: the way into the room's group.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<GroupTicket>,
+    },
+    /// Hadron: "I added myself to the room's group": the external commit
+    /// event, after the sender's join if this is how it joins the room. Its
+    /// author holds no epoch the members do, so it cannot go out as an MLS
+    /// message of the epoch it closes like any other commit.
+    Join {
+        /// The join (if any), then the commit.
+        events: Vec<PduWire>,
+    },
+    /// Hadron: "Send me the way into the room's group."
+    GetGroup,
+    /// The answer to [`SyncBody::GetGroup`].
+    Group {
+        /// The answerer's winning epoch.
+        group: GroupTicket,
     },
 }
 
@@ -128,6 +168,9 @@ impl SyncBody {
             Self::Events { .. } => "events",
             Self::GetRoom => "get_room",
             Self::Room { .. } => "room",
+            Self::Join { .. } => "join",
+            Self::GetGroup => "get_group",
+            Self::Group { .. } => "group",
         }
     }
 }

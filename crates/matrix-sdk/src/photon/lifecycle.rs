@@ -153,7 +153,11 @@ impl Photon {
             self.author(room_id, "m.room.member", Some(member.as_str()), &content).await?;
         self.inject(room_id, &[&invite]).await?;
         let events = self.state_wires(room_id).await?;
-        let bundle = PhotonInviteContent { room_id: room_id.to_owned(), events };
+        #[cfg(feature = "experimental-fermion")]
+        let group = self.ticket(room_id).await?;
+        #[cfg(not(feature = "experimental-fermion"))]
+        let group = None;
+        let bundle = PhotonInviteContent { room_id: room_id.to_owned(), events, group };
         self.send_to_users(&[user_id.to_owned()], PhotonInviteContent::TYPE, &bundle).await?;
         self.fan_out(&recipients, &invite).await?;
         Ok(())
@@ -164,10 +168,22 @@ impl Photon {
     #[instrument(skip(self))]
     pub async fn join(&self, room_id: &RoomId) -> Result<()> {
         let me = self.my_member_in(room_id).await?;
+        // Wait for any Welcome being processed: whether it put us in the
+        // group decides how we join.
+        #[cfg(feature = "experimental-fermion")]
+        let entering = self.state().fermion.joining.lock().await;
+        // Hadron: we add ourselves to the group by an external commit sent
+        // with the join.
+        #[cfg(feature = "experimental-fermion")]
+        if self.hadron(room_id).await {
+            return self.join_externally(room_id).await;
+        }
         #[cfg(feature = "experimental-fermion")]
         if !self.in_group(room_id).await? {
             return Err(super::Error::Mls("not in the room's group yet; try again".into()));
         }
+        #[cfg(feature = "experimental-fermion")]
+        drop(entering);
         let content = self.my_member_content(MembershipState::Join).await?;
         let _one_epoch = self.state().sending.lock().await;
         let (join, recipients) =
@@ -256,6 +272,8 @@ impl Photon {
         if self.client.get_room(&room_id).is_some_and(|room| room.state() == RoomState::Joined) {
             return Ok(Ingested::Ignored("already joined".into()));
         }
+        #[cfg(feature = "experimental-fermion")]
+        let ticket = bundle.group.clone();
         let pdus: Vec<Pdu> = bundle
             .events
             .iter()
@@ -299,6 +317,10 @@ impl Photon {
         self.client.photon_inject_invite(&room_id, stripped).await?;
         #[cfg(feature = "experimental-fermion")]
         self.take_welcome(&room_id).await?;
+        #[cfg(feature = "experimental-fermion")]
+        if let Some(ticket) = &ticket {
+            self.store_ticket(&room_id, ticket).await?;
+        }
         info!(%room_id, %sender, "photon: invited");
         Ok(Ingested::Accepted)
     }
@@ -480,7 +502,11 @@ mod tests {
         let room_id = dag.room_id().to_owned();
 
         // A bundle from someone who did not invite us is dropped.
-        let bundle = PhotonInviteContent { room_id: room_id.clone(), events: dag.state_wires() };
+        let bundle = PhotonInviteContent {
+            room_id: room_id.clone(),
+            events: dag.state_wires(),
+            group: None,
+        };
         assert!(matches!(
             photon.ingest_invite(&alice, bundle).await.unwrap(),
             Ingested::Dropped(_)
@@ -494,7 +520,11 @@ mod tests {
             json!({"membership": "invite"}),
         ))
         .unwrap();
-        let bundle = PhotonInviteContent { room_id: room_id.clone(), events: dag.state_wires() };
+        let bundle = PhotonInviteContent {
+            room_id: room_id.clone(),
+            events: dag.state_wires(),
+            group: None,
+        };
         // Bob relaying alice's bundle is dropped too: the inviter must be
         // the authenticated sender.
         assert!(matches!(
@@ -551,7 +581,11 @@ mod tests {
             json!({"membership": "invite"}),
         ))
         .unwrap();
-        let bundle = PhotonInviteContent { room_id: room_id.clone(), events: dag.state_wires() };
+        let bundle = PhotonInviteContent {
+            room_id: room_id.clone(),
+            events: dag.state_wires(),
+            group: None,
+        };
         assert_eq!(photon.ingest_invite(&alice, bundle).await.unwrap(), Ingested::Accepted);
         assert_eq!(room.state(), RoomState::Invited);
         let kept = photon.with_dag(&room_id, |d| Ok(d.contains(&our_join[0])?)).await.unwrap();

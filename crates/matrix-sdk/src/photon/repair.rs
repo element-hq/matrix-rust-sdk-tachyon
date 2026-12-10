@@ -1,11 +1,11 @@
 //! Repair: fetching events we missed and bootstrapping rooms on new devices.
 //!
 //! Devices announce their extremities to the room, and ask one peer at a time
-//! for what they lack. Each message is Olm-encrypted to a device. Events
-//! fetched this way are not authenticated by their own sender; they are
-//! accepted only if they are hash-reachable from ids we asked for, so they
-//! carry the same trust as the authenticated event or heads announcement that
-//! cited them.
+//! for what they lack. Each message is Olm-encrypted to a device, or in a
+//! hadron room with one leaf per user sealed to an inbox key. Events fetched
+//! this way are not authenticated by their own sender; they are accepted only
+//! if they are hash-reachable from ids we asked for, so they carry the same
+//! trust as the authenticated event or heads announcement that cited them.
 
 use std::{collections::HashSet, time::Duration};
 
@@ -185,10 +185,33 @@ impl Photon {
                     return Ok(Ingested::Dropped("unknown room".into()));
                 }
                 let events = self.state_wires(&room_id).await?;
-                self.send_sync(&device, &room_id, SyncBody::Room { events }).await?;
+                #[cfg(feature = "experimental-fermion")]
+                let group = self.ticket(&room_id).await?;
+                #[cfg(not(feature = "experimental-fermion"))]
+                let group = None;
+                self.send_sync(&device, &room_id, SyncBody::Room { events, group }).await?;
                 Ok(Ingested::Accepted)
             }
-            SyncBody::Room { events } => self.on_room(&room_id, &device, events).await,
+            SyncBody::Room { events, group } => {
+                self.on_room(&room_id, &device, events, group).await
+            }
+            #[cfg(feature = "experimental-fermion")]
+            SyncBody::Join { events } => self.on_join(&room_id, &sender, &device, events).await,
+            #[cfg(feature = "experimental-fermion")]
+            SyncBody::GetGroup => {
+                if !self.is_member(&room_id, &sender).await? {
+                    return Ok(Ingested::Dropped("not a member".into()));
+                }
+                let Some(group) = self.ticket(&room_id).await? else {
+                    return Ok(Ingested::Dropped("no group to give".into()));
+                };
+                self.send_sync(&device, &room_id, SyncBody::Group { group }).await?;
+                Ok(Ingested::Accepted)
+            }
+            #[cfg(feature = "experimental-fermion")]
+            SyncBody::Group { group } => self.on_group(&room_id, &sender, &device, group).await,
+            #[cfg(not(feature = "experimental-fermion"))]
+            _ => Ok(Ingested::Dropped("not spoken without MLS".into())),
         }
     }
 
@@ -242,6 +265,8 @@ impl Photon {
         if !want.is_empty() {
             self.request_missing(room_id, device, want).await?;
         }
+        #[cfg(feature = "experimental-fermion")]
+        self.maybe_ask_group(room_id, device, &epochs, &unheld).await?;
         if !reply && mine.iter().any(|id| !theirs.contains(id)) {
             let epochs = self.epoch_heads(room_id).await;
             self.send_sync(device, room_id, SyncBody::Heads { heads: mine, epochs, reply: true })
@@ -412,6 +437,7 @@ impl Photon {
         room_id: &RoomId,
         device: &Peer,
         events: Vec<PduWire>,
+        group: Option<super::transport::GroupTicket>,
     ) -> Result<Ingested> {
         if !self.state().asked_rooms.lock().await.remove(room_id) {
             return Ok(Ingested::Dropped("room bundle nobody asked for".into()));
@@ -443,6 +469,14 @@ impl Photon {
                 info!(%room_id, from = %device.device_id(), events = all.len(), "photon: bootstrapped room from a peer");
                 #[cfg(feature = "experimental-fermion")]
                 self.take_welcome(room_id).await?;
+                #[cfg(feature = "experimental-fermion")]
+                if let Some(ticket) = group
+                    && self.hadron(room_id).await
+                {
+                    self.rejoin(room_id, ticket).await;
+                }
+                #[cfg(not(feature = "experimental-fermion"))]
+                let _ = group;
                 let live = self.drain_parked(room_id, None).await?;
                 self.show_later(room_id, live).await;
                 let missing = self.missing_parents(room_id, None).await?;
@@ -452,7 +486,7 @@ impl Photon {
                 Ok(Ingested::Accepted)
             }
             Some((MembershipState::Invite, inviter)) => {
-                let bundle = PhotonInviteContent { room_id: room_id.to_owned(), events };
+                let bundle = PhotonInviteContent { room_id: room_id.to_owned(), events, group };
                 self.ingest_invite(&inviter, bundle).await
             }
             _ => Ok(Ingested::Dropped("bundle does not show us in the room".into())),

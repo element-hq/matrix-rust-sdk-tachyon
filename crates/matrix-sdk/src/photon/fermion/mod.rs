@@ -105,6 +105,11 @@ fn row_key(partition: &[u8], key: &[u8]) -> Vec<u8> {
     format!("fermion/mls/{}/{}", encode(partition), encode(key)).into_bytes()
 }
 
+/// The backend of [`CIPHERSUITE`].
+pub(crate) fn new_crypto() -> RustCrypto {
+    RustCrypto::default()
+}
+
 /// OpenMLS's RustCrypto backend over the fork's in-memory store, which
 /// keeps each DMLS epoch's group state in its own partition. A provider
 /// handle is bound to one epoch; group operations go through a handle for
@@ -135,10 +140,7 @@ impl OpenMlsProvider for Provider {
 
 impl OpenDmlsProvider for Provider {
     fn provider_for_epoch(&self, epoch: DmlsEpoch) -> Self {
-        Provider {
-            crypto: RustCrypto::default(),
-            storage: self.storage.storage_provider_for_epoch(epoch),
-        }
+        Provider { crypto: new_crypto(), storage: self.storage.storage_provider_for_epoch(epoch) }
     }
 }
 
@@ -217,6 +219,12 @@ pub(crate) struct Epochs {
     /// dropped, and the next reconcile removes it.
     #[serde(default)]
     pub(crate) unaccepted: Vec<Vec<u8>>,
+    /// Hadron: the recent epochs that external commits started. A device
+    /// adding itself changes nothing else and may know little of the room,
+    /// so its commit does not move the seal: such an epoch is sealed as its
+    /// parent is (see [`Epochs::sealed_by`]).
+    #[serde(default)]
+    pub(crate) external: Vec<DmlsEpoch>,
 }
 
 /// A verified ruling, as [`Epochs::rulings`] keeps it.
@@ -251,6 +259,7 @@ impl Epochs {
             opened: opened.map(|id| (current.clone(), id.to_owned())).into_iter().collect(),
             vanilla: false,
             unaccepted: Vec::new(),
+            external: Vec::new(),
             current,
             siblings: Vec::new(),
             past: Vec::new(),
@@ -322,6 +331,48 @@ impl Epochs {
     /// genesis, nor the epoch a Welcome brought us into).
     pub(crate) fn opened_by(&self, epoch: &DmlsEpoch) -> Option<&OwnedEventId> {
         self.opened.iter().find(|(e, _)| e == epoch).map(|(_, id)| id)
+    }
+
+    /// The commit event whose state heads seal the room while `epoch` is
+    /// the winner: the one that opened it, or, past any external commits,
+    /// its nearest ancestor a member's commit opened.
+    pub(crate) fn sealed_by<'a>(&'a self, mut epoch: &'a DmlsEpoch) -> Option<&'a OwnedEventId> {
+        for _ in 0..APPLIED {
+            if !self.external.contains(epoch) {
+                return self.opened_by(epoch);
+            }
+            epoch = &self.parents.iter().find(|(e, _)| e == epoch)?.1;
+        }
+        None
+    }
+
+    /// Whether `epoch` is one we hold or remember (ours once, or the base
+    /// of one of ours).
+    pub(crate) fn knows(&self, epoch: &DmlsEpoch) -> bool {
+        self.holds(epoch) || self.started.iter().any(|(e, _, _)| e == epoch)
+    }
+
+    /// Hadron: record that an external commit started `epoch`.
+    pub(crate) fn note_external(&mut self, epoch: DmlsEpoch) {
+        if self.external.len() >= APPLIED {
+            self.external.remove(0);
+        }
+        self.external.push(epoch);
+    }
+
+    /// What a Welcome whose commit resolves `resolves` resolves for us:
+    /// those, and our current epoch if we (`me`) opened it by an external
+    /// commit (see [`Mls::track_sibling`]).
+    fn welcomed_over(&self, resolves: &[DmlsEpoch], me: &UserId) -> Vec<DmlsEpoch> {
+        let own = self.on_own_external(me);
+        resolves.iter().chain(own.then_some(&self.current)).cloned().collect()
+    }
+
+    /// Whether our current epoch is one we (`me`) opened by an external
+    /// commit: a branch of our own until a member builds on it.
+    pub(crate) fn on_own_external(&self, me: &UserId) -> bool {
+        self.external.contains(&self.current)
+            && self.author_of(&self.current).as_deref() == Some(me)
     }
 
     pub(crate) fn author_of(&self, epoch: &DmlsEpoch) -> Option<OwnedUserId> {
@@ -573,6 +624,7 @@ impl Mls {
         author: &UserId,
         name: &str,
         event_id: &EventId,
+        me: &UserId,
     ) -> Result<bool> {
         let epoch = group.derive_epoch_id(self.provider.crypto()).map_err(mls_err)?;
         let held = self.epochs.get_mut(room_id).expect("held");
@@ -580,6 +632,14 @@ impl Mls {
             return Ok(true);
         }
         compact(&self.provider, &mut group, &epoch)?;
+        // Hadron: the epoch we opened by adding ourselves, which nobody has
+        // built on, gives way to the branch a member welcomes us onto.
+        // Devices that join at once each open such an epoch, which no other
+        // joiner can read; were each to count its own as a branch of the
+        // fork, each would take it for the winner (it holds no ruling for
+        // the others) and add everyone else to it, one rival commit per
+        // joiner.
+        let resolves = &held.welcomed_over(resolves, me)[..];
         if held.advance(base, resolves, epoch, author, name, Some(event_id), false) {
             self.groups.insert(room_id.to_owned(), group);
         }
@@ -843,6 +903,10 @@ pub(crate) struct State {
     mls: Mutex<Option<Mls>>,
     /// One reconcile at a time (see [`arbiter`]).
     reconciling: Mutex<()>,
+    /// One way into a group at a time: a Welcome being applied, or a join
+    /// deciding whether it needs an external commit. A join that decided
+    /// while its Welcome was half applied would add itself a second time.
+    pub(crate) joining: Mutex<()>,
     /// How many commits we refused, ever (a test probe: a refusal is
     /// forgotten once the commit merges).
     refusals: AtomicUsize,
@@ -879,6 +943,7 @@ pub(crate) struct State {
     pub(crate) logged: Mutex<Vec<(OwnedEventId, arbiter::Ruling)>>,
     /// Rooms whose arbiter log is being read (see `Photon::pull_log`).
     pub(crate) pulling: Mutex<BTreeSet<OwnedRoomId>>,
+    pub(crate) hadron: hadron::State,
     /// Commit without reading the log first or after: what a member trying
     /// to clobber the tip with a stale commit does.
     #[cfg(any(test, feature = "testing"))]
@@ -890,6 +955,7 @@ impl Default for State {
         State {
             mls: Default::default(),
             reconciling: Default::default(),
+            joining: Default::default(),
             refusals: AtomicUsize::new(0),
             dropped_rulings: AtomicUsize::new(0),
             equivocations: AtomicUsize::new(0),
@@ -906,6 +972,7 @@ impl Default for State {
             server_keys: Default::default(),
             logged: Default::default(),
             pulling: Default::default(),
+            hadron: Default::default(),
             #[cfg(any(test, feature = "testing"))]
             ignore_log: Default::default(),
         }
@@ -914,6 +981,7 @@ impl Default for State {
 
 pub mod arbiter;
 pub mod blob;
+pub mod hadron;
 pub mod keys;
 pub mod member;
 pub mod transport;
@@ -1505,7 +1573,7 @@ impl Photon {
             }
             None => (DmlsMemoryStorage::new(), HashMap::new()),
         };
-        let provider = Provider { crypto: RustCrypto::default(), storage };
+        let provider = Provider { crypto: new_crypto(), storage };
         let (signer, identity) = {
             let signer = match store.get_custom_value(SIGNER_KEY).await? {
                 Some(blob) => {
@@ -1564,6 +1632,28 @@ mod tests {
 
     use super::*;
     use crate::test_utils::logged_in_client;
+
+    #[test]
+    fn test_a_welcome_takes_over_from_the_epoch_we_added_ourselves_by() {
+        let ep = |b: u8| DmlsEpoch(vec![b]);
+        let (alice, bob) = (user_id!("@alice:example.org"), user_id!("@bob:example.org"));
+        let welcomed = |held: &mut Epochs| {
+            let resolves = held.welcomed_over(&[], bob);
+            held.advance(&ep(9), &resolves, ep(2), alice, "w", None, false);
+            (held.current.clone(), held.siblings.clone())
+        };
+        // Bob's own external epoch gives way.
+        let mut held = Epochs::new(ep(1), bob, "b", None);
+        held.note_external(ep(1));
+        assert_eq!(welcomed(&mut held), (ep(2), vec![]));
+        // One a member's commit opened, or another device's external commit,
+        // is a branch of the fork like any other.
+        let mut held = Epochs::new(ep(1), bob, "b", None);
+        assert_eq!(welcomed(&mut held), (ep(1), vec![ep(2)]));
+        let mut held = Epochs::new(ep(1), alice, "a", None);
+        held.note_external(ep(1));
+        assert_eq!(welcomed(&mut held), (ep(1), vec![ep(2)]));
+    }
 
     #[test]
     fn test_an_applied_commit_is_remembered_while_its_base_is_held() {
