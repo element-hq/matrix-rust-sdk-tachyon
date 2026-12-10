@@ -663,7 +663,36 @@ pub fn mainline_sort(
         decorated.push((depth, u64::from(info.origin_server_ts.0), eid.clone()));
     }
     decorated.sort();
-    Ok(decorated.into_iter().map(|(_, _, id)| id).collect())
+    let mut sorted: Vec<OwnedEventId> = decorated.into_iter().map(|(_, _, id)| id).collect();
+    // Not part of neutrino: where two events for one slot are ordered by
+    // `StateProvider::supersedes`, swap them within the positions that
+    // slot's events hold, so that the superseding event is applied later
+    // and is the one that stands.
+    let mut slots: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (place, id) in sorted.iter().enumerate() {
+        if let Some(event) = provider.get_event(id)?
+            && let Some(state_key) = &event.state_key
+        {
+            slots.entry((event.event_type.clone(), state_key.clone())).or_default().push(place);
+        }
+    }
+    for places in slots.into_values().filter(|places| places.len() > 1) {
+        // Shortcut: quadratic passes over one slot's conflicting events.
+        for _ in 0..places.len() {
+            for (i, &a) in places.iter().enumerate() {
+                for &b in &places[i + 1..] {
+                    let (first, second) =
+                        (provider.get_event(&sorted[a])?, provider.get_event(&sorted[b])?);
+                    if let (Some(first), Some(second)) = (first, second)
+                        && provider.supersedes(&first, &second)
+                    {
+                        sorted.swap(a, b);
+                    }
+                }
+            }
+        }
+    }
+    Ok(sorted)
 }
 
 // ----------------- state_before / state_at_heads -----------------

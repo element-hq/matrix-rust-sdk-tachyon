@@ -309,6 +309,17 @@ impl StateProvider for RoomDag {
         Ok(visited)
     }
 
+    /// Of two conflicting member events a member wrote about themselves,
+    /// the one that delegates the newer key of their shared MLS leaf wins:
+    /// a device that was logged out still holds the old key, and its member
+    /// event must not stand over the one under the key the leaf moved to.
+    fn supersedes(&self, later: &Pdu, earlier: &Pdu) -> bool {
+        own_membership(later)
+            && own_membership(earlier)
+            && later.sender == earlier.sender
+            && identity::moved_on(earlier.content.get(), later.content.get())
+    }
+
     fn state_after(&self, id: &EventId) -> Result<Option<StateMap>, StateResError> {
         if let Some(state) = self.state_after.get(id) {
             return Ok(Some((**state).clone()));
@@ -717,14 +728,30 @@ impl RoomDag {
         // event's own content if it is the sender's member event; the one
         // the event carries (for when the sender's member event does not
         // yet delegate the key they sign with); else the one in the
-        // sender's member event in `before` (`said`). All of this is judged
-        // in the state before the event, not the current state.
+        // sender's member event in `before` (`said`). A delegation taken
+        // from the event must be one that `said` may be followed by
+        // (`identity::follows`), so a key the sender has moved on from
+        // signs nothing after the move. All of this is judged in the state
+        // before the event, not the current state.
         let carried = match own_membership(pdu) {
             true => Some(pdu.content.get().to_owned()),
             false => pdu.carried(),
         };
+        // An invite may not name the invited user by an older leaf than
+        // the member event it replaces did.
+        if pdu.event_type == "m.room.member"
+            && !own_membership(pdu)
+            && let Some(key) = &pdu.state_key
+            && let Some(id) = before.get(&("m.room.member".to_owned(), key.clone()))
+            && let Some(prior) = self.get(id)?
+            && !identity::invite_keeps(prior, pdu)
+        {
+            return Ok(false);
+        }
         Ok(match (&carried, said) {
-            (Some(carried), _) => signed(pdu, carried),
+            (Some(carried), said) => {
+                signed(pdu, carried) && said.is_none_or(|said| identity::follows(said, carried))
+            }
             (None, Some(said)) => signed(pdu, said),
             (None, None) => false,
         })
@@ -1547,6 +1574,209 @@ mod tests {
         let bob = user_id!("@bob:example.org");
         let stray = by(&dag, bob, None, "m.room.topic", json!({"topic": "hi"}));
         assert!(matches!(dag.accept(stray), Err(DagError::Unsigned(_))));
+    }
+
+    /// Where a member's devices share a leaf, what signs their events
+    /// moves with the leaf's key (`docs/hadron/INVARIANTS.md` E3): a key
+    /// they moved on from says nothing after the move, and everything
+    /// before it.
+    #[cfg(feature = "experimental-fermion")]
+    #[test]
+    fn a_key_the_leaf_moved_on_from_signs_nothing_after_the_move() {
+        use crate::photon::identity::{
+            Signer,
+            tests::{leaf_signer, signer},
+        };
+        let (alice, by_seed) = signer(1);
+        let (_, old) = leaf_signer(1, 0);
+        let (_, new) = leaf_signer(1, 1);
+        let raw = |v: Value| serde_json::value::to_raw_value(&v).unwrap();
+        let create = PduWire {
+            content: old.delegate(&raw(json!({"room_version": "12"}))).unwrap(),
+            sender: alice.clone(),
+            ..create().wire
+        };
+        let mut dag = RoomDag::new(create.sealed(Some(&old)).unwrap()).unwrap();
+        // An event of alice's on the DAG's heads, signed by `signer`: her
+        // member event (which delegates `signer`'s key) if `own`, else a
+        // message, which carries the delegation if `carry`.
+        let mut n = 0;
+        let mut by = |dag: &RoomDag, signer: &Signer, own: bool, carry: bool| {
+            n += 1;
+            let base = match own {
+                true => {
+                    ev(dag, alice.as_str(), "m.room.member", Some(alice.as_str()), json!({}), n)
+                }
+                false => ev(dag, alice.as_str(), "m.room.message", None, json!({}), n),
+            };
+            let content = raw(json!({"membership": "join", "n": n}));
+            let wire = PduWire {
+                content: if own { signer.delegate(&content).unwrap() } else { content },
+                ..base.wire
+            };
+            wire.sealed_carrying(Some(signer), carry).unwrap()
+        };
+        let join = by(&dag, &old, true, false);
+        assert_eq!(dag.accept(join).unwrap(), Verdict::Accepted);
+        // Written before the move, shown to us after it.
+        let before = by(&dag, &old, false, false);
+        // Ahead of her member event the new key signs by carrying its
+        // delegation, and without it does not.
+        let bare = by(&dag, &new, false, false);
+        assert!(matches!(dag.accept(bare), Err(DagError::Unsigned(_))));
+        let carried = by(&dag, &new, false, true);
+        assert_eq!(dag.accept(carried).unwrap(), Verdict::Accepted);
+        // Her member event moves to the new key.
+        let moved = by(&dag, &new, true, false);
+        assert_eq!(dag.accept(moved).unwrap(), Verdict::Accepted);
+        let after = by(&dag, &new, false, false);
+        assert_eq!(dag.accept(after).unwrap(), Verdict::Accepted);
+
+        // The old key after the move: not as it was, not carrying its
+        // delegation, not by a member event that goes back to it; nor
+        // does the self-signing key's word take the member back.
+        for (signer, own, carry) in [
+            (&old, false, false),
+            (&old, false, true),
+            (&old, true, false),
+            (&by_seed, true, false),
+            (&by_seed, false, true),
+        ] {
+            let stale = by(&dag, signer, own, carry);
+            assert!(matches!(dag.accept(stale), Err(DagError::Unsigned(_))), "{own} {carry}");
+        }
+        // What it signed before the move still stands, whenever it comes.
+        assert_eq!(dag.accept(before).unwrap(), Verdict::Accepted);
+    }
+
+    /// A device that was logged out writes the member's member event
+    /// from before the leaf moved, with a later timestamp: it does not
+    /// take the slot from the one under the key the leaf moved to.
+    #[cfg(feature = "experimental-fermion")]
+    #[test]
+    fn a_member_event_under_the_key_the_leaf_left_does_not_take_the_slot() {
+        use crate::photon::identity::tests::leaf_signer;
+        let (alice, old) = leaf_signer(1, 0);
+        let (_, new) = leaf_signer(1, 1);
+        let raw = |v: Value| serde_json::value::to_raw_value(&v).unwrap();
+        let create = PduWire {
+            content: old.delegate(&raw(json!({"room_version": "12"}))).unwrap(),
+            sender: alice.clone(),
+            ..create().wire
+        };
+        let create = create.sealed(Some(&old)).unwrap();
+        let own = |dag: &RoomDag, signer: &identity::Signer, n: u64| {
+            let base = ev(dag, alice.as_str(), "m.room.member", Some(alice.as_str()), json!({}), n);
+            let content = signer.delegate(&raw(json!({"membership": "join", "n": n}))).unwrap();
+            PduWire { content, ..base.wire }.sealed(Some(signer)).unwrap()
+        };
+        for stale_first in [false, true] {
+            let mut dag = RoomDag::new(create.clone()).unwrap();
+            let join = own(&dag, &old, 1);
+            assert_eq!(dag.accept(join).unwrap(), Verdict::Accepted);
+            // Both on the same heads.
+            let moved = own(&dag, &new, 2);
+            let stale = own(&dag, &old, 3);
+            let moved_id = moved.event_id.clone();
+            let order = if stale_first { [stale, moved] } else { [moved, stale] };
+            for pdu in order {
+                assert_eq!(dag.accept(pdu).unwrap(), Verdict::Accepted);
+            }
+            let state = dag.current_state().unwrap();
+            let held = state.get(&("m.room.member".to_owned(), alice.to_string())).unwrap();
+            assert_eq!(*held, moved_id, "stale first: {stale_first}");
+        }
+    }
+
+    /// The leaf an invite names for the invited user cannot be stripped by
+    /// whoever relays the invite, nor replaced with an older leaf by a
+    /// second invite; and a kick that carries a copy of the user's
+    /// delegation names no leaf for them.
+    #[cfg(feature = "experimental-fermion")]
+    #[test]
+    fn what_an_invite_names_stays_named() {
+        use crate::photon::identity::{self, INVITED_LEAF, tests::leaf_signer};
+        let (alice, a) = leaf_signer(1, 0);
+        let (bob, old) = leaf_signer(2, 0);
+        let (_, new) = leaf_signer(2, 1);
+        let leaf = |s: &identity::Signer| s.delegation().leaf.clone().unwrap();
+        let raw = |v: Value| serde_json::value::to_raw_value(&v).unwrap();
+        let create = PduWire {
+            content: a.delegate(&raw(json!({"room_version": "12"}))).unwrap(),
+            sender: alice.clone(),
+            ..create().wire
+        };
+        let mut dag = RoomDag::new(create.sealed(Some(&a)).unwrap()).unwrap();
+        let member =
+            |dag: &RoomDag, of: &UserId, content: Box<serde_json::value::RawValue>, n: u64| {
+                let base =
+                    ev(dag, alice.as_str(), "m.room.member", Some(of.as_str()), json!({}), n);
+                PduWire { content, ..base.wire }.sealed(Some(&a)).unwrap()
+            };
+        let join =
+            member(&dag, &alice, a.delegate(&raw(json!({"membership": "join"}))).unwrap(), 1);
+        assert_eq!(dag.accept(join).unwrap(), Verdict::Accepted);
+        let invite = |dag: &RoomDag, named: Option<String>, n: u64| {
+            let mut content = json!({"membership": "invite"});
+            if let Some(named) = named {
+                content[INVITED_LEAF] = named.into();
+            }
+            member(dag, &bob, raw(content), n)
+        };
+        let first = invite(&dag, Some(leaf(&new)), 2);
+        assert_eq!(identity::leaf_in(&first), Some(leaf(&new)));
+
+        // A relay hands the invite over without its content.
+        let stripped =
+            PduWire { content: raw(json!({"membership": "invite"})), ..first.wire.clone() };
+        assert!(matches!(Pdu::from_wire(stripped), Err(PduError::Stripped)));
+
+        assert_eq!(dag.accept(first).unwrap(), Verdict::Accepted);
+        // A second invite by the leaf Bob left, or by none.
+        for named in [Some(leaf(&old)), None] {
+            let again = invite(&dag, named, 3);
+            assert!(!matches!(dag.accept(again), Ok(Verdict::Accepted)));
+        }
+        let again = invite(&dag, Some(leaf(&new)), 4);
+        assert_eq!(dag.accept(again).unwrap(), Verdict::Accepted);
+
+        // A kick with a copy of Bob's old delegation.
+        let kick =
+            member(&dag, &bob, old.delegate(&raw(json!({"membership": "leave"}))).unwrap(), 5);
+        assert_eq!(identity::leaf_in(&kick), None);
+    }
+
+    /// A leaf that a commit adds to the group must follow from the leaf
+    /// that the user's member event (a join or an invite) named in the
+    /// state the commit cites.
+    #[cfg(feature = "experimental-fermion")]
+    #[test]
+    fn a_new_leaf_follows_what_the_member_event_said() {
+        use std::collections::BTreeMap;
+
+        use openmls::prelude::{BasicCredential, Credential};
+
+        use crate::photon::{fermion::Wanted, identity::tests::leaf_signer};
+        let user = user_id!("@alice:example.org").to_owned();
+        let leaf = |generation| leaf_signer(2, generation).1.delegation().leaf.clone().unwrap();
+        let credential =
+            |leaf: &str| -> Credential { BasicCredential::new(leaf.as_bytes().to_vec()).into() };
+        let master = vodozemac::Ed25519SecretKey::from_slice(&[2; 32]).public_key();
+        let wanted =
+            Wanted { masters: Some([(user.clone(), master)].into()), ..Default::default() };
+        let said = |leaves: &[String]| BTreeMap::from([(user.clone(), leaves.to_vec())]);
+
+        assert!(wanted.follows_said(&said(&[leaf(1)]), &credential(&leaf(1))));
+        assert!(wanted.follows_said(&said(&[leaf(0)]), &credential(&leaf(1))));
+        assert!(
+            !wanted.follows_said(&said(&[leaf(1)]), &credential(&leaf(0))),
+            "the leaf they left"
+        );
+        // Nothing said, or only by another user's leaf (which says nothing).
+        assert!(wanted.follows_said(&BTreeMap::new(), &credential(&leaf(0))));
+        let stranger = leaf_signer(3, 1).1.delegation().leaf.clone().unwrap();
+        assert!(wanted.follows_said(&said(&[stranger.clone()]), &credential(&leaf(0))));
+        assert!(!wanted.follows_said(&said(&[stranger, leaf(1)]), &credential(&leaf(0))));
     }
 
     fn ts(n: u64) -> MilliSecondsSinceUnixEpoch {

@@ -20,7 +20,9 @@
 //! chain is: the master key (which the member id encodes) signs the
 //! self-signing key, which signs the signing key. The master key never
 //! signs an event, and a device can only write if it holds the
-//! self-signing key.
+//! self-signing key. With `experimental-fermion`, where a user's devices
+//! share one MLS leaf, the delegation is instead made by the leaf's key
+//! (`docs/hadron/VIRTUAL_CLIENTS.md`).
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -31,7 +33,7 @@ use sha2::{Digest, Sha256};
 use tracing::debug;
 use vodozemac::{Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature};
 
-use super::{Result, dag::RoomDag};
+use super::{Result, dag::RoomDag, event::Pdu};
 
 /// The domain of a member id. Reserved by RFC 2606: never a server.
 pub const MEMBER_KEY_DOMAIN: &str = "key.invalid";
@@ -43,6 +45,86 @@ pub const LOCATORS: &str = "locators";
 
 /// Member and create content: the sender's [`Delegation`].
 pub const SIGNING: &str = "signing";
+/// Invite content: the identity (JSON) of the invited user's shared MLS
+/// leaf, as the inviter knows it from another room they share. The user's
+/// first leaf in this room, and the delegation in their first member event,
+/// must be this leaf or one that may succeed it
+/// (`docs/hadron/INVARIANTS.md` G6, E7).
+pub const INVITED_LEAF: &str = "io.element.hadron.leaf";
+
+/// The shared leaf that a member event names for its member: the leaf in
+/// the delegation of a member event the member wrote themselves, or the
+/// leaf an invite of them names ([`INVITED_LEAF`]). Any other member event
+/// names none; in particular a kick or ban that copies the member's
+/// delegation does not.
+pub fn leaf_in(pdu: &Pdu) -> Option<String> {
+    if pdu.wire.state_key.as_deref() == Some(pdu.wire.sender.as_str()) {
+        return delegating_leaf(pdu.wire.content.get());
+    }
+    let content: Value = serde_json::from_str(pdu.wire.content.get()).ok()?;
+    (content.get("membership")?.as_str()? == "invite")
+        .then(|| Some(content.get(INVITED_LEAF)?.as_str()?.to_owned()))?
+}
+
+/// Whether `invite` may replace `prior`, the member event currently in its
+/// slot. If `prior` names a leaf, an invite must name that leaf or one that
+/// may succeed it, so that a second invite cannot name the user by a leaf
+/// they have moved on from. A member event that is not an invite always
+/// passes.
+pub fn invite_keeps(prior: &Pdu, invite: &Pdu) -> bool {
+    let is_invite = serde_json::from_str::<Value>(invite.wire.content.get())
+        .is_ok_and(|content| content["membership"] == "invite");
+    if !is_invite {
+        return true;
+    }
+    match (leaf_in(prior), leaf_in(invite)) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        #[cfg(feature = "experimental-fermion")]
+        (Some(old), Some(new)) => super::fermion::leaf_follows(&old, &new),
+        #[cfg(not(feature = "experimental-fermion"))]
+        (Some(_), Some(_)) => false,
+    }
+}
+
+/// The leaf that `member`'s member event in the current state names (see
+/// [`leaf_in`]).
+pub fn leaf_said(dag: &mut RoomDag, member: &UserId) -> Result<Option<String>> {
+    let state = dag.current_state()?;
+    let Some(id) = state.get(&("m.room.member".to_owned(), member.to_string())) else {
+        return Ok(None);
+    };
+    Ok(dag.get(id)?.and_then(|pdu| leaf_in(&pdu)))
+}
+
+/// The leaves named by the member events of `state` (see [`leaf_in`]),
+/// keyed by the crypto users each member is reachable as. A user has
+/// several entries if several members claim its address.
+pub fn leaves_said_in(
+    dag: &mut RoomDag,
+    state: &super::dag::StateMap,
+) -> Result<BTreeMap<OwnedUserId, Vec<String>>> {
+    let ids: Vec<_> = state
+        .iter()
+        .filter(|((event_type, _), _)| event_type == "m.room.member")
+        .map(|(_, id)| id.clone())
+        .collect();
+    let mut said: BTreeMap<OwnedUserId, Vec<String>> = BTreeMap::new();
+    for pdu in dag.get_all(ids.iter())? {
+        let (Some(leaf), Some(member)) = (
+            leaf_in(&pdu),
+            pdu.wire.state_key.as_deref().and_then(|key| OwnedUserId::try_from(key).ok()),
+        ) else {
+            continue;
+        };
+        let users =
+            if is_member_key(&member) { locators_in(pdu.wire.content.get()) } else { vec![member] };
+        for user in users {
+            said.entry(user).or_default().push(leaf.clone());
+        }
+    }
+    Ok(said)
+}
 
 /// A member's signing key, and the chain from their member id to it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,13 +133,79 @@ pub struct Delegation {
     pub key: String,
     /// The member's cross-signing self-signing key as published, with the
     /// master key's signature over it. The member id encodes the master
-    /// key.
+    /// key. `null` when `leaf` is set.
     pub self_signing_key: Value,
-    /// The signature over `label|member|key`, made by the self-signing key.
+    /// The signature over `label|member|key`, made by the self-signing key
+    /// or, when `leaf` is set, by the leaf's key.
     pub signature: String,
+    /// Set where the member's devices share an MLS leaf: that leaf's
+    /// identity (JSON), which takes the place of `self_signing_key` in the
+    /// chain. Because the leaf's key makes `signature`, the member's
+    /// signing key changes whenever the leaf's key does, and a device that
+    /// was logged out cannot go on writing as the member
+    /// (`docs/hadron/INVARIANTS.md` E3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf: Option<String>,
+}
+
+/// The message that is signed to delegate `key` as `member`'s signing key.
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn signing_message(member: &UserId, key: &str) -> String {
+    format!("{SIGNING_LABEL}|{member}|{key}")
+}
+
+/// The shared leaf (its identity, JSON) by which `content` (member or
+/// create content) delegates a signing key, if it delegates by a leaf.
+fn delegating_leaf(content: &str) -> Option<String> {
+    let content: Value = serde_json::from_str(content).ok()?;
+    serde_json::from_value::<Delegation>(content.get(SIGNING)?.clone()).ok()?.leaf
+}
+
+/// Whether a member whose current delegation is in `old` may next use the
+/// delegation in `new`. Both are content that delegates: member or create
+/// content, or the [`Delegation`] an event carries, wrapped as content. If
+/// `old` delegates by the self-signing key, anything may follow. If `old`
+/// delegates by a shared leaf, or is an invite naming one, `new` must
+/// delegate by that leaf or one that may succeed it. This does not check
+/// that either delegation chains to the member (see [`delegated_key`]).
+pub fn follows(old: &str, new: &str) -> bool {
+    // An invite delegates nothing, but may name the leaf the inviter knew
+    // the user by. The delegation the user joins with must follow from it.
+    let invited = || {
+        let content: Value = serde_json::from_str(old).ok()?;
+        Some(content.get(INVITED_LEAF)?.as_str()?.to_owned())
+    };
+    match (delegating_leaf(old).or_else(invited), delegating_leaf(new)) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        #[cfg(feature = "experimental-fermion")]
+        (Some(old), Some(new)) => super::fermion::leaf_follows(&old, &new),
+        #[cfg(not(feature = "experimental-fermion"))]
+        (Some(_), Some(_)) => false,
+    }
+}
+
+/// Whether the member's shared leaf moved on between member content `old`
+/// and `new`: both delegate by a shared leaf, and `new`'s leaf may succeed
+/// `old`'s but not the reverse.
+pub fn moved_on(old: &str, new: &str) -> bool {
+    #[cfg(feature = "experimental-fermion")]
+    {
+        matches!((delegating_leaf(old), delegating_leaf(new)), (Some(old), Some(new))
+            if super::fermion::leaf_follows(&old, &new) && !super::fermion::leaf_follows(&new, &old))
+    }
+    #[cfg(not(feature = "experimental-fermion"))]
+    {
+        let _ = (old, new);
+        false
+    }
 }
 
 const SIGNING_LABEL: &str = "photon.signing_key";
+/// The label under which the key of a user's shared MLS leaf is certified
+/// (`docs/hadron/VIRTUAL_CLIENTS.md`).
+#[cfg(feature = "experimental-fermion")]
+const LEAF_LABEL: &str = "hadron.leaf_key";
 
 /// A key derived from the self-signing key's seed (base64) and `label`,
 /// with the self-signing key's delegation of it to `user`.
@@ -87,7 +235,7 @@ fn certify(
     public: String,
 ) -> Delegation {
     let signature = self_signing.sign(format!("{label}|{user}|{public}").as_bytes()).to_base64();
-    Delegation { key: public, self_signing_key, signature }
+    Delegation { key: public, self_signing_key, signature, leaf: None }
 }
 
 /// The key that `delegation` gives `user` under `label`, if the chain from
@@ -126,6 +274,177 @@ fn chained(
     Ed25519PublicKey::from_base64(&delegation.key).ok()
 }
 
+/// The certificate binding `key`, the key of `user`'s shared MLS leaf, to
+/// their master key: the self-signing key's signature over it, made from
+/// the self-signing seed (base64) by a device that holds it. `recovery`
+/// identifies the line of leaf keys that `key` starts: the time (in
+/// milliseconds) a recovery started it, or 0 for the user's original line.
+/// The self-signing key certifies only the original line; a line that
+/// replaces another is certified by the succession key
+/// ([`succession_cert`]).
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn leaf_cert(
+    user: &UserId,
+    seed: &str,
+    self_signing_key: Value,
+    key: &Ed25519PublicKey,
+    recovery: u64,
+) -> Option<Delegation> {
+    let self_signing = Ed25519SecretKey::from_base64(seed).ok()?;
+    let label = format!("{LEAF_LABEL}|{recovery}");
+    Some(certify(&label, user, &self_signing, self_signing_key, key.to_base64()))
+}
+
+#[cfg(feature = "experimental-fermion")]
+const SUCCESSION_LABEL: &str = "hadron.succession_key";
+
+/// The public form of a user's *succession key*: the only key that may
+/// certify a new line of leaf keys to replace the line their shared leaf
+/// is on (`docs/hadron/VIRTUAL_CLIENTS.md` §4). Its private half is kept
+/// in secret storage and on no device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuccessionKey {
+    /// The key (unpadded base64 ed25519).
+    pub key: String,
+    /// The user's master key's signature over `label|user|key|seal`.
+    pub signature: String,
+    /// An HPKE public key (base64) whose private key is derived from the
+    /// succession key's seed. The user's devices encrypt the key of their
+    /// saved rooms to it, so that a new login holding the succession key
+    /// can open them when no other device is reachable.
+    #[serde(default)]
+    pub seal: String,
+}
+
+/// A succession key as secret storage holds it.
+#[cfg(feature = "experimental-fermion")]
+#[derive(Serialize, Deserialize)]
+struct SuccessionSecret {
+    seed: String,
+    signature: String,
+    seal: String,
+}
+
+/// Create a succession key for `user` and return it in the form kept in
+/// secret storage. The key is signed with the master key, from its seed
+/// (base64). `seal_of` derives the HPKE public key ([`SuccessionKey::seal`])
+/// from the new key's seed.
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn new_succession_secret(
+    user: &UserId,
+    master_seed: &str,
+    seal_of: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Option<String> {
+    let master = Ed25519SecretKey::from_base64(master_seed).ok()?;
+    let key = Ed25519SecretKey::new();
+    let public = key.public_key().to_base64();
+    let seal =
+        ruma::serde::Base64::<ruma::serde::base64::Standard>::new(seal_of(&*key.to_bytes())?)
+            .encode();
+    let signed = format!("{SUCCESSION_LABEL}|{user}|{public}|{seal}");
+    let signature = master.sign(signed.as_bytes()).to_base64();
+    serde_json::to_string(&SuccessionSecret { seed: key.to_base64(), signature, seal }).ok()
+}
+
+/// The certificate, signed by the succession key in `secret` (from secret
+/// storage), for `key` as the first key of `user`'s line of leaf keys that
+/// began at `recovery`, together with the succession key's public form.
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn succession_cert(
+    user: &UserId,
+    secret: &str,
+    key: &Ed25519PublicKey,
+    recovery: u64,
+) -> Option<(Delegation, SuccessionKey)> {
+    let secret: SuccessionSecret = serde_json::from_str(secret).ok()?;
+    let signer = Ed25519SecretKey::from_base64(&secret.seed).ok()?;
+    let by = SuccessionKey {
+        key: signer.public_key().to_base64(),
+        signature: secret.signature,
+        seal: secret.seal,
+    };
+    let label = format!("{LEAF_LABEL}|{recovery}");
+    Some((certify(&label, user, &signer, Value::Null, key.to_base64()), by))
+}
+
+/// The public form of the succession key in `secret`.
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn succession_public(secret: &str) -> Option<SuccessionKey> {
+    let secret: SuccessionSecret = serde_json::from_str(secret).ok()?;
+    let key = Ed25519SecretKey::from_base64(&secret.seed).ok()?.public_key().to_base64();
+    Some(SuccessionKey { key, signature: secret.signature, seal: secret.seal })
+}
+
+/// The message a shared leaf's key signs to hand the leaf on to the key
+/// `next`: [`leaf_link`], extended with `pin` if given. A pinned link also
+/// names the succession key, which from then on is the only key that may
+/// replace the line.
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn leaf_link_pinning(
+    user: &UserId,
+    recovery: u64,
+    generation: u32,
+    next: &str,
+    pin: Option<&SuccessionKey>,
+) -> String {
+    let link = leaf_link(user, recovery, generation, next);
+    match pin {
+        Some(pin) => format!("{link}|pin|{}|{}", pin.key, pin.seal),
+        None => link,
+    }
+}
+
+/// The succession key `by` as a public key, if `master` signed it as
+/// `user`'s.
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn succession_key_of(
+    user: &UserId,
+    master: &Ed25519PublicKey,
+    by: &SuccessionKey,
+) -> Option<Ed25519PublicKey> {
+    let signed = format!("{SUCCESSION_LABEL}|{user}|{}|{}", by.key, by.seal);
+    verifies(master, &signed, &by.signature).then_some(())?;
+    Ed25519PublicKey::from_base64(&by.key).ok()
+}
+
+/// The leaf key that `delegation` certifies as the first key of `user`'s
+/// line that began at `recovery`, if it is signed by their succession key
+/// `by` and `master` signed that.
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn succeeded_key_of(
+    user: &UserId,
+    master: &Ed25519PublicKey,
+    delegation: &Delegation,
+    by: &SuccessionKey,
+    recovery: u64,
+) -> Option<Ed25519PublicKey> {
+    let signer = succession_key_of(user, master, by)?;
+    let signed = format!("{LEAF_LABEL}|{recovery}|{user}|{}", delegation.key);
+    verifies(&signer, &signed, &delegation.signature).then_some(())?;
+    Ed25519PublicKey::from_base64(&delegation.key).ok()
+}
+
+/// The message a shared leaf's key signs to hand the leaf on to the key
+/// `next`, which is the `generation`th key after the first key of the line
+/// that began at `recovery`.
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn leaf_link(user: &UserId, recovery: u64, generation: u32, next: &str) -> String {
+    format!("hadron.leaf_link|{user}|{recovery}|{generation}|{next}")
+}
+
+/// The leaf key that `delegation` certifies as the first key of `user`'s
+/// line that began at `recovery`, if the chain from `master` through the
+/// self-signing key verifies (see [`leaf_cert`]).
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn leaf_key_of(
+    user: &UserId,
+    master: &Ed25519PublicKey,
+    delegation: Delegation,
+    recovery: u64,
+) -> Option<Ed25519PublicKey> {
+    chained(&format!("{LEAF_LABEL}|{recovery}"), user, master, delegation)
+}
+
 /// The signing key that `content` (the member's own member event, or the
 /// create event of a room they made) delegates to `member`, if the chain
 /// from the master key in the member id verifies. `None` for an mxid.
@@ -133,6 +452,17 @@ pub fn delegated_key(member: &UserId, content: &str) -> Option<Ed25519PublicKey>
     let master = key_of_member(member)?;
     let content: Value = serde_json::from_str(content).ok()?;
     let delegation: Delegation = serde_json::from_value(content.get(SIGNING)?.clone()).ok()?;
+    if let Some(leaf) = &delegation.leaf {
+        #[cfg(feature = "experimental-fermion")]
+        return super::fermion::leaf_delegated(member, &master, leaf, &delegation);
+        // A delegation by a shared leaf cannot be verified without fermion.
+        #[cfg(not(feature = "experimental-fermion"))]
+        {
+            let _ = leaf;
+            return None;
+        }
+    }
+
     chained(SIGNING_LABEL, member, &master, delegation)
 }
 
@@ -158,6 +488,13 @@ impl Signer {
     pub fn new(member: &UserId, seed: &str, self_signing_key: Value) -> Option<Self> {
         let (derived, delegation) = derive(SIGNING_LABEL, member, seed, self_signing_key)?;
         Some(Self { key: Ed25519SecretKey::from_slice(&derived), delegation })
+    }
+
+    /// From a signing key (its 32 secret bytes) and a delegation already
+    /// made for it.
+    #[cfg(feature = "experimental-fermion")]
+    pub(crate) fn with(key: &[u8; 32], delegation: Delegation) -> Self {
+        Self { key: Ed25519SecretKey::from_slice(key), delegation }
     }
 
     /// Our delegation. An event other than our member event carries it
@@ -584,6 +921,60 @@ pub(crate) mod tests {
         (member, signer)
     }
 
+    /// The member of [`signer`] with a shared leaf whose key has been
+    /// handed on `generation` + 1 times from its certified first key (the
+    /// first hand-on pins the succession key): the signer that a device
+    /// holding the resulting leaf key builds.
+    #[cfg(feature = "experimental-fermion")]
+    pub(crate) fn leaf_signer(seed: u8, generation: u8) -> (OwnedUserId, Signer) {
+        let (member, by_seed) = signer(seed);
+        let user = ruma::user_id!("@alice:example.org");
+        let self_signing = Ed25519SecretKey::from_slice(&[seed.wrapping_add(1); 32]);
+        let leaf = |n: u8| Ed25519SecretKey::from_slice(&[seed.wrapping_add(100 + n); 32]);
+        let published = by_seed.delegation.self_signing_key.clone();
+        let root = leaf(0).public_key();
+        let cert = leaf_cert(user, &self_signing.to_base64(), published, &root, 0).unwrap();
+        // A shared leaf always has a succession key: the first link of its
+        // chain pins one.
+        let pin = {
+            let key = Ed25519SecretKey::from_slice(&[seed.wrapping_add(50); 32]).public_key();
+            let key = key.to_base64();
+            let signed = format!("{SUCCESSION_LABEL}|{user}|{key}|");
+            let master = Ed25519SecretKey::from_slice(&[seed; 32]);
+            let signature = master.sign(signed.as_bytes()).to_base64();
+            SuccessionKey { key, signature, seal: String::new() }
+        };
+        let generation = generation + 1;
+        let chain: Vec<Value> = (1..=generation)
+            .map(|n| {
+                let next = leaf(n).public_key().to_base64();
+                let pin = (n == 1).then_some(&pin);
+                let signed = leaf_link_pinning(user, 0, n.into(), &next, pin);
+                let signature = leaf(n - 1).sign(signed.as_bytes()).to_base64();
+                json!({"key": next, "signature": signature, "pin": pin})
+            })
+            .collect();
+        let key = leaf(generation);
+        let identity = json!({
+            "user_id": user,
+            "device_id": "*",
+            "key": key.public_key().to_base64(),
+            "cert": cert,
+            "generation": generation,
+            "recovery": 0,
+            "chain": chain,
+        });
+        let secret = [seed.wrapping_add(200 + generation); 32];
+        let public = Ed25519SecretKey::from_slice(&secret).public_key().to_base64();
+        let delegation = Delegation {
+            signature: key.sign(signing_message(&member, &public).as_bytes()).to_base64(),
+            key: public,
+            self_signing_key: Value::Null,
+            leaf: Some(identity.to_string()),
+        };
+        (member, Signer::with(&secret, delegation))
+    }
+
     #[test]
     fn a_delegation_chains_to_the_member_id_only() {
         let (mallory, _) = signer(7);
@@ -612,10 +1003,30 @@ impl super::Photon {
         Ok(identity.and_then(|i| i.master_key().get_first_key().map(|k| k.to_base64())))
     }
 
-    /// The signer for `sender`'s events. Returns `None` if `sender` is an
-    /// mxid, whose events are not signed. Fails if this device does not
-    /// hold the self-signing key.
-    pub(crate) async fn signer(&self, sender: &UserId) -> Result<Option<Signer>> {
+    /// The signer for `sender`'s events in `room_id` (`None` for a room
+    /// about to be created). Returns `None` if `sender` is an mxid, whose
+    /// events are not signed.
+    pub(crate) async fn signer(
+        &self,
+        room_id: Option<&ruma::RoomId>,
+        sender: &UserId,
+    ) -> Result<Option<Signer>> {
+        if !is_member_key(sender) {
+            return Ok(None);
+        }
+        // Where our devices share a leaf, the leaf's key delegates the
+        // signing key.
+        #[cfg(feature = "experimental-fermion")]
+        if let Some(signer) = self.leaf_signer(room_id, sender).await? {
+            return Ok(Some(signer));
+        }
+        let _ = room_id;
+        self.self_signing_signer(sender).await
+    }
+
+    /// The signer for `sender`'s events whose delegation is made by the
+    /// self-signing key. Fails if this device does not hold that key.
+    pub(crate) async fn self_signing_signer(&self, sender: &UserId) -> Result<Option<Signer>> {
         if !is_member_key(sender) {
             return Ok(None);
         }
@@ -656,6 +1067,37 @@ impl super::Photon {
         let identity =
             self.client.encryption().get_user_identity(user).await.map_err(crate::Error::from)?;
         Ok(identity.and_then(|i| i.master_key().get_first_key()))
+    }
+
+    /// The master key that `user`'s leaf in `room_id` must chain to: the
+    /// one encoded in the member id whose locators include `user` in the
+    /// room's state, rather than whatever their homeserver currently
+    /// serves for the address. The homeserver's answer is used only where
+    /// the room's state does not settle it: if no member key claims the
+    /// address (the user joined without an identity, or we do not hold the
+    /// room yet) it is taken as it is, and if several claim it, it is
+    /// accepted only if it is one of them.
+    #[cfg(feature = "experimental-fermion")]
+    pub(crate) async fn master_in(
+        &self,
+        room_id: &ruma::RoomId,
+        user: &UserId,
+    ) -> Result<Option<Ed25519PublicKey>> {
+        let keys = self
+            .with_dag(room_id, |dag| {
+                Ok(member_locators(dag)?
+                    .iter()
+                    .filter(|(_, locators)| locators.iter().any(|u| u == user))
+                    .filter_map(|(member, _)| key_of_member(member))
+                    .collect::<Vec<_>>())
+            })
+            .await?
+            .unwrap_or_default();
+        if let [key] = keys[..] {
+            return Ok(Some(key));
+        }
+        let served = self.master_key(user).await?;
+        Ok(served.filter(|key| keys.is_empty() || keys.contains(key)))
     }
 
     /// Our member id: that of our master key, or our mxid if we have no
