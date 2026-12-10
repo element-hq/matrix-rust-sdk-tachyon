@@ -48,6 +48,9 @@ experimental-prelude = []
 
 experimental-element-recent-emojis = ["matrix-sdk/experimental-element-recent-emojis"]
 experimental-push-secrets = ["matrix-sdk/experimental-push-secrets"]
+# Rooms held by the clients rather than a homeserver (photon); see the
+# feature of the same name in `matrix-sdk`.
+experimental-photon = ["matrix-sdk/experimental-photon"]
 experimental-x509-identity-verification = ["matrix-sdk-base/experimental-x509-identity-verification", "matrix-sdk/experimental-x509-identity-verification"]
 
 # Disable the minimum rotation period of Megolm sessions (room keys), this is
