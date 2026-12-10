@@ -25,6 +25,11 @@ use std::{
 
 use async_trait::async_trait;
 use deadpool::managed::PoolConfig;
+#[cfg(feature = "experimental-photon")]
+use matrix_sdk_base::event_cache::store::{
+    EventCacheStoreError,
+    photon::{PhotonChanges, PhotonEvent, PhotonEventRange, PhotonStateRow},
+};
 use matrix_sdk_base::{
     cross_process_lock::CrossProcessLockGeneration,
     deserialized_responses::TimelineEvent,
@@ -67,6 +72,7 @@ mod keys {
     // Tables
     pub const LINKED_CHUNKS: &str = "linked_chunks";
     pub const EVENTS: &str = "events";
+    pub const PHOTON: &str = "photon";
 }
 
 /// The database name.
@@ -116,6 +122,29 @@ impl Encryption {
         })
     }
 
+    /// Encode an event as a row of the `events` table, or `None` (with an
+    /// error logged) if it has no ID or no type.
+    fn encode_event_row(&self, room_id: &RoomId, event: &Event) -> Result<Option<EventRow>> {
+        let Some(event_id) = event.event_id() else {
+            error!("Trying to save an event with no ID");
+            return Ok(None);
+        };
+
+        let Some(event_type) = event.kind.event_type() else {
+            error!(%event_id, "Trying to save an event with no event type");
+            return Ok(None);
+        };
+
+        Ok(Some(EventRow {
+            room_id: self.encode_room_id(keys::EVENTS, room_id),
+            event_id: self.encode_event_id(keys::EVENTS, event_id),
+            event_type: self.encode_key(keys::EVENTS, event_type),
+            session_id: event.kind.session_id().map(|s| self.encode_key(keys::EVENTS, s)),
+            timestamp: event.timestamp.map(|ts| u64::from(ts.get())),
+            encoded: self.encode_event(event)?,
+        }))
+    }
+
     fn decode_event(&self, raw_encoded_event: &[u8]) -> Result<Event> {
         Ok(serde_json::from_slice(&self.decode_value(raw_encoded_event)?)?)
     }
@@ -158,6 +187,18 @@ impl Encryption {
     /// Decode a [`ThreadInfo`].
     fn decode_thread_info(&self, encoded_thread_info: &[u8]) -> Result<ThreadInfo> {
         Ok(serde_json::from_slice(&self.decode_value(encoded_thread_info)?)?)
+    }
+
+    /// Encode a photon record.
+    #[cfg(feature = "experimental-photon")]
+    fn encode_json(&self, value: &impl serde::Serialize) -> Result<Vec<u8>> {
+        self.encode_value(serde_json::to_vec(value)?)
+    }
+
+    /// Decode a photon record.
+    #[cfg(feature = "experimental-photon")]
+    fn decode_json<T: serde::de::DeserializeOwned>(&self, value: &[u8]) -> Result<T> {
+        Ok(serde_json::from_slice(&self.decode_value(value)?)?)
     }
 }
 
@@ -385,6 +426,36 @@ struct EncodedEvent {
     /// The (possibly) hashed `state_key` of the event, if any. An empty
     /// `state_key` is still `Some`.
     state_key: Option<Key>,
+}
+
+/// A row of the `events` table, see [`Encryption::encode_event_row`].
+struct EventRow {
+    room_id: Key,
+    event_id: Key,
+    event_type: Key,
+    session_id: Option<Key>,
+    timestamp: Option<u64>,
+    encoded: EncodedEvent,
+}
+
+/// Insert (or replace) an event in the `events` table, not linked to any
+/// chunk.
+fn insert_event_row(txn: &Transaction<'_>, row: EventRow) -> Result<()> {
+    txn.prepare_cached(
+        "INSERT OR REPLACE INTO events(room_id, event_id, event_type, session_id, content, relates_to, rel_type, timestamp, state_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )?
+    .execute((
+        row.room_id,
+        row.event_id,
+        row.event_type,
+        row.session_id,
+        row.encoded.content,
+        row.encoded.relates_to,
+        row.encoded.rel_type,
+        row.timestamp,
+        row.encoded.state_key,
+    ))?;
+    Ok(())
 }
 
 trait TransactionExtForLinkedChunks {
@@ -725,6 +796,15 @@ async fn run_migrations(conn: &SqliteAsyncConn, version: u8) -> Result<()> {
                 "../migrations/event_cache_store/021_events_room_session_index.sql"
             ))?;
             txn.set_db_version(21)
+        })
+        .await?;
+    }
+
+    if version < 22 {
+        debug!("Upgrading database to version 22");
+        conn.with_immediate_transaction(|txn| {
+            txn.execute_batch(include_str!("../migrations/event_cache_store/022_photon.sql"))?;
+            txn.set_db_version(22)
         })
         .await?;
     }
@@ -1579,6 +1659,13 @@ impl EventCacheStore for SqliteEventCacheStore {
                         // cascading do its job.
                         txn.execute("DELETE FROM events", ())?;
 
+                        // And photon's DAG tables.
+                        txn.execute_batch(
+                            "DELETE FROM photon_events; \
+                            DELETE FROM photon_state; \
+                            DELETE FROM photon_rooms;",
+                        )?;
+
                         Ok(())
                     })
                     .await
@@ -1624,6 +1711,9 @@ impl EventCacheStore for SqliteEventCacheStore {
                             "DELETE FROM events WHERE room_id = ?",
                             (encoded_room_id,),
                         )?;
+
+                        // And photon's DAG tables.
+                        delete_photon_room(txn, &encryption.encode_room_id(keys::PHOTON, &room_id))?;
 
                         Ok(())
                     })
@@ -1943,46 +2033,271 @@ impl EventCacheStore for SqliteEventCacheStore {
     async fn save_event(&self, room_id: &RoomId, event: Event) -> Result<(), Self::Error> {
         let _timer = timer!("method");
 
-        let Some(event_id) = event.event_id() else {
-            error!("Trying to save an event with no ID");
+        let Some(row) = self.encryption.encode_event_row(room_id, &event)? else {
             return Ok(());
         };
 
-        let Some(event_type) = event.kind.event_type() else {
-            error!(%event_id, "Trying to save an event with no event type");
-            return Ok(());
-        };
+        self.write().await?.with_immediate_transaction(move |txn| insert_event_row(txn, row)).await
+    }
 
-        let hashed_event_type = self.encryption.encode_key(keys::EVENTS, event_type);
-        let hashed_session_id =
-            event.kind.session_id().map(|s| self.encryption.encode_key(keys::EVENTS, s));
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_events(
+        &self,
+        room_id: &RoomId,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<PhotonEvent>, EventCacheStoreError> {
+        let _timer = timer!("method");
 
-        let hashed_room_id = self.encryption.encode_room_id(keys::EVENTS, room_id);
-        let hashed_event_id = self.encryption.encode_event_id(keys::EVENTS, event_id);
-        let encoded_event = self.encryption.encode_event(&event)?;
+        let encryption = self.encryption.clone();
+        let hashed_room_id = self.encryption.encode_room_id(keys::PHOTON, room_id);
+        let hashed_event_ids = event_ids
+            .iter()
+            .map(|event_id| self.encryption.encode_event_id(keys::PHOTON, event_id))
+            .collect::<Vec<_>>();
 
-        self.write()
+        Ok(self
+            .read()
             .await?
-            .with_immediate_transaction(move |txn| -> Result<_> {
-                let timestamp = event.timestamp.map(|ts| u64::from(ts.get()));
-                txn.execute(
-                    "INSERT OR REPLACE INTO events(room_id, event_id, event_type, session_id, content, relates_to, rel_type, timestamp, state_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        &hashed_room_id,
-                        hashed_event_id,
-                        hashed_event_type,
-                        hashed_session_id,
-                        encoded_event.content,
-                        encoded_event.relates_to,
-                        encoded_event.rel_type,
-                        timestamp,
-                        encoded_event.state_key,
-                    )
+            .with_transaction(move |txn| -> Result<_> {
+                let mut select = txn.prepare(
+                    "SELECT content FROM photon_events WHERE room_id = ? AND event_id = ?",
                 )?;
+                let mut events = Vec::new();
+                for hashed_event_id in hashed_event_ids {
+                    if let Some(content) = select
+                        .query_one((&hashed_room_id, hashed_event_id), |row| {
+                            row.get::<_, Vec<u8>>(0)
+                        })
+                        .optional()?
+                    {
+                        events.push(encryption.decode_json(&content)?);
+                    }
+                }
+                Ok(events)
+            })
+            .await?)
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_event_range(
+        &self,
+        room_id: &RoomId,
+        range: PhotonEventRange,
+    ) -> Result<Vec<PhotonEvent>, EventCacheStoreError> {
+        use rusqlite::types::Value;
+
+        let _timer = timer!("method");
+
+        let encryption = self.encryption.clone();
+        let hashed_room_id = self.encryption.encode_room_id(keys::PHOTON, room_id);
+
+        // Build the query so the `(room_id, time)` indices, and the partial one
+        // for accepted state, can serve it.
+        let mut query = "SELECT content FROM photon_events WHERE room_id = ?".to_owned();
+        let mut parameters = vec![Value::Blob(hashed_room_id.to_vec())];
+        if let Some(after) = range.after {
+            query.push_str(" AND time > ?");
+            parameters.push(Value::Text(after));
+        }
+        if let Some(before) = range.before {
+            query.push_str(" AND time < ?");
+            parameters.push(Value::Text(before));
+        }
+        if range.accepted_state_only {
+            query.push_str(" AND accepted_state = 1");
+        }
+        query.push_str(if range.descending { " ORDER BY time DESC" } else { " ORDER BY time ASC" });
+        query.push_str(" LIMIT ?");
+        parameters.push(Value::Integer(i64::try_from(range.limit).unwrap_or(i64::MAX)));
+
+        Ok(self
+            .read()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                txn.prepare(&query)?
+                    .query_map(params_from_iter(parameters), |row| row.get::<_, Vec<u8>>(0))?
+                    .map(|content| encryption.decode_json(&content?))
+                    .collect()
+            })
+            .await?)
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_state_at(
+        &self,
+        room_id: &RoomId,
+        time: &str,
+    ) -> Result<Vec<PhotonStateRow>, EventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let encryption = self.encryption.clone();
+        let hashed_room_id = self.encryption.encode_room_id(keys::PHOTON, room_id);
+        let time = time.to_owned();
+
+        Ok(self
+            .read()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                txn.prepare(
+                    "SELECT content FROM photon_state \
+                    WHERE room_id = ?1 AND start_time <= ?2 AND (end_time IS NULL OR end_time > ?2)",
+                )?
+                .query_map((hashed_room_id, time), |row| row.get::<_, Vec<u8>>(0))?
+                .map(|content| encryption.decode_json(&content?))
+                .collect()
+            })
+            .await?)
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_room(&self, room_id: &RoomId) -> Result<Option<Vec<u8>>, EventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let encryption = self.encryption.clone();
+        let hashed_room_id = self.encryption.encode_room_id(keys::PHOTON, room_id);
+
+        Ok(self
+            .read()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                txn.query_row(
+                    "SELECT content FROM photon_rooms WHERE room_id = ?",
+                    (hashed_room_id,),
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()?
+                .map(|content| Ok(encryption.decode_value(&content)?.into_owned()))
+                .transpose()
+            })
+            .await?)
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_save(
+        &self,
+        room_id: &RoomId,
+        changes: PhotonChanges,
+    ) -> Result<(), EventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let hashed_room_id = self.encryption.encode_room_id(keys::PHOTON, room_id);
+        let encode = |key: &str| self.encryption.encode_key(keys::PHOTON, key);
+        let events = changes
+            .events
+            .iter()
+            .map(|event| {
+                Ok((
+                    encode(event.event_id.as_str()),
+                    event.time.clone(),
+                    event.is_accepted_state(),
+                    self.encryption.encode_json(event)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let state_rows = changes
+            .state_rows
+            .iter()
+            .map(|row| {
+                Ok((
+                    encode(&row.event_type),
+                    encode(&row.state_key),
+                    row.start.clone(),
+                    row.end.clone(),
+                    self.encryption.encode_json(row)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let room = changes.room.map(|value| self.encryption.encode_value(value)).transpose()?;
+        let contents = changes
+            .contents
+            .iter()
+            .filter_map(|event| self.encryption.encode_event_row(room_id, event).transpose())
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(self
+            .write()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                let mut insert = txn.prepare(
+                    "INSERT OR REPLACE INTO photon_events \
+                    (room_id, event_id, time, accepted_state, content) VALUES (?, ?, ?, ?, ?)",
+                )?;
+                for (event_id, time, accepted_state, content) in events {
+                    insert.execute((&hashed_room_id, event_id, time, accepted_state, content))?;
+                }
+
+                let mut insert = txn.prepare(
+                    "INSERT OR REPLACE INTO photon_state \
+                    (room_id, event_type, state_key, start_time, end_time, content) VALUES (?, ?, ?, ?, ?, ?)",
+                )?;
+                for (event_type, state_key, start, end, content) in state_rows {
+                    insert.execute((&hashed_room_id, event_type, state_key, start, end, content))?;
+                }
+
+                if let Some(room) = room {
+                    txn.execute(
+                        "INSERT OR REPLACE INTO photon_rooms (room_id, content) VALUES (?, ?)",
+                        (&hashed_room_id, room),
+                    )?;
+                }
+
+                for row in contents {
+                    insert_event_row(txn, row)?;
+                }
 
                 Ok(())
             })
-            .await
+            .await?)
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_find_events(
+        &self,
+        room_id: &RoomId,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<Event>, EventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let encryption = self.encryption.clone();
+        let hashed_room_id = self.encryption.encode_room_id(keys::EVENTS, room_id);
+        let hashed_event_ids = event_ids
+            .iter()
+            .map(|event_id| self.encryption.encode_event_id(keys::EVENTS, event_id))
+            .collect::<Vec<_>>();
+
+        Ok(self
+            .read()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                let mut select =
+                    txn.prepare("SELECT content FROM events WHERE event_id = ? AND room_id = ?")?;
+                let mut events = Vec::new();
+                for hashed_event_id in hashed_event_ids {
+                    if let Some(content) = select
+                        .query_one((hashed_event_id, &hashed_room_id), |row| {
+                            row.get::<_, Vec<u8>>(0)
+                        })
+                        .optional()?
+                    {
+                        events.push(encryption.decode_event(&content)?);
+                    }
+                }
+                Ok(events)
+            })
+            .await?)
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_remove_room(&self, room_id: &RoomId) -> Result<(), EventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let hashed_room_id = self.encryption.encode_room_id(keys::PHOTON, room_id);
+
+        Ok(self
+            .write()
+            .await?
+            .with_transaction(move |txn| delete_photon_room(txn, &hashed_room_id))
+            .await?)
     }
 
     async fn close(&self) -> Result<(), Self::Error> {
@@ -2009,6 +2324,14 @@ impl EventCacheStore for SqliteEventCacheStore {
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
         self.get_db_size().await
     }
+}
+
+/// Forget everything photon knows about a room.
+fn delete_photon_room(txn: &Transaction<'_>, hashed_room_id: &Key) -> Result<()> {
+    for table in ["photon_events", "photon_state", "photon_rooms"] {
+        txn.execute(&format!("DELETE FROM {table} WHERE room_id = ?"), (hashed_room_id,))?;
+    }
+    Ok(())
 }
 
 fn find_event_relations_transaction(
