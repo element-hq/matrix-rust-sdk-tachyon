@@ -16,6 +16,7 @@ pub mod dag;
 pub mod event;
 pub mod identity;
 pub mod inject;
+pub mod lifecycle;
 pub mod neutrino;
 mod store;
 mod time;
@@ -28,13 +29,16 @@ use std::{
     },
 };
 
-use ruma::{OwnedRoomId, RoomId, TransactionId, events::AnySyncStateEvent, serde::Raw};
+use ruma::{
+    MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedUserId, RoomId, TransactionId,
+    events::AnySyncStateEvent, serde::Raw,
+};
 use tokio::sync::Mutex;
 use tracing::info;
 
 use self::{
-    dag::{DagError, RoomDag, StateMap},
-    event::{Pdu, PduError},
+    dag::{DagError, RoomDag, StateMap, Verdict},
+    event::{Pdu, PduError, PduWire},
     inject::RoomUpdate,
 };
 use crate::Client;
@@ -249,5 +253,67 @@ impl Photon {
         let Some((current, changed)) = delta else { return Ok(Vec::new()) };
         shown.insert(room_id.to_owned(), current);
         Ok(changed)
+    }
+}
+
+/// Build an event by `sender` on the DAG's extremities and accept it.
+pub(crate) fn author_into(
+    dag: &mut RoomDag,
+    sender: OwnedUserId,
+    event_type: &str,
+    state_key: Option<&str>,
+    content: Box<serde_json::value::RawValue>,
+    signer: Option<&identity::Signer>,
+) -> Result<Pdu> {
+    let now = MilliSecondsSinceUnixEpoch::now();
+    let pdu = build(dag, sender, event_type, state_key, content, now, signer)?;
+    submit(dag, pdu)
+}
+
+/// An event by `sender` on the DAG's extremities.
+fn build(
+    dag: &mut RoomDag,
+    sender: OwnedUserId,
+    event_type: &str,
+    state_key: Option<&str>,
+    mut content: Box<serde_json::value::RawValue>,
+    origin_server_ts: MilliSecondsSinceUnixEpoch,
+    signer: Option<&identity::Signer>,
+) -> Result<Pdu> {
+    // Our own member event carries the delegation to our signing key. Any
+    // other event carries it itself for as long as our member event in the
+    // room names a different key.
+    let own = event_type == "m.room.member" && state_key == Some(sender.as_str());
+    let mut carry = false;
+    if let Some(signer) = signer {
+        if own {
+            content = signer.delegate(&content)?;
+        } else {
+            carry = dag.delegated(&sender)?.as_deref() != Some(&signer.delegation().key);
+        }
+    }
+    Ok(PduWire {
+        event_type: event_type.into(),
+        content,
+        state_key: state_key.map(ToOwned::to_owned),
+        sender,
+        origin_server_ts,
+        room_id: Some(dag.room_id().to_owned()),
+        prev_events: dag.event_extremities(),
+        prev_state_events: dag.state_extremities(),
+        hashes: None,
+        signatures: None,
+    }
+    .sealed_carrying(signer, carry)?)
+}
+
+/// Accept an event we authored, refusing what our own copy would reject.
+fn submit(dag: &mut RoomDag, pdu: Pdu) -> Result<Pdu> {
+    match dag.accept(pdu.clone())? {
+        Verdict::Accepted => Ok(pdu),
+        Verdict::Rejected(reason) | Verdict::SoftFailed(reason) => {
+            Err(Error::NotAuthorized(reason))
+        }
+        Verdict::Duplicate => unreachable!("fresh timestamp"),
     }
 }
