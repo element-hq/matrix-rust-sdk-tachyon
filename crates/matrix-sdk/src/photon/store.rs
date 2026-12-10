@@ -207,6 +207,21 @@ impl Photon {
         .await?
         .ok_or_else(|| Error::UnknownRoom(room_id.to_owned()))
     }
+
+    /// The room's accepted state events in canonical order: its state DAG.
+    pub(crate) async fn state_wires(&self, room_id: &RoomId) -> Result<Vec<PduWire>> {
+        let store = self.store().await?;
+        let range =
+            PhotonEventRange { accepted_state_only: true, limit: usize::MAX, ..Default::default() };
+        let ids: Vec<_> = store
+            .photon_event_range(room_id, range)
+            .await
+            .map_err(store_error)?
+            .into_iter()
+            .map(|r| r.event_id)
+            .collect();
+        Ok(load(&store, room_id, &ids).await?.into_iter().map(|(pdu, _)| pdu.wire).collect())
+    }
 }
 
 fn store_error(error: matrix_sdk_base::event_cache::store::EventCacheStoreError) -> Error {

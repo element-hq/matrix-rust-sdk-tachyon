@@ -42,7 +42,7 @@ use ruma::{
 };
 use serde::Serialize;
 use tokio::sync::Mutex;
-use tracing::{debug, info, instrument};
+use tracing::{debug, info, instrument, warn};
 
 use self::{
     dag::{DagError, RoomDag, StateMap, Verdict},
@@ -330,6 +330,13 @@ impl Photon {
         } else {
             CollectStrategy::AllDevices
         }
+    }
+
+    /// Forget that we queried `user`'s devices, so the next send or check
+    /// asks the server again.
+    pub(crate) async fn forget_queried(&self, user: &UserId) {
+        self.state().queried.lock().await.remove(user);
+        self.state().eligible.lock().await.remove(user);
     }
 
     /// Fetch `users`' keys from their homeservers, and if `track` also
@@ -628,6 +635,44 @@ impl Photon {
             }
         }
         self.state().sent_sets.lock().await.insert(room_id.to_owned(), set);
+        Ok(())
+    }
+
+    /// Olm-encrypt a to-device message to every eligible device of `users`,
+    /// after refreshing their device lists.
+    pub(crate) async fn send_to_users(
+        &self,
+        users: &[OwnedUserId],
+        event_type: &str,
+        content: &impl Serialize,
+    ) -> Result<()> {
+        let devices = self.devices(users).await?;
+        self.send_to_devices(&devices, event_type, content).await
+    }
+
+    /// Olm-encrypt a to-device message to exactly `devices`.
+    pub(crate) async fn send_to_devices(
+        &self,
+        devices: &[Device],
+        event_type: &str,
+        content: &impl Serialize,
+    ) -> Result<()> {
+        if devices.is_empty() {
+            return Ok(());
+        }
+        let failures = self
+            .client
+            .encryption()
+            .encrypt_and_send_raw_to_device(
+                devices.iter().collect(),
+                event_type,
+                self.stamp(Raw::new(content).map_err(crate::Error::from)?.cast_unchecked()).await?,
+                self.strategy(),
+            )
+            .await?;
+        if !failures.is_empty() {
+            warn!(event_type, ?failures, "photon: some devices did not get the message");
+        }
         Ok(())
     }
 
