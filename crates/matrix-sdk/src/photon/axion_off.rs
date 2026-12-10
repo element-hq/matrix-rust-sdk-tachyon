@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use ruma::{
-    RoomId,
+    OwnedUserId, RoomId, UserId,
     events::{AnyGlobalAccountDataEventContent, GlobalAccountDataEventType},
     serde::Raw,
 };
@@ -16,6 +16,11 @@ use crate::photon::{Photon, Result, transport::Recipient};
 
 /// The member event content field naming the member's mailbox.
 pub(crate) const MAILBOX: &str = "io.element.axion.mailbox";
+
+/// Whether `sender` stands for no sender: never, without axion.
+pub(crate) fn is_nobody(_sender: &UserId) -> bool {
+    false
+}
 
 impl Photon {
     /// There are no mailboxes to fetch.
@@ -29,6 +34,18 @@ impl Photon {
 
     // The stubs below each report that nothing was done without naming our
     // account; the caller then does it as the account.
+
+    pub(crate) async fn query_keys_as_nobody(&self, _users: &[OwnedUserId]) -> Result<bool> {
+        Ok(false)
+    }
+
+    pub(crate) async fn keys_held(&self, _user: &UserId) -> bool {
+        false
+    }
+
+    pub(crate) async fn ask_as_nobody(&self, _what: &str, _body: Value) -> Option<Value> {
+        None
+    }
 
     pub(crate) async fn reception_mailbox(&self, _lifetime_s: u64) -> Option<Value> {
         None

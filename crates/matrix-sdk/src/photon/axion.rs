@@ -18,6 +18,15 @@
 //!   the room) and no account.
 //! - A token is a blind signature (RSABSSA-SHA384-PSS, RFC 9474) the server
 //!   gave our account over a nonce it never saw.
+//!
+//! A joined member with no mailbox (their server has none) is reached by
+//! to-device, as is anything the server refuses. An invitee has none of
+//! their own until they join: their invite and Welcome are left for them
+//! without naming a sender, for a token, and the claim of their KeyPackage
+//! and the query for their keys are made the same way. Their leaf is in
+//! the tree from the invite, so until they join the room writes to the
+//! reception mailbox published with their KeyPackage
+//! (`docs/axion/INVARIANTS.md` U8).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,6 +59,13 @@ use crate::photon::{
     membership_of,
     transport::Recipient,
 };
+
+/// Whether `sender` is the placeholder a homeserver gives as the sender of
+/// what was left without naming one (an invite or a Welcome left for a
+/// token): only the signature inside such a message says who sent it.
+pub(crate) fn is_nobody(sender: &UserId) -> bool {
+    sender.localpart() == "_axion"
+}
 
 /// The member event content field naming the member's mailbox
 /// ([`Address`]).
@@ -540,6 +556,76 @@ impl Photon {
             self.fetch_tokens().await?;
         }
         Err(mls_err("no tokens").into())
+    }
+
+    /// Ask the homeserver for something that names another user "as
+    /// nobody": with no access token, for a blind token, so it does not
+    /// learn who asked. `None` where the server has no such endpoint or
+    /// refuses: the caller then asks as our account.
+    pub(crate) async fn ask_as_nobody(&self, what: &str, mut body: Value) -> Option<Value> {
+        if !self.unlinkable().await {
+            return None;
+        }
+        let asked = async {
+            body["token"] = serde_json::to_value(self.token().await?)?;
+            self.post(what, body).await
+        };
+        asked
+            .await
+            .inspect_err(|error| {
+                warn!(what, ?error, "axion: could not ask as nobody; asking as ourselves")
+            })
+            .ok()
+    }
+
+    /// Fetch `users`' keys as nobody: a query by our account says who we
+    /// are about to invite, whose invite we just opened, and who is in
+    /// our rooms. False where the server would not, and nothing was asked.
+    /// One user to a request, so no request says who is asked about
+    /// together (the members of a room), and so a token each: callers do
+    /// not ask again for one whose keys we hold ([`Self::keys_held`]).
+    pub(crate) async fn query_keys_as_nobody(&self, users: &[OwnedUserId]) -> Result<bool> {
+        // Concurrently, so a user whose server cannot be reached delays
+        // the others no longer than itself.
+        let asked = users.iter().map(|user| self.query_one_as_nobody(std::slice::from_ref(user)));
+        let mut all = true;
+        for answered in futures_util::future::join_all(asked).await {
+            all &= answered?;
+        }
+        Ok(all)
+    }
+
+    /// Whether `user`'s keys need not be asked for again: we hold their
+    /// identity, and a change to it reaches us by the room (a member
+    /// under another key, or a device we do not know, is looked up then).
+    pub(crate) async fn keys_held(&self, user: &UserId) -> bool {
+        self.unlinkable().await && self.master_key(user).await.ok().flatten().is_some()
+    }
+
+    /// One request of [`Self::query_keys_as_nobody`].
+    async fn query_one_as_nobody(&self, users: &[OwnedUserId]) -> Result<bool> {
+        use ruma::{
+            api::{IncomingResponseExt as _, client::keys::get_keys},
+            exports::http,
+        };
+        let me = self.client.user_id();
+        if users.iter().all(|user| Some(&**user) == me) {
+            return Ok(false);
+        }
+        let (id, request) = {
+            let olm = self.client.olm_machine().await;
+            let Some(olm) = olm.as_ref() else { return Ok(false) };
+            olm.query_keys_for_users(users.iter().map(AsRef::as_ref))
+        };
+        let body = json!({ "device_keys": request.device_keys });
+        let Some(answer) = self.ask_as_nobody("query", body).await else { return Ok(false) };
+        let bytes = serde_json::to_vec(&answer)?;
+        let response =
+            get_keys::v3::Response::try_from_http_response(http::Response::new(bytes.as_slice()))
+                .map_err(mls_err)?;
+        self.client.mark_request_as_sent(&id, &response).await.map_err(crate::Error::from)?;
+        self.client.encryption().update_state_after_keys_query(&response).await;
+        Ok(true)
     }
 
     /// Make a mailbox for a room (`None`: one we are making), its read key

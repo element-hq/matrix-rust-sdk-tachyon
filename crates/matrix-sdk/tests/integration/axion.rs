@@ -295,6 +295,101 @@ fn by_name(queue: &Queue, user: &matrix_sdk::Client) -> usize {
         .count()
 }
 
+/// Room traffic is written to the members' mailboxes and never addressed to
+/// a user. Invites are delivered without a sender, key queries and claims
+/// are made without an access token and for one user at a time, and only
+/// the request for tokens identifies the client.
+#[async_test]
+async fn test_members_with_mailboxes_are_written_to_there() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+
+    // Alice makes a mailbox with the room and names it in her member event.
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    let hers = alice.photon().mailbox_for_testing(&room_id).await.unwrap();
+    // Bob names no mailbox until he accepts. His invite and Welcome have to
+    // go to his devices, since they are addressed to him as a user, but
+    // they arrive without a sender, and no account queried his keys or
+    // claimed his KeyPackage.
+    let before = server.server().received_requests().await.unwrap().len();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    {
+        let sent = queue.lock().unwrap();
+        let senders: BTreeSet<String> = sent
+            .values()
+            .flat_map(|devices| devices.values())
+            .flatten()
+            .map(|event| event.get_field::<String>("sender").unwrap().unwrap())
+            .collect();
+        assert_eq!(senders, ["@_axion:example.org".to_owned()].into());
+    }
+    let asked: Vec<String> = server.server().received_requests().await.unwrap()[before..]
+        .iter()
+        .map(|request| request.url.path().rsplit('/').take(2).collect::<Vec<_>>().join("/"))
+        .collect();
+    for what in ["query/org.matrix.experimental.axion.v1", "claim/org.matrix.experimental.axion.v1"]
+    {
+        assert!(asked.iter().any(|a| a == what), "{asked:?}");
+    }
+    assert!(!asked.iter().any(|a| a == "query/keys" || a == "claim/keys"), "{asked:?}");
+    relay(&server, &queue, &bob).await;
+    // What the room sends before he accepts goes to the mailbox that his
+    // KeyPackage was published with, which the invite event names.
+    say(&alice, &room_id, "before he answered").await;
+    assert_eq!(in_the_clear(&queue), 0);
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let his = bob.photon().mailbox_for_testing(&room_id).await.unwrap();
+    assert_ne!(hers.id, his.id);
+    assert_eq!(alice.photon().mailbox_for_testing(&room_id).await, Some(hers.clone()));
+    assert_eq!(group(&bob, &room_id).await, group(&alice, &room_id).await);
+
+    // From here on none of the room's traffic is addressed to a user.
+    let before = rig.lock().unwrap().boxes[&his.id].len();
+    say(&alice, &room_id, "by mailbox").await;
+    say(&bob, &room_id, "and back").await;
+    assert_eq!(in_the_clear(&queue), 0);
+    assert!(rig.lock().unwrap().boxes[&his.id].len() > before);
+    settle(&server, &queue, &[&alice, &bob]).await;
+    for client in [&alice, &bob] {
+        let mut seen = bodies(client, &room_id).await;
+        seen.sort();
+        assert_eq!(seen, ["and back", "before he answered", "by mailbox"]);
+        assert_eq!(client.photon().refusals_for_testing(), 0);
+    }
+
+    // Only the requests for tokens carried an access token.
+    let rig = rig.lock().unwrap();
+    assert!(rig.issued > 0);
+    assert!(rig.asked.iter().any(|what| what == "mailboxes_send"));
+    assert!(rig.asked.iter().any(|what| what == "mailboxes_fetch"));
+    assert!(rig.named.iter().all(|what| what == "tokens"), "{:?}", rig.named);
+    drop(rig);
+
+    // Each key query asked about one user only, so no query shows the
+    // server which users are in a room together.
+    let queries: Vec<Vec<String>> = server
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path().ends_with("axion.v1/query"))
+        .map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            body["device_keys"].as_object().unwrap().keys().cloned().collect()
+        })
+        .collect();
+    assert!(!queries.is_empty());
+    assert!(queries.iter().all(|users| users.len() == 1), "{queries:?}");
+}
+
 /// An invited user, whose leaf is in the tree from the invite on, receives
 /// what the room does before they accept (here another user is invited and
 /// kicked), through the mailbox their KeyPackage named. They are therefore

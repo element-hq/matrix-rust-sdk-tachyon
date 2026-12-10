@@ -709,8 +709,14 @@ impl Photon {
     }
 
     /// Fetch `users`' keys from their homeservers, and if `track` also
-    /// subscribe to changes to them.
+    /// subscribe to changes to them. With axion the query is made
+    /// anonymously where our homeserver allows it (`docs/axion/DESIGN.md`
+    /// §6).
     pub(crate) async fn query_keys(&self, users: &[OwnedUserId], track: bool) -> Result<()> {
+        #[cfg(feature = "experimental-fermion")]
+        if self.query_keys_as_nobody(users).await? {
+            return Ok(());
+        }
         let encryption = self.client.encryption();
         if track {
             return Ok(encryption.track_and_query_users(users).await?);
@@ -729,10 +735,25 @@ impl Photon {
         // their own devices that every message of theirs carries
         // (`check_devices`). Inbound traffic from a device we don't know
         // triggers its own query (`signed_after_query`).
-        let fresh: Vec<OwnedUserId> = {
+        #[cfg_attr(not(feature = "experimental-fermion"), allow(unused_mut))]
+        let mut fresh: Vec<OwnedUserId> = {
             let queried = self.state().queried.lock().await;
             users.iter().filter(|u| !queried.contains(*u)).cloned().collect()
         };
+        // Axion: each query costs a token and tells the server that
+        // somebody asked about this user, so a user whose keys we already
+        // hold is not queried again.
+        #[cfg(feature = "experimental-fermion")]
+        {
+            let mut held = Vec::new();
+            for user in &fresh {
+                if self.keys_held(user).await {
+                    held.push(user.clone());
+                }
+            }
+            fresh.retain(|user| !held.contains(user));
+            self.state().queried.lock().await.extend(held);
+        }
         if !fresh.is_empty() {
             self.query_keys(&fresh, true).await?;
             self.state().queried.lock().await.extend(fresh);

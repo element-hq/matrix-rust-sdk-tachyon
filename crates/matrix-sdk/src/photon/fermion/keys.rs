@@ -310,12 +310,20 @@ impl Photon {
                 OneTimeKeyAlgorithm::from(KEY_PACKAGE_ALGORITHM),
             );
         }
-        let one_time_keys = self
-            .client
-            .send(claim_keys::v3::Request::new(wanted))
-            .await
-            .map_err(crate::Error::from)?
-            .one_time_keys;
+        // As nobody where the server lets us: a claim by our account says
+        // who we are about to invite.
+        let body = serde_json::json!({ "one_time_keys": wanted });
+        let one_time_keys: BTreeMap<OwnedUserId, claim_keys::v3::OneTimeKeys> =
+            match self.ask_as_nobody("claim", body).await {
+                Some(mut answer) => serde_json::from_value(answer["one_time_keys"].take())?,
+                None => {
+                    self.client
+                        .send(claim_keys::v3::Request::new(wanted))
+                        .await
+                        .map_err(crate::Error::from)?
+                        .one_time_keys
+                }
+            };
         let mut claimed = Vec::new();
         for device in devices {
             let found = one_time_keys

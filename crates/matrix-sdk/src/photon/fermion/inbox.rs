@@ -534,6 +534,11 @@ impl Photon {
         if all.is_empty() {
             return Ok(());
         }
+        let body =
+            serde_json::json!({ "user_id": user, "type": SealedContent::TYPE, "content": raw });
+        if by_name && self.ask_as_nobody("invite", body).await.is_some() {
+            return Ok(());
+        }
         self.send_plain(all, SealedContent::TYPE, &content).await
     }
 
@@ -698,7 +703,8 @@ impl Photon {
         &self,
         event: ToDeviceEvent<SealedContent>,
     ) -> Result<Ingested> {
-        self.receive_sealed_content(event.content, Some(&event.sender)).await
+        let from = Some(&*event.sender).filter(|from| !crate::photon::axion::is_nobody(from));
+        self.receive_sealed_content(event.content, from).await
     }
 
     /// Take in a sealed message. `from` is who the server says sent it;
