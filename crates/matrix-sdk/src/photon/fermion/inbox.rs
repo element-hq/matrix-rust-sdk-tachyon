@@ -271,7 +271,8 @@ impl Photon {
     }
 
     /// Add our inbox key to our member content for a room (`None`: one we
-    /// are creating).
+    /// are creating), and our mailbox if we have one. Fails for a room
+    /// reached by mailbox only if we have none.
     pub(crate) async fn with_inbox(
         &self,
         room_id: Option<&RoomId>,
@@ -281,6 +282,12 @@ impl Photon {
             content[INBOX] = Base64::<ruma::serde::base64::Standard>::new(key).encode().into();
             // And our mailbox, if our server has mailboxes.
             self.with_mailbox(room_id, content).await;
+        }
+        if let Some(room_id) = room_id
+            && content.get(crate::photon::axion::MAILBOX).is_none()
+            && self.axion_only(room_id).await
+        {
+            return Err(crate::photon::axion::not_by_name("we have no mailbox to be reached at"));
         }
         Ok(())
     }
@@ -538,6 +545,11 @@ impl Photon {
             serde_json::json!({ "user_id": user, "type": SealedContent::TYPE, "content": raw });
         if by_name && self.ask_as_nobody("invite", body).await.is_some() {
             return Ok(());
+        }
+        if self.axion_only(room_id).await {
+            return Err(crate::photon::axion::not_by_name(
+                "the server would not leave an invite as nobody",
+            ));
         }
         self.send_plain(all, SealedContent::TYPE, &content).await
     }

@@ -1044,6 +1044,7 @@ impl Photon {
         &self,
         member: &ruma::UserId,
         user: &ruma::UserId,
+        as_nobody_only: bool,
     ) -> Result<(KeyPackage, Option<serde_json::Value>)> {
         let master = self.master_key(user).await?;
         let known = self
@@ -1062,7 +1063,7 @@ impl Photon {
         // replaced when the leaf moves, if that is met.
         let from = super::Adding::User(user.to_owned());
         for _ in 0..=super::keys::WANTED {
-            let claimed = self.claim_published(std::slice::from_ref(&from)).await?;
+            let claimed = self.claim_published(std::slice::from_ref(&from), as_nobody_only).await?;
             let Some((_, package, mailbox)) = claimed.into_iter().next() else { break };
             let node = package.leaf_node();
             let bound = master.as_ref().is_some_and(|master| {

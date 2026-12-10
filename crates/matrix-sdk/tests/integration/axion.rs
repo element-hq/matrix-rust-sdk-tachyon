@@ -663,3 +663,54 @@ async fn test_a_mailbox_a_server_put_on_a_key_package_is_not_taken() {
     let invited = alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await;
     assert!(invited.is_err(), "invited by a package whose mailbox its leaf did not sign");
 }
+
+/// A room created as reachable by mailbox only works like any other when
+/// every member has a mailbox. A user who has none cannot be invited at
+/// all, rather than being addressed as a user, and a client without
+/// mailboxes cannot create such a room.
+#[async_test]
+async fn test_a_room_reached_by_mailbox_only_refuses_what_would_name_a_user() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let _rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    set_up(&carl).await;
+    carl.photon().set_shared_leaf_for_testing();
+    // Carl's homeserver has no mailboxes: his KeyPackages name none.
+    carl.photon().set_no_mailboxes_for_testing();
+    carl.photon().make_succession_key().await.unwrap();
+    carl.photon().top_up_key_packages().await.unwrap();
+    for client in [&alice, &bob, &carl] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+
+    let room_id = alice.photon().create_axion_only_room(Some("only")).await.unwrap();
+    let room = alice.get_room(&room_id).unwrap();
+    room.invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    say(&alice, &room_id, "by mailbox").await;
+    say(&bob, &room_id, "and back").await;
+    assert_eq!(in_the_clear(&queue), 0);
+    settle(&server, &queue, &[&alice, &bob]).await;
+    for client in [&alice, &bob] {
+        let mut seen = bodies(client, &room_id).await;
+        seen.sort();
+        assert_eq!(seen, ["and back", "by mailbox"]);
+    }
+
+    // Carl could only be reached by addressing him as a user, so no
+    // invite is sent.
+    let before = queue.lock().unwrap().get(carl.user_id().unwrap()).map_or(0, |d| d.len());
+    let refused = room.invite_user_by_id(carl.user_id().unwrap()).await;
+    assert!(refused.is_err());
+    assert_eq!(queue.lock().unwrap().get(carl.user_id().unwrap()).map_or(0, |d| d.len()), before);
+    // In a room without that restriction he can be invited.
+    let open = alice.photon().create_room(Some("open")).await.unwrap();
+    alice.get_room(&open).unwrap().invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+
+    // And a client with no mailbox does not make such a room.
+    assert!(carl.photon().create_axion_only_room(Some("no")).await.is_err());
+}

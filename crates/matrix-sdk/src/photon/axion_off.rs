@@ -17,6 +17,15 @@ use crate::photon::{Photon, Result, transport::Recipient};
 /// The member event content field naming the member's mailbox.
 pub(crate) const MAILBOX: &str = "io.element.axion.mailbox";
 
+/// The create event's mark for a room only ever reached by mailbox.
+pub(crate) const ONLY: &str = "io.element.axion.only";
+
+/// The error for what a room reached by mailbox only refuses to do,
+/// because it would name a user to a server.
+pub(crate) fn not_by_name(why: &str) -> crate::photon::Error {
+    super::fermion::mls_err(format!("this room is reached by mailbox only: {why}")).into()
+}
+
 /// Whether `sender` stands for no sender: never, without axion.
 pub(crate) fn is_nobody(_sender: &UserId) -> bool {
     false

@@ -60,6 +60,15 @@ use crate::photon::{
     transport::Recipient,
 };
 
+/// The create event's mark for a room only ever reached by mailbox.
+pub(crate) const ONLY: &str = "io.element.axion.only";
+
+/// The error for what a room reached by mailbox only refuses to do,
+/// because it would name a user to a server.
+pub(crate) fn not_by_name(why: &str) -> crate::photon::Error {
+    mls_err(format!("this room is reached by mailbox only: {why}")).into()
+}
+
 /// Whether `sender` is the placeholder a homeserver gives as the sender of
 /// what was left without naming one (an invite or a Welcome left for a
 /// token): only the signature inside such a message says who sent it.
@@ -864,7 +873,18 @@ impl Photon {
         content: &Raw<Value>,
         wake: bool,
     ) -> Result<BTreeSet<Recipient>> {
+        let only = self.axion_only(room_id).await;
         match self.deliver_inner(room_id, &recipients, event_type, content, wake).await {
+            // A room reached by mailbox only: who has none is not sent
+            // to (the room's repair is how they catch up, if they come to
+            // have one), and a write that fails is not sent another way.
+            Ok(left) if only => {
+                if !left.is_empty() {
+                    warn!(%room_id, ?left, "axion: not sent to those with no mailbox");
+                }
+                Ok(BTreeSet::new())
+            }
+            Err(error) if only => Err(error),
             Ok(left) => Ok(left),
             Err(error) => {
                 warn!(%room_id, ?error, "axion: could not write to mailboxes; sending to devices");
@@ -1273,6 +1293,12 @@ impl Photon {
     #[cfg(any(test, feature = "testing"))]
     pub async fn has_mailboxes_for_testing(&self) -> bool {
         self.unlinkable().await
+    }
+
+    /// Test access: behave as on a homeserver with no mailboxes.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_no_mailboxes_for_testing(&self) {
+        *self.mailboxes().supported.lock().unwrap() = Some(false);
     }
 
     /// Test access: fetch only when asked

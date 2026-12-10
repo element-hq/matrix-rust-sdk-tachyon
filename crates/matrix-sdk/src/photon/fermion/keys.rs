@@ -290,7 +290,7 @@ impl Photon {
         &self,
         devices: &[super::Adding],
     ) -> Result<Vec<(super::Adding, KeyPackage)>> {
-        let claimed = self.claim_published(devices).await?;
+        let claimed = self.claim_published(devices, false).await?;
         Ok(claimed.into_iter().map(|(device, package, _)| (device, package)).collect())
     }
 
@@ -299,6 +299,7 @@ impl Photon {
     pub(crate) async fn claim_published(
         &self,
         devices: &[super::Adding],
+        as_nobody_only: bool,
     ) -> Result<Vec<(super::Adding, KeyPackage, Option<serde_json::Value>)>> {
         if devices.is_empty() {
             return Ok(Vec::new());
@@ -316,6 +317,11 @@ impl Photon {
         let one_time_keys: BTreeMap<OwnedUserId, claim_keys::v3::OneTimeKeys> =
             match self.ask_as_nobody("claim", body).await {
                 Some(mut answer) => serde_json::from_value(answer["one_time_keys"].take())?,
+                None if as_nobody_only => {
+                    return Err(crate::photon::axion::not_by_name(
+                        "the server would not give a KeyPackage to nobody",
+                    ));
+                }
                 None => {
                     self.client
                         .send(claim_keys::v3::Request::new(wanted))

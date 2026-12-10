@@ -708,6 +708,24 @@ impl Photon {
         self.state().eligible.lock().await.remove(user);
     }
 
+    /// Whether the room is only to be reached by mailbox. The flag is in
+    /// the create event, so every member sees the same value and it can
+    /// never change.
+    #[cfg(feature = "experimental-fermion")]
+    pub(crate) async fn axion_only(&self, room_id: &RoomId) -> bool {
+        self.with_dag(room_id, |dag| {
+            let create = dag.create_id().to_owned();
+            Ok(dag.get(&create)?.is_some_and(|pdu| {
+                serde_json::from_str::<serde_json::Value>(pdu.content.get())
+                    .is_ok_and(|content| content[axion::ONLY] == true)
+            }))
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
+
     /// Fetch `users`' keys from their homeservers, and if `track` also
     /// subscribe to changes to them. With axion the query is made
     /// anonymously where our homeserver allows it (`docs/axion/DESIGN.md`

@@ -1438,7 +1438,7 @@ impl Photon {
             None => recovering || !self.device_group_is_saved().await?,
         };
         if make {
-            let room_id = self.create_room_as(None, false, true).await?;
+            let room_id = self.create_room_as(None, false, true, false).await?;
             info!(%room_id, "hadron: made our device group");
         }
         Ok(make)
