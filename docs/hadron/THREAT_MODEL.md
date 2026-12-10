@@ -4,7 +4,8 @@ Who hadron defends against, what each of them can and cannot do, and
 what is knowingly left undefended. It covers the whole stack that a
 hadron room runs on: photon (the room on the client), fermion and boson
 (the MLS group, forks, the arbiter), member keys, hadron (external-commit
-joins, saved rooms) and the shared leaf.
+joins, saved rooms) and the shared leaf. It does not cover what axion
+adds (`docs/axion/THREAT_MODEL.md`).
 
 `DESIGN.md` says what the model is. `INVARIANTS.md` states each guarantee
 and the test that checks it; the ids below (T1, S7 and so on) are its.
@@ -188,7 +189,7 @@ dumped device should use it.
 
 - **The membership graph**: every envelope names its sender and its
   recipients, and invites, key claims and key queries are made logged
-  in. Hadron does not hide it (`DESIGN.md` §8).
+  in. Axion (`docs/axion/THREAT_MODEL.md`) is the layer that hides it.
 - **The arbiter** sees who commits, when, and the shape of the commit
   DAG, for a room it knows by a hash of its id.
 - **Timing and size** of traffic.
