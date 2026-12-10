@@ -528,6 +528,8 @@ impl Photon {
         content: &impl Serialize,
         txn_id: Option<&TransactionId>,
     ) -> Result<OwnedEventId> {
+        #[cfg(feature = "experimental-fermion")]
+        self.ensure_slot(room_id).await?;
         let _one_epoch = self.state().sending.lock().await;
         // A vanilla MLS room refuses what its sequencer could not order:
         // see `refuse_membership_change_if_arbiter_unreachable`.

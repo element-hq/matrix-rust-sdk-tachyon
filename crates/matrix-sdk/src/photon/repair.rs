@@ -81,6 +81,10 @@ impl Photon {
         if let Err(error) = self.save_snapshots().await {
             warn!(?error, "hadron: could not save the rooms to account data");
         }
+        #[cfg(feature = "experimental-fermion")]
+        if let Err(error) = self.admit_verified().await {
+            warn!(?error, "hadron: could not let our verified devices in");
+        }
         Ok(())
     }
 

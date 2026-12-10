@@ -643,6 +643,18 @@ impl Photon {
         if !ask {
             return Ok(());
         }
+        // Where a user's devices share a leaf, ask our own devices for it
+        // first. A peer is asked for a ticket (which leads to an external
+        // commit, visible to the room) only once they have had a commit
+        // delay to answer.
+        if self.shared_in(room_id).await && !self.in_group(room_id).await? {
+            match self.leaf_asked(room_id).await {
+                Some(at) if at.elapsed() < delay => return Ok(()),
+                Some(_) => {}
+                None if self.ask_leaf(room_id).await? => return Ok(()),
+                None => {}
+            }
+        }
         self.ask_group(room_id, device).await
     }
 
@@ -1016,9 +1028,15 @@ impl Photon {
             };
             restored += usize::from(self.take_up(&room_id, snapshot, &mut shared).await?);
         }
+        // Rooms where we share a leaf: ask our devices for it, which the
+        // room never sees. The saved ticket is kept for when none answers
+        // (`maybe_ask_group`, after a commit delay), and used at once when
+        // there is none to ask.
         for (room_id, ticket) in shared {
             self.store_ticket(&room_id, &ticket).await?;
-            self.rejoin(&room_id, ticket).await;
+            if !self.ask_leaf(&room_id).await? {
+                self.rejoin(&room_id, ticket).await;
+            }
             restored += 1;
         }
         // A device group we just started (a recovery with nobody to ask)

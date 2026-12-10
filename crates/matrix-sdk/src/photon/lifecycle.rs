@@ -264,7 +264,7 @@ impl Photon {
         let mut content = self.my_member_content(MembershipState::Join).await?;
         #[cfg(feature = "experimental-fermion")]
         self.with_inbox(Some(room_id), &mut content).await?;
-        let _one_epoch = self.state().sending.lock().await;
+        let one_epoch = self.state().sending.lock().await;
         let (join, recipients) =
             self.author_as(room_id, &me, "m.room.member", Some(me.as_str()), &content).await?;
         // Everything we hold, in canonical order; the join is in there and
@@ -274,6 +274,14 @@ impl Photon {
             .await?
             .expect("room exists");
         self.inject(room_id, &all.iter().collect::<Vec<_>>()).await?;
+        // One leaf per user: a device that opened the Welcome with another
+        // device's KeyPackage has no slot to send from yet. It takes one by
+        // a commit, which only a joined member may send (so after the
+        // join) and which takes the `sending` lock itself (so released).
+        drop(one_epoch);
+        #[cfg(feature = "experimental-fermion")]
+        self.ensure_slot(room_id).await?;
+        let _one_epoch = self.state().sending.lock().await;
         self.fan_out(&recipients, &join).await
     }
 

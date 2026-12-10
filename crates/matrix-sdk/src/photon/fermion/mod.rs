@@ -584,6 +584,18 @@ impl Mls {
         moved
     }
 
+    /// Our leaf's key changed, so a device that left may hold the private
+    /// halves of every KeyPackage published so far: they go a grace period
+    /// from now (a Welcome on its way still opens), not with their
+    /// lifetimes.
+    pub(crate) fn retire_key_packages(&mut self, grace_ms: u64) {
+        let soon = now_ms().saturating_add(grace_ms);
+        for package in &mut self.key_packages {
+            package.expires_at = package.expires_at.min(soon);
+        }
+        self.key_packages_dirty = true;
+    }
+
     /// A new key for our shared leaf, next in the line of the one we make
     /// leaves with: that one signs for it, and no other secret is needed.
     /// With `pin`, the line is that succession key's to replace from the
@@ -706,6 +718,24 @@ impl Mls {
         self.key_packages_dirty = true;
     }
 
+    /// The published KeyPackages whose bundles we hold, each with the time
+    /// it has left in seconds, and the key their leaves sign with: packed
+    /// as [`shared::LeafBody::Packages`] carries them.
+    pub(crate) fn held_key_packages(&self) -> Result<Vec<u8>> {
+        use openmls::prelude::KeyPackageBundle;
+        use openmls_traits::storage::StorageProvider as _;
+        let now = now_ms();
+        let mut bundles = Vec::new();
+        for tracked in &self.key_packages {
+            let bundle: Option<KeyPackageBundle> =
+                self.provider.storage.key_package(&tracked.id).map_err(mls_err)?;
+            if let Some(bundle) = bundle {
+                bundles.push((bundle, tracked.expires_at.saturating_sub(now) / 1000));
+            }
+        }
+        rmp_serde::to_vec(&(bundles, self.current_leaf_key()?)).map_err(mls_err)
+    }
+
     /// The private half of `init_key`, if it is the init key of a
     /// published KeyPackage whose bundle we hold: what an invite to our
     /// leaf is sealed to.
@@ -722,6 +752,11 @@ impl Mls {
             }
         }
         Ok(None)
+    }
+
+    /// Whether we track the published KeyPackage `id`.
+    pub(crate) fn tracks_key_package(&self, id: &KeyPackageRef) -> bool {
+        self.key_packages.iter().any(|tracked| &tracked.id == id)
     }
 
     /// Delete the bundles of the published KeyPackages that expired.
@@ -1071,6 +1106,10 @@ pub(crate) struct State {
     /// A test asked to take any device of ours into our device group, as a
     /// client that does not care to check would.
     pub(crate) unvetted: std::sync::atomic::AtomicBool,
+    /// The devices we let into our device group this session.
+    pub(crate) admitted: std::sync::Mutex<BTreeSet<OwnedDeviceId>>,
+    /// The rooms whose leaf we asked our other devices for, and when.
+    leaf_asked: Mutex<HashMap<OwnedRoomId, ruma::time::Instant>>,
     /// The signatures of the sealed messages taken in of late: one is
     /// taken once (`inbox`).
     sealed_seen: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
@@ -1086,6 +1125,9 @@ pub(crate) struct State {
     /// Our succession key as secret storage holds it, while it is
     /// unlocked ([`Photon::unlock_succession_key`]). Never stored.
     pub(crate) succession: std::sync::Mutex<Option<String>>,
+    /// Held while a device takes a slot in its user's leaf
+    /// (`Photon::ensure_slot`).
+    slot_taking: Mutex<()>,
     /// The rooms whose member event of ours is being re-issued for its
     /// inbox key.
     inbox_refreshing: std::sync::Mutex<std::collections::HashSet<OwnedRoomId>>,
@@ -1145,9 +1187,12 @@ impl Default for State {
             joining: Default::default(),
             shared_leaf: Default::default(),
             unvetted: Default::default(),
+            admitted: Default::default(),
+            leaf_asked: Default::default(),
             sealed_seen: Default::default(),
             reply_keys: Default::default(),
             device_replies: Default::default(),
+            slot_taking: Default::default(),
             usurper: Default::default(),
             succession: Default::default(),
             inbox_refreshing: Default::default(),
@@ -1382,6 +1427,11 @@ pub(crate) fn rank_of(identity: &[u8]) -> (u64, u32) {
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+/// [`Identity::generation`] of a shared leaf's identity.
+pub(crate) fn generation_of(identity: &[u8]) -> u32 {
+    serde_json::from_slice::<Identity>(identity).map_or(0, |identity| identity.generation)
 }
 
 /// A copy of a signing key.
@@ -2223,6 +2273,14 @@ impl Photon {
     /// every room's but our device group's.
     pub(crate) async fn shared_in(&self, room_id: &RoomId) -> bool {
         self.shared_leaf() && !self.is_device_group(room_id).await
+    }
+
+    /// Test access: take any device of ours into our device group, signed
+    /// by our self-signing key or not, as a client that does not care to
+    /// check would.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_unvetted_device_group_for_testing(&self) {
+        self.state().fermion.unvetted.store(true, Ordering::Relaxed);
     }
 
     /// One leaf per user, shared by their devices

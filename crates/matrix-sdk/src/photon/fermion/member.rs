@@ -250,7 +250,18 @@ impl Photon {
                 }
                 Ok(Some(epoch))
             })
-            .await?;
+            .await;
+        let epoch = match epoch {
+            // One leaf per user: a Welcome made with a KeyPackage of another
+            // device of ours, whose private half we were not given. That
+            // device opens it and has our leaf to give.
+            Err(error) if self.shared_in(room_id).await && !self.in_group(room_id).await? => {
+                debug!(%room_id, ?error, "hadron: a welcome we cannot open; asking our devices");
+                self.ask_leaf(room_id).await?;
+                return Ok(Ingested::Dropped("welcome for another device of ours".into()));
+            }
+            epoch => epoch?,
+        };
         let Some(epoch) = epoch else {
             // OpenMLS has spent the key package, so this Welcome cannot be
             // retried: ask its sender for a way in by external commit now,
@@ -742,6 +753,14 @@ impl Photon {
                 let me = self.client.user_id();
                 let still_wanted = wanted.devices.keys().any(|(user, _)| Some(user.as_ref()) == me);
                 info!(%room_id, epoch, still_wanted, "fermion: removed from the group");
+                // One leaf per user: a device of ours replaced our leaf (it
+                // went in by an external commit while we were away) and
+                // holds its state now.
+                if still_wanted && self.shared_in(room_id).await {
+                    if let Err(error) = self.ask_leaf(room_id).await {
+                        warn!(%room_id, ?error, "hadron: could not ask our devices for our leaf");
+                    }
+                }
                 self.with_loaded(|mls| {
                     if still_wanted {
                         mls.leave_branch(room_id, &base);

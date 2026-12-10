@@ -441,6 +441,10 @@ impl Photon {
             let content: PhotonEphemeralContent = serde_json::from_value(content)?;
             return self.receive_ephemeral(room_id, &user, content.edu).await;
         }
+        if event_type == super::shared::LEAF_TYPE {
+            let content = serde_json::from_value(content)?;
+            return self.on_devices(room_id, &user, &device_id, content).await;
+        }
         if event_type != PhotonEventContent::TYPE {
             return Ok(Ingested::Dropped("not a photon event".into()));
         }

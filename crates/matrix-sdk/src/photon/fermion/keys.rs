@@ -87,6 +87,48 @@ impl Photon {
         Ok(())
     }
 
+    /// Our leaf's key changed (see `Mls::retire_key_packages`): take our
+    /// own one-time packages off the server, the only way to (claiming
+    /// them), and publish new ones under the new key, whose fallback
+    /// replaces the old.
+    // Shortcut: a claim each, [`WANTED`] requests; in the background, and
+    // a package it misses makes a Welcome nobody opens after the grace
+    // period (the invitee then adds itself).
+    pub(crate) fn republish_key_packages(&self) {
+        let this = self.clone();
+        matrix_sdk_common::executor::spawn(async move {
+            if let Err(error) = this.republish().await {
+                warn!(?error, "hadron: could not replace our key packages");
+            }
+        });
+    }
+
+    async fn republish(&self) -> Result<()> {
+        let user = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
+        let device = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
+        let algorithm = OneTimeKeyAlgorithm::from(KEY_PACKAGE_ALGORITHM);
+        for _ in 0..2 * WANTED {
+            let wanted = [(user.to_owned(), [(device.to_owned(), algorithm.clone())].into())];
+            let response = self
+                .client
+                .send(claim_keys::v3::Request::new(wanted.into()))
+                .await
+                .map_err(crate::Error::from)?;
+            let claimed = response
+                .one_time_keys
+                .get(user)
+                .and_then(|devices| devices.get(device))
+                .and_then(|keys| keys.values().next())
+                .and_then(|raw| raw.deserialize_as_unchecked::<PublishedKeyPackage>().ok());
+            // The fallback comes when the one-time ones are gone.
+            if claimed.is_none_or(|package| package.fallback) {
+                break;
+            }
+        }
+        self.upload_key_packages(WANTED).await?;
+        Ok(())
+    }
+
     /// Publish `count` fresh KeyPackages (and, if any, a fresh fallback).
     /// Returns how many one-time ones the server now holds.
     pub(crate) async fn upload_key_packages(&self, count: u64) -> Result<u64> {
@@ -95,11 +137,13 @@ impl Photon {
         // (`require_pin`): such a leaf is accepted in no room.
         if count > 0 && self.require_pin().await.is_ok() {
             let grace_ms = self.key_package_grace_ms();
-            let packages = self
+            let shared = self.shared_leaf();
+            let (packages, bundles) = self
                 .with_loaded(|state| {
                     let (provider, signer, credential) =
                         (&state.provider, &state.signer, state.credential());
                     let mut packages = Vec::new();
+                    let mut bundles = Vec::new();
                     for fallback in (0..count).map(|_| false).chain([true]) {
                         let mut builder = KeyPackage::builder()
                             .key_package_lifetime(Lifetime::new(lifetime_of(fallback)));
@@ -124,7 +168,19 @@ impl Photon {
                         let id = package.hash_ref(provider.crypto()).map_err(mls)?;
                         let bytes = package.tls_serialize_detached().map_err(mls)?;
                         packages.push((id, bytes, fallback));
+                        if shared {
+                            bundles.push((bundle, lifetime_of(fallback)));
+                        }
                     }
+                    // One leaf per user: our other devices get the private
+                    // halves, with the key the leaves sign with.
+                    let bundles = match shared {
+                        true => Some(
+                            rmp_serde::to_vec(&(bundles, state.current_leaf_key()?))
+                                .map_err(mls)?,
+                        ),
+                        false => None,
+                    };
                     for (id, _, fallback) in &packages {
                         state.track_key_package(
                             id.clone(),
@@ -133,9 +189,14 @@ impl Photon {
                             grace_ms,
                         );
                     }
-                    Ok(packages)
+                    Ok((packages, bundles))
                 })
                 .await?;
+            if let Some(bundles) = bundles
+                && let Err(error) = self.share_key_packages(&bundles).await
+            {
+                warn!(?error, "hadron: could not give our devices our key packages");
+            }
             for (id, bytes, fallback) in packages {
                 let mut published = PublishedKeyPackage {
                     key: Base64::new(bytes),
@@ -497,5 +558,11 @@ mod tests {
         resigned.signatures = bob.photon().sign(&resigned.signable().unwrap()).await.unwrap();
         *served.lock().unwrap() = serde_json::to_value(&resigned).unwrap();
         assert!(alice.photon().claim_key_packages(&devices).await.unwrap().is_empty());
+
+        // A change of the leaf's key cuts every package before it short
+        // (the grace period here is nothing).
+        assert!(!bob.photon().key_packages_for_testing().await.is_empty());
+        bob.photon().with_loaded(|mls| Ok(mls.retire_key_packages(0))).await.unwrap();
+        assert!(bob.photon().key_packages_for_testing().await.is_empty());
     }
 }
