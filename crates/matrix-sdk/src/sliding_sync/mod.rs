@@ -948,6 +948,12 @@ fn upsert_room_subscriptions(
     let mut subscriptions_have_changed = false;
 
     for room_id in room_ids {
+        #[cfg(feature = "experimental-photon")]
+        if client.get_room(room_id).is_some_and(|room| room.is_photon()) {
+            // Photon rooms don't exist on the server.
+            continue;
+        }
+
         match room_subscriptions.entry((*room_id).to_owned()) {
             Entry::Vacant(entry) => {
                 if let Some(room) = client.get_room(room_id) {
