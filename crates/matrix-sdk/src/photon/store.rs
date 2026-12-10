@@ -7,17 +7,20 @@
 //! tests, history samples) walk the store's records directly, without
 //! loading the DAG.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use matrix_sdk_base::{
     cross_process_lock::MappedCrossProcessLockState,
     deserialized_responses::TimelineEvent,
     event_cache::store::{
         EventCacheStoreLockGuard,
-        photon::{PhotonEvent, PhotonEventRange},
+        photon::{PhotonEvent, PhotonEventRange, PhotonStateRow},
     },
 };
-use ruma::{MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, RoomId, serde::Raw};
+use ruma::{
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, RoomId, UserId,
+    events::room::member::MembershipState, serde::Raw,
+};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tracing::{debug, warn};
@@ -30,6 +33,15 @@ use super::{
 
 /// How many times [`Photon::with_dag`] loads and retries before giving up.
 const MAX_LOADS: usize = 1000;
+
+/// How many records a [`Walk`] reads ahead at a time.
+const READ_AHEAD: usize = 64;
+
+/// How far back [`Photon::history_sample`] reaches.
+const HISTORY_SAMPLE: usize = 256;
+
+/// How many event contents [`Photon::events_for`] loads at a time.
+const LOAD_BATCH: usize = 16;
 
 impl Photon {
     pub(super) async fn store(&self) -> Result<EventCacheStoreLockGuard> {
@@ -186,6 +198,83 @@ impl Photon {
         Ok(())
     }
 
+    /// The events to send a peer that asks for `want`: those events and
+    /// their ancestors, latest first, leaving out `have` and its ancestors
+    /// (except for events in `want` itself) and anything in `parked` (which
+    /// the peer already holds without having accepted it). The result is
+    /// split into at most `max_chunks` chunks of at most `max_bytes` of JSON
+    /// each (but at least one event each); the flag says whether that limit
+    /// cut the walk short.
+    ///
+    /// If `reader` is given, only events that user is entitled to read are
+    /// included: every state event (an invitee is sent the whole state DAG
+    /// anyway), and messages sent while the reader was joined or invited.
+    /// Without this filter any current member could fetch the room's
+    /// earlier history in plaintext.
+    pub(crate) async fn events_for(
+        &self,
+        room_id: &RoomId,
+        want: &[OwnedEventId],
+        have: &[OwnedEventId],
+        parked: &[OwnedEventId],
+        max_bytes: usize,
+        max_chunks: usize,
+        reader: Option<&UserId>,
+    ) -> Result<(Vec<Vec<PduWire>>, bool)> {
+        let store = self.store().await?;
+        // The reader's membership row covering the last event visited, and
+        // whether that membership may read.
+        // Shortcut: one lookup per event outside any row; index the rows
+        // by slot if that shows up.
+        let mut row: Option<(PhotonStateRow, bool)> = None;
+        let parked: HashSet<_> = parked.iter().collect();
+        let mut walk = Walk::default();
+        walk.known.extend(have.iter().cloned());
+        walk.wanted.extend(want.iter().cloned());
+        let start: Vec<_> = want.iter().chain(have).cloned().collect();
+        walk.start(&store, room_id, &start).await?;
+        let (mut chunks, mut out, mut size, mut batch) = (Vec::new(), Vec::new(), 0, Vec::new());
+        // The walk is done once every event left in the heap is known to
+        // the peer.
+        loop {
+            let done = !walk.heap.iter().any(|(_, id)| !walk.known.contains(id));
+            if batch.len() >= LOAD_BATCH || (done && !batch.is_empty()) {
+                for (pdu, _) in load(&store, room_id, &std::mem::take(&mut batch)).await? {
+                    let len = serde_json::to_vec(&pdu.wire).map_or(0, |v| v.len());
+                    if size + len > max_bytes && !out.is_empty() {
+                        chunks.push(std::mem::take(&mut out));
+                        if chunks.len() == max_chunks {
+                            return Ok((chunks, true));
+                        }
+                        size = 0;
+                    }
+                    size += len;
+                    out.push(pdu.wire);
+                }
+            }
+            if done {
+                chunks.extend((!out.is_empty()).then_some(out));
+                return Ok((chunks, false));
+            }
+            let record = walk.pop().expect("not empty");
+            let known = walk.known.contains(&record.event_id);
+            let readable = match reader {
+                None => true,
+                Some(_) if record.state => true,
+                Some(user) => {
+                    if !row.as_ref().is_some_and(|(r, _)| r.covers(&record.time)) {
+                        row = membership_at(&store, room_id, user, &record.time).await?;
+                    }
+                    row.as_ref().is_some_and(|(_, may)| *may)
+                }
+            };
+            if !known && readable && !parked.contains(&record.event_id) {
+                batch.push(record.event_id.clone());
+            }
+            walk.expand(&store, room_id, &record, known).await?;
+        }
+    }
+
     /// Every event of the room's DAG in its wire form, in canonical order,
     /// and the current state it resolves to, as JSON. A debugging aid: the
     /// export can be replayed offline with `RoomDag::from_wires`.
@@ -208,6 +297,53 @@ impl Photon {
         .ok_or_else(|| Error::UnknownRoom(room_id.to_owned()))
     }
 
+    /// Which of `among` are `from` or its ancestors.
+    pub(crate) async fn ancestors_among(
+        &self,
+        room_id: &RoomId,
+        from: &EventId,
+        among: &[OwnedEventId],
+    ) -> Result<HashSet<OwnedEventId>> {
+        let store = self.store().await?;
+        let targets = records(&store, room_id, among).await?;
+        let Some(floor) = targets.iter().map(|r| r.time.clone()).min() else {
+            return Ok(HashSet::new());
+        };
+        let targets: HashSet<_> = targets.into_iter().map(|r| r.event_id).collect();
+        let mut walk = Walk::default();
+        walk.start(&store, room_id, &[from.to_owned()]).await?;
+        let mut found = HashSet::new();
+        while let Some(record) = walk.pop() {
+            // Ancestors sort earlier, so nothing below the floor can be one
+            // of `among`.
+            if record.time < floor {
+                break;
+            }
+            if targets.contains(&record.event_id) {
+                found.insert(record.event_id.clone());
+            }
+            walk.expand(&store, room_id, &record, false).await?;
+        }
+        Ok(found)
+    }
+
+    /// The live events at exponentially growing distances back from the
+    /// latest (the 1st, 2nd, 4th, 8th, ... up to [`HISTORY_SAMPLE`]). Sent
+    /// along with our heads as a `have`, so that a peer that does not hold
+    /// our heads can still find where our histories meet.
+    pub(crate) async fn history_sample(&self, room_id: &RoomId) -> Result<Vec<OwnedEventId>> {
+        let store = self.store().await?;
+        let range =
+            PhotonEventRange { descending: true, limit: HISTORY_SAMPLE, ..Default::default() };
+        let recent = store.photon_event_range(room_id, range).await.map_err(store_error)?;
+        let live: Vec<_> = recent.into_iter().filter(|r| !r.rejected && !r.soft_failed).collect();
+        Ok((0..)
+            .map(|k| (1usize << k) - 1)
+            .take_while(|&i| i < live.len())
+            .map(|i| live[i].event_id.clone())
+            .collect())
+    }
+
     /// The room's accepted state events in canonical order: its state DAG.
     pub(crate) async fn state_wires(&self, room_id: &RoomId) -> Result<Vec<PduWire>> {
         let store = self.store().await?;
@@ -224,8 +360,133 @@ impl Photon {
     }
 }
 
+/// A walk back through a room's records, latest first. An event's
+/// descendants sort after it, so by the time the walk reaches an event it
+/// has followed every path to it. Records are read from the store a page
+/// at a time going back from the walk's start, since most parents sort
+/// just before their children.
+#[derive(Default)]
+struct Walk {
+    heap: BinaryHeap<(String, OwnedEventId)>,
+    records: HashMap<OwnedEventId, PhotonEvent>,
+    queued: HashSet<OwnedEventId>,
+    /// The events the peer has: its `have` and their ancestors.
+    known: HashSet<OwnedEventId>,
+    /// The events the peer asked for by id. These are never marked known:
+    /// the peer's `have` may include events whose ancestors it does not hold
+    /// (still in flight from others, or accepted with gaps).
+    wanted: HashSet<OwnedEventId>,
+    /// Records read ahead: every one from `floor` up to the start.
+    ahead: HashMap<OwnedEventId, PhotonEvent>,
+    floor: Option<String>,
+    exhausted: bool,
+}
+
+impl Walk {
+    async fn start(
+        &mut self,
+        store: &EventCacheStoreLockGuard,
+        room_id: &RoomId,
+        ids: &[OwnedEventId],
+    ) -> Result<()> {
+        let found = records(store, room_id, ids).await?;
+        self.queued.extend(ids.iter().cloned());
+        self.floor = found.iter().map(|r| r.time.clone()).max();
+        self.exhausted = self.floor.is_none();
+        self.push(found);
+        Ok(())
+    }
+
+    fn push(&mut self, records: Vec<PhotonEvent>) {
+        for record in records {
+            if self.records.contains_key(&record.event_id) {
+                continue;
+            }
+            self.heap.push((record.time.clone(), record.event_id.clone()));
+            self.records.insert(record.event_id.clone(), record);
+        }
+    }
+
+    fn pop(&mut self) -> Option<PhotonEvent> {
+        let (_, id) = self.heap.pop()?;
+        self.records.remove(&id)
+    }
+
+    /// Queue the parents of `record` not seen yet; if it's `known`, so are
+    /// they.
+    async fn expand(
+        &mut self,
+        store: &EventCacheStoreLockGuard,
+        room_id: &RoomId,
+        record: &PhotonEvent,
+        known: bool,
+    ) -> Result<()> {
+        let parents: Vec<_> =
+            record.prev_events.iter().chain(&record.prev_state_events).cloned().collect();
+        if known {
+            self.known.extend(parents.iter().filter(|id| !self.wanted.contains(*id)).cloned());
+        }
+        let new: Vec<_> = parents.into_iter().filter(|id| self.queued.insert(id.clone())).collect();
+        // Read another page only for a missing `prev_event`: those sort
+        // just before the event, while a `prev_state_event` may be far back
+        // and is fetched by id below.
+        if record.prev_events.iter().any(|id| new.contains(id) && !self.ahead.contains_key(id))
+            && !self.exhausted
+            && let Some(floor) = self.floor.clone()
+        {
+            let range = PhotonEventRange {
+                before: Some(floor),
+                descending: true,
+                limit: READ_AHEAD,
+                ..Default::default()
+            };
+            let page = store.photon_event_range(room_id, range).await.map_err(store_error)?;
+            self.exhausted = page.len() < READ_AHEAD;
+            if let Some(last) = page.last() {
+                self.floor = Some(last.time.clone());
+            }
+            self.ahead.extend(page.into_iter().map(|r| (r.event_id.clone(), r)));
+        }
+        let (mut found, mut missing) = (Vec::new(), Vec::new());
+        for id in new {
+            match self.ahead.remove(&id) {
+                Some(record) => found.push(record),
+                // Older than the page, or sorting above the start (a late
+                // parent).
+                None => missing.push(id),
+            }
+        }
+        found.extend(records(store, room_id, &missing).await?);
+        self.push(found);
+        Ok(())
+    }
+}
+
 fn store_error(error: matrix_sdk_base::event_cache::store::EventCacheStoreError) -> Error {
     Error::Sdk(error.into())
+}
+
+/// `user`'s membership row live at `time`, and whether it was joined or
+/// invited then.
+async fn membership_at(
+    store: &EventCacheStoreLockGuard,
+    room_id: &RoomId,
+    user: &UserId,
+    time: &str,
+) -> Result<Option<(PhotonStateRow, bool)>> {
+    let rows = store.photon_state_at(room_id, time).await.map_err(store_error)?;
+    let Some(row) =
+        rows.into_iter().find(|r| r.event_type == "m.room.member" && r.state_key == user.as_str())
+    else {
+        return Ok(None);
+    };
+    let may = load(store, room_id, std::slice::from_ref(&row.event_id))
+        .await?
+        .into_iter()
+        .next()
+        .and_then(|(pdu, _)| super::membership_of(&pdu.wire.content))
+        .is_some_and(|m| matches!(m, MembershipState::Join | MembershipState::Invite));
+    Ok(Some((row, may)))
 }
 
 async fn records(

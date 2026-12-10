@@ -1620,6 +1620,106 @@ mod tests {
     }
 
     #[async_test]
+    async fn test_dag_lives_in_the_store_and_reloads() {
+        let client = logged_in_client(None).await;
+        let photon = client.photon();
+        let (mut dag, room_id) = room_with(&client).await;
+        // Each event goes into an in-memory copy and, from a cold start,
+        // into the stored room.
+        let offer = async |dag: &mut RoomDag, event: Pdu| {
+            let expected = dag.accept(event.clone()).unwrap();
+            photon.state().dags.lock().await.clear();
+            let verdict = photon.with_dag(&room_id, |d| Ok(d.accept(event.clone())?)).await;
+            assert_eq!(verdict.unwrap().unwrap(), expected);
+        };
+        for i in 0..5 {
+            let msg = pdu(&dag, ALICE, "m.room.message", None, json!({"body": i}));
+            offer(&mut dag, msg).await;
+        }
+        // Concurrent topics, the later-sorting one first, so the other lands
+        // before it in the order and its state rows are spliced in.
+        let base = dag.clone();
+        let mut early = pdu(&base, ALICE, "m.room.topic", Some(""), json!({"topic": "early"}));
+        let late = pdu(&base, ALICE, "m.room.name", Some(""), json!({"name": "late"}));
+        early.wire.origin_server_ts = MilliSecondsSinceUnixEpoch(
+            (u64::from(late.wire.origin_server_ts.0) - 1).try_into().unwrap(),
+        );
+        let early = Pdu::from_wire(early.wire).unwrap();
+        offer(&mut dag, late.clone()).await;
+        offer(&mut dag, early.clone()).await;
+        let merge = pdu(&dag, ALICE, "m.room.message", None, json!({"body": "merge"}));
+        offer(&mut dag, merge).await;
+
+        photon.state().dags.lock().await.clear();
+        let (stored_order, stored_state, heads) = photon
+            .with_dag(&room_id, |d| {
+                let order: Vec<_> = d.linearize()?.iter().map(|p| p.event_id.clone()).collect();
+                Ok((order, d.current_state()?, d.event_extremities()))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let order: Vec<_> = dag.linearize().unwrap().iter().map(|p| p.event_id.clone()).collect();
+        assert_eq!(stored_order, order);
+        assert_eq!(*stored_state, *dag.current_state().unwrap());
+        assert_eq!(heads, dag.event_extremities());
+        let position = |id: &OwnedEventId| order.iter().position(|o| o == id).unwrap();
+        assert!(position(&early.event_id) < position(&late.event_id));
+
+        // The temporal state table gives each state event its own state
+        // after, the spliced one and the one it landed before included.
+        let store = photon.store().await.unwrap();
+        let state = dag.state_wires();
+        assert_eq!(photon.state_wires(&room_id).await.unwrap().len(), state.len());
+        for wire in state {
+            let id = Pdu::from_wire(wire).unwrap().event_id;
+            let time = photon
+                .with_dag(&room_id, |d| Ok(d.time_of(&id)?.unwrap().to_owned()))
+                .await
+                .unwrap()
+                .unwrap();
+            let rows = store.photon_state_at(&room_id, &time).await.unwrap();
+            let stored: StateMap =
+                rows.into_iter().map(|r| ((r.event_type, r.state_key), r.event_id)).collect();
+            assert_eq!(stored, *dag.state_after_of(&id).unwrap(), "state after {id}");
+        }
+
+        // A peer holding the events before the topics gets everything since,
+        // latest first, within the cap.
+        let have = base.event_extremities();
+        let want = dag.event_extremities();
+        let (chunks, more) =
+            photon.events_for(&room_id, &want, &have, &[], usize::MAX, 1, None).await.unwrap();
+        assert_eq!((chunks.len(), chunks[0].len(), more), (1, 3, false));
+        let (chunks, more) =
+            photon.events_for(&room_id, &want, &have, &[], 1, 1, None).await.unwrap();
+        assert_eq!((chunks.len(), chunks[0].len(), more), (1, 1, true));
+        // What the peer has parked from a capped answer isn't sent again, so
+        // the next answer gets further back.
+        let sent = Pdu::from_wire(chunks[0][0].clone()).unwrap().event_id;
+        let (chunks, _) = photon
+            .events_for(&room_id, &want, &have, std::slice::from_ref(&sent), 1, 1, None)
+            .await
+            .unwrap();
+        assert_ne!(Pdu::from_wire(chunks[0][0].clone()).unwrap().event_id, sent);
+        // Chunked, one event each, the walk finishes.
+        let (chunks, more) =
+            photon.events_for(&room_id, &want, &have, &[], 1, 8, None).await.unwrap();
+        assert_eq!((chunks.iter().map(Vec::len).collect::<Vec<_>>(), more), (vec![1, 1, 1], false));
+        // An event asked for by id is sent even when the peer claims a
+        // descendant: that claim may be an event still in flight to it.
+        let (chunks, _) =
+            photon.events_for(&room_id, &have, &want, &[], usize::MAX, 1, None).await.unwrap();
+        let first = Pdu::from_wire(chunks[0][0].clone()).unwrap().event_id;
+        assert_eq!(vec![first], have);
+        let seen = photon
+            .ancestors_among(&room_id, &late.event_id, &[early.event_id.clone(), have[0].clone()])
+            .await
+            .unwrap();
+        assert_eq!(seen, [have[0].clone()].into());
+    }
+
+    #[async_test]
     async fn test_ingest_binds_sender_and_parks_until_parents_arrive() {
         let client = logged_in_client(None).await;
         let photon = client.photon();
