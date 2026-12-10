@@ -114,7 +114,7 @@ impl Photon {
         payload: WelcomePayload,
         device: Peer,
     ) -> Result<Ingested> {
-        let WelcomePayload { welcome, commit, history, history_cut } = payload;
+        let WelcomePayload { welcome, commit, history, history_cut, ruling } = payload;
         let Some(wanted) = self.wanted_devices(room_id).await? else {
             return Ok(Ingested::Dropped("no room".into()));
         };
@@ -130,7 +130,15 @@ impl Photon {
         // names the epoch we start in.
         let commit = Pdu::from_wire(commit)?;
         let content: CommitContent = serde_json::from_str(commit.wire.content.get())?;
-        let name = commit_name(&self.commit_bytes(&content).await?);
+        // Our DAG may not hold the arbiter event yet: a device joining
+        // from the Welcome alone has it in the history, injected below.
+        let vanilla = self.vanilla_mls(room_id).await || history_says_vanilla(&history);
+        // Sequenced: the epoch is named by its log entry (the ruling's
+        // `canonical`), the hash of the ciphertext we never saw.
+        let name = match (&ruling, vanilla) {
+            (Some(ruling), true) => ruling.canonical.clone(),
+            _ => commit_name(&self.commit_bytes(&content).await?),
+        };
         let base = DmlsEpoch(content.base.into_inner());
         let resolves: Vec<DmlsEpoch> =
             content.resolves.into_iter().map(|e| DmlsEpoch(e.into_inner())).collect();
@@ -173,7 +181,8 @@ impl Photon {
                 // after the losing branch's would otherwise start us over
                 // on it). A group we were removed from, or an old copy,
                 // starts over.
-                let live = mls.groups.get(room_id).is_some_and(|g| g.is_active())
+                let live = !vanilla
+                    && mls.groups.get(room_id).is_some_and(|g| g.is_active())
                     && mls.epochs.contains_key(room_id);
                 if live {
                     if mls.track_sibling(
@@ -191,6 +200,7 @@ impl Photon {
                 } else {
                     mls.drop_group(room_id);
                     mls.track(room_id, group, &committer, &name, Some(&commit.event_id))?;
+                    mls.set_vanilla(room_id, vanilla);
                 }
                 Ok(Some(epoch))
             })
@@ -199,6 +209,11 @@ impl Photon {
             return Ok(Ingested::Dropped("welcome not from the room's group".into()));
         };
         info!(%room_id, epoch, "fermion: joined the group");
+        if let (Some(ruling), true) = (&ruling, vanilla)
+            && let Err(error) = self.on_ruling(room_id, ruling).await
+        {
+            warn!(%room_id, ?error, "fermion: reading the welcome's ruling failed");
+        }
         if commit.room_id() == room_id {
             let outcome = self.ingest(&committer, commit).await?;
             debug!(%room_id, ?outcome, "fermion: the welcome's commit event");
@@ -207,6 +222,10 @@ impl Photon {
         // it is an answer to the parents we just found missing.
         self.welcome_history(room_id, &device, history, history_cut).await?;
         self.catch_up(room_id).await?;
+        // Sequenced: whatever the log holds past our Welcome.
+        if vanilla {
+            self.pull_log(room_id).await;
+        }
         self.retry_future_later(room_id);
         Ok(Ingested::Accepted)
     }
@@ -312,7 +331,30 @@ impl Photon {
                 return Ok(());
             }
         };
-        let ruling = content.ruling.as_ref();
+        // Sequenced: the ruling rode beside the ciphertext, not in the event.
+        let logged = self
+            .state()
+            .fermion
+            .logged
+            .lock()
+            .await
+            .iter()
+            .find(|(id, _)| *id == pdu.event_id)
+            .map(|(_, r)| r.clone());
+        let ruling = content.ruling.as_ref().or(logged.as_ref());
+        // Sequenced: entries apply in log order. One that is not next
+        // waits until the log has been read up to it (a commit that
+        // applies to our epoch but was logged behind an entry we have not
+        // seen may be stale for everyone else, if that entry applied).
+        if let Some(ruling) = ruling
+            && self.vanilla_mls(room_id).await
+            && let Some(next) = self.next_index(room_id).await?
+            && ruling.index > next
+        {
+            debug!(%room_id, index = ruling.index, next, "fermion: a commit logged past entries we have not read");
+            self.pull_log_later(room_id);
+            return Ok(());
+        }
         // Its ruling first, so the fork it may open is weighed with it.
         if let Some(ruling) = ruling
             && let Err(error) = self.on_ruling(room_id, ruling).await
@@ -351,11 +393,30 @@ impl Photon {
             .await?
             .unwrap_or_default();
         let epoch = content.epoch;
-        let name = commit_name(&commit);
+        // A logged commit's epoch is named by its entry, the ciphertext's
+        // hash (see `Epochs::vanilla`).
+        let name = match &logged {
+            Some(ruling) => ruling.canonical.clone(),
+            None => commit_name(&commit),
+        };
+        // A ruling names the base it was reported on.
+        let ruled_base = ruling.and_then(|r| r.rest.get("base")?.as_str().map(str::to_owned));
         let outcome = self
             .with_loaded(|mls| {
                 let Some(held) = mls.epochs.get(room_id) else { return Ok(None) };
+                // Sequenced: only a commit the arbiter ruled (`on_ruling`
+                // above kept it if it verified) on our current epoch, so a
+                // committer cannot get a receipt for a fork by calling the
+                // room unsequenced.
+                if held.vanilla
+                    && (ruled_base.as_deref() != held.name_of(&held.current)
+                        || !held.rulings.iter().any(|r| r.canonical == name))
+                {
+                    debug!(%room_id, epoch, "fermion: a commit the arbiter did not sequence on our epoch");
+                    return Ok(None);
+                }
                 let tainted_base = held.is_tainted(&base);
+                let vanilla = held.vanilla;
                 let outcome = mls.apply(
                     room_id,
                     &pdu.event_id,
@@ -365,12 +426,13 @@ impl Photon {
                     sender,
                     |group, provider, _| {
                         let message =
-                            MlsMessageIn::tls_deserialize_exact(&commit).map_err(mls_err)?;
+                            MlsMessageIn::tls_deserialize_exact(&commit)
+                                .map_err(mls_err)?;
                         let message = DmlsMessageIn { epoch: base.clone(), message };
                         let processed = match group.process_message(provider, message) {
                             Ok(processed) => processed,
                             Err(error) => {
-                                return Ok((Err((error.to_string(), None)), false));
+                                return Ok((Err((error.to_string(), None, Vec::new())), false));
                             }
                         };
                         let signer = device_of(processed.credential());
@@ -382,14 +444,18 @@ impl Photon {
                         };
                         if !signer.as_ref().is_some_and(|(user, _)| sender_users.contains(user)) {
                             return Ok((
-                                Err(("commit not signed by the event's sender".into(), None)),
+                                Err((
+                                    "commit not signed by the event's sender".into(),
+                                    None,
+                                    Vec::new(),
+                                )),
                                 false,
                             ));
                         }
                         let ProcessedMessageContent::StagedCommitMessage(staged) =
                             processed.into_content()
                         else {
-                            return Ok((Err(("not a commit".into(), None)), false));
+                            return Ok((Err(("not a commit".into(), None, Vec::new())), false));
                         };
                         // A member's own path leaf must stay bound to the
                         // device it was.
@@ -442,12 +508,25 @@ impl Photon {
                             None
                         };
                         // Merged either way: a refused commit's epoch is held
-                        // tainted, never sent from, resolved by our next
-                        // commit.
+                        // tainted, never sent from, resolved by our next commit.
+                        // Sequenced, it is followed instead (see
+                        // `Epochs::unaccepted`): its leaves are not accepted
+                        // and the next reconcile removes them.
                         let starts = staged.derive_epoch_id(provider.crypto()).and_then(Result::ok);
+                        let added: Vec<Vec<u8>> = staged
+                            .add_proposals()
+                            .map(|add| {
+                                add.add_proposal()
+                                    .key_package()
+                                    .leaf_node()
+                                    .signature_key()
+                                    .as_slice()
+                                    .to_vec()
+                            })
+                            .collect();
                         group.merge_staged_commit(provider, *staged).map_err(mls_err)?;
                         match refusal {
-                            Some(reason) => Ok((Err((reason.to_owned(), starts)), true)),
+                            Some(reason) => Ok((Err((reason.to_owned(), starts, added)), !vanilla)),
                             None => Ok((Ok(group.is_active()), false)),
                         }
                     },
@@ -456,12 +535,21 @@ impl Photon {
                     Some(Ok(_)) => {
                         mls.note_applied(room_id, &pdu.event_id);
                     }
-                    Some(Err((_, starts))) => {
+                    Some(Err((_, starts, added))) => {
                         if starts.is_some() {
                             mls.note_applied(room_id, &pdu.event_id);
                         }
                         if let Some(held) = mls.epochs.get_mut(room_id) {
-                            held.note_refused(&pdu.event_id, &name, sender, starts.clone());
+                            if held.vanilla {
+                                for key in added {
+                                    if held.unaccepted.len() >= 64 {
+                                        held.unaccepted.remove(0);
+                                    }
+                                    held.unaccepted.push(key.clone());
+                                }
+                            } else {
+                                held.note_refused(&pdu.event_id, &name, sender, starts.clone());
+                            }
                             mls.epochs_dirty = true;
                         }
                     }
@@ -492,9 +580,16 @@ impl Photon {
                 })
                 .await?;
             }
-            Some(Err((reason, _))) => {
+            Some(Err((reason, _, added))) => {
                 self.state().fermion.refusals.fetch_add(1, Ordering::Relaxed);
                 debug!(%room_id, epoch, reason, "fermion: commit refused");
+                // Sequenced: followed; what it added goes at the next
+                // reconcile.
+                if !added.is_empty() && self.vanilla_mls(room_id).await {
+                    warn!(%room_id, epoch, reason, "fermion: following a refused commit; its leaves are not accepted");
+                    self.retry_future_later(room_id);
+                    self.reconcile_later(room_id);
+                }
             }
             None => {}
         }
@@ -533,4 +628,22 @@ impl Photon {
     pub(crate) async fn in_group(&self, room_id: &RoomId) -> Result<bool> {
         Ok(self.with_group(room_id, |g, _, _| Ok(g.is_active())).await?.unwrap_or(false))
     }
+}
+
+/// Whether a Welcome's history carries the creator's arbiter event naming
+/// the room sequenced (see `ArbiterContent::vanilla_mls`).
+fn history_says_vanilla(history: &[PduWire]) -> bool {
+    let pdus: Vec<Pdu> = history.iter().filter_map(|w| Pdu::from_wire(w.clone()).ok()).collect();
+    let Some(creator) =
+        pdus.iter().find(|p| p.wire.event_type == "m.room.create").map(|p| &p.wire.sender)
+    else {
+        return false;
+    };
+    pdus.iter().any(|p| {
+        p.wire.event_type == super::arbiter::ARBITER_TYPE
+            && p.wire.state_key.as_deref() == Some("")
+            && &p.wire.sender == creator
+            && serde_json::from_str::<super::arbiter::ArbiterContent>(p.wire.content.get())
+                .is_ok_and(|a| a.vanilla_mls)
+    })
 }

@@ -195,6 +195,28 @@ pub(crate) struct Epochs {
     /// delay per name.
     #[serde(default)]
     pub(crate) waited: bool,
+    /// Sequenced rooms: a commit the arbiter's log holds whose event is
+    /// parked here (its parents have not arrived). The room has moved on
+    /// by it and we have not, so we commit nothing until a commit is
+    /// applied.
+    // Shortcut: cleared by any commit applied, as `waited` is; a parked
+    // entry that then fails to apply keeps this device from committing
+    // until another's commit lands.
+    #[serde(default)]
+    pub(crate) log_parked: bool,
+    /// Whether the room is sequenced for vanilla MLS (see
+    /// `arbiter::ArbiterContent::vanilla_mls`): we hold the current epoch
+    /// only, as a vanilla client would, so a commit on any other epoch is
+    /// not ours to apply and a second Welcome starts us over.
+    #[serde(default)]
+    pub(crate) vanilla: bool,
+    /// Sequenced rooms: the MLS signature keys of leaves added by commits
+    /// we refused. The group is followed all the same (every member must
+    /// end in one state, and whether a leaf is wanted is not something
+    /// every member can decide alike at once), the leaf's messages are
+    /// dropped, and the next reconcile removes it.
+    #[serde(default)]
+    pub(crate) unaccepted: Vec<Vec<u8>>,
 }
 
 /// A verified ruling, as [`Epochs::rulings`] keeps it.
@@ -227,6 +249,8 @@ impl Epochs {
             started: vec![(current.clone(), author.to_owned(), name.to_owned())],
             parents: Vec::new(),
             opened: opened.map(|id| (current.clone(), id.to_owned())).into_iter().collect(),
+            vanilla: false,
+            unaccepted: Vec::new(),
             current,
             siblings: Vec::new(),
             past: Vec::new(),
@@ -236,6 +260,7 @@ impl Epochs {
             rulings: Vec::new(),
             equivocated: false,
             waited: false,
+            log_parked: false,
         }
     }
 
@@ -416,6 +441,7 @@ impl Epochs {
         }
         self.refused.retain(|r| r.event_id != event_id);
         self.waited = false;
+        self.log_parked = false;
         // Never forget a commit whose base we still hold: the DAG walk
         // would apply it again, onto a past epoch, and open a fork of the
         // room as it was then. Each applied commit opened one epoch, which
@@ -615,6 +641,16 @@ impl Mls {
         let _ = self.provider.storage.gc_encryption_keys_except(&retain);
     }
 
+    /// Record whether the room is sequenced (see `Epochs::vanilla`).
+    pub(crate) fn set_vanilla(&mut self, room_id: &RoomId, vanilla: bool) {
+        if let Some(held) = self.epochs.get_mut(room_id)
+            && held.vanilla != vanilla
+        {
+            held.vanilla = vanilla;
+            self.epochs_dirty = true;
+        }
+    }
+
     /// Forget a room's group and delete the partitions holding it.
     pub(crate) fn drop_group(&mut self, room_id: &RoomId) {
         let held = self.untrack(room_id);
@@ -756,7 +792,7 @@ impl Mls {
         f: impl FnOnce(&mut DmlsGroup, &Provider, &SignatureKeyPair) -> Result<(R, bool)>,
     ) -> Result<Option<R>> {
         let Some(held) = self.epochs.get(room_id) else { return Ok(None) };
-        if !held.holds(epoch) {
+        if !held.holds(epoch) || (held.vanilla && held.current != *epoch) {
             return Ok(None);
         }
         let is_current = held.current == *epoch;
@@ -837,6 +873,16 @@ pub(crate) struct State {
     /// Each arbiter's verified signing keys (current and old) and when the
     /// key object said they stop being valid (ms since the Unix epoch).
     server_keys: Mutex<BTreeMap<OwnedServerName, (Vec<vodozemac::Ed25519PublicKey>, u64)>>,
+    /// Sequenced rooms: the ruling that rode beside each commit event's
+    /// ciphertext (see `transport::FermionEncryptedContent::ruling`), by
+    /// event, until the commit is applied.
+    pub(crate) logged: Mutex<Vec<(OwnedEventId, arbiter::Ruling)>>,
+    /// Rooms whose arbiter log is being read (see `Photon::pull_log`).
+    pub(crate) pulling: Mutex<BTreeSet<OwnedRoomId>>,
+    /// Commit without reading the log first or after: what a member trying
+    /// to clobber the tip with a stale commit does.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) ignore_log: std::sync::atomic::AtomicBool,
 }
 
 impl Default for State {
@@ -858,6 +904,10 @@ impl Default for State {
             delayed: Default::default(),
             restless: Default::default(),
             server_keys: Default::default(),
+            logged: Default::default(),
+            pulling: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            ignore_log: Default::default(),
         }
     }
 }
@@ -1205,6 +1255,7 @@ impl Photon {
         };
         Ok(Some(serde_json::json!({
             "epoch": epoch,
+            "vanilla_mls": epochs.vanilla || self.vanilla_mls(room_id).await,
             "epochs": {
                 "current": hex(&epochs.current),
                 "siblings": epochs.siblings.iter().map(hex).collect::<Vec<_>>(),
@@ -1244,7 +1295,7 @@ impl Photon {
     }
 
     /// Create a room's group with us as its only member.
-    pub(crate) async fn create_group(&self, room_id: &RoomId) -> Result<()> {
+    pub(crate) async fn create_group(&self, room_id: &RoomId, vanilla_mls: bool) -> Result<()> {
         let me = self.member_id().await?;
         self.with_loaded(|mls| {
             let group = DmlsGroup::new_with_group_id(
@@ -1256,6 +1307,7 @@ impl Photon {
             )
             .map_err(mls_err)?;
             mls.track(room_id, group, &me, arbiter_room(room_id).as_str(), None)?;
+            mls.set_vanilla(room_id, vanilla_mls);
             Ok(())
         })
         .await
@@ -1569,7 +1621,7 @@ mod tests {
         let client = logged_in_client(None).await;
         let photon = client.photon();
         let room_id = owned_room_id!("!r:example.org");
-        photon.create_group(&room_id).await.unwrap();
+        photon.create_group(&room_id, false).await.unwrap();
         let (public, credential) = photon
             .with_mls(|_, signer, credential| Ok((signer.public().to_vec(), credential.clone())))
             .await

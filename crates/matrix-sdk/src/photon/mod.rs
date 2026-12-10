@@ -509,6 +509,14 @@ impl Photon {
         txn_id: Option<&TransactionId>,
     ) -> Result<OwnedEventId> {
         let _one_epoch = self.state().sending.lock().await;
+        // A vanilla MLS room refuses what its sequencer could not order:
+        // see `refuse_membership_change_if_arbiter_unreachable`.
+        #[cfg(feature = "experimental-fermion")]
+        if event_type == "m.room.member" {
+            self.refuse_membership_change_if_arbiter_unreachable(room_id).await?;
+        } else if state_key.is_none() {
+            self.refuse_if_group_stale(room_id).await?;
+        }
         let (pdu, recipients) = self.author(room_id, event_type, state_key, content).await?;
         // Record the epoch our event goes out under (the `sending` lock
         // keeps it current) before injecting, as for a received event.

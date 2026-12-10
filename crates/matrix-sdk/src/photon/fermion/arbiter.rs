@@ -28,6 +28,12 @@
 //! validates every commit's membership changes itself (see
 //! [`super::member`]), so a commit from a stranger or a kicked device gets
 //! a ruling like any other and is refused by everyone.
+//!
+//! In a room sequenced for vanilla MLS ([`ArbiterContent::vanilla_mls`])
+//! the arbiter keeps a log instead: a committer reports its commit event
+//! as the ciphertext it will fan out, the arbiter stores and rules it, and
+//! members apply the log's entries in order and never fork. See
+//! `docs/boson/DESIGN.md` §3.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -129,6 +135,13 @@ pub(super) fn signed_by(
 pub struct ArbiterContent {
     /// The homeserver that orders the room's commits.
     pub server_name: OwnedServerName,
+    /// Whether the room is sequenced for vanilla MLS: the arbiter keeps a
+    /// log of the room's commits as ciphertext, members apply its entries
+    /// in order and hold one epoch (no siblings, no resolutions), as a
+    /// vanilla MLS client would. A committer discards a commit the arbiter
+    /// did not log, so without the arbiter nobody commits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vanilla_mls: bool,
 }
 
 /// The content of [`COMMIT_TYPE`].
@@ -187,6 +200,10 @@ pub struct WelcomePayload {
     /// Whether `history` stopped short of what the committer holds.
     #[serde(default)]
     pub history_cut: bool,
+    /// In a vanilla-MLS room, the arbiter's ruling on the commit: the log
+    /// entry we start at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruling: Option<Ruling>,
 }
 
 /// `POST …/rooms/{room_id}/commits`: report a commit to the room's arbiter
@@ -238,6 +255,14 @@ pub mod report {
         /// The other extremities it resolves.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         pub resolves: Vec<String>,
+        /// Whether the room is sequenced (see `ArbiterContent::vanilla_mls`).
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        pub vanilla_mls: bool,
+        /// In a vanilla-MLS room, the commit as it is fanned out: the MLS
+        /// application message carrying its event, encrypted under `base`.
+        /// `epoch` is its hash. The arbiter keeps it and serves it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub commit: Option<ruma::serde::Base64>,
     }
 
     impl OutgoingRequest for Request {
@@ -282,6 +307,8 @@ pub mod report {
         pub room_id: OwnedRoomId,
         /// The arbiter server.
         pub arbiter: OwnedServerName,
+        /// The log entries after this index instead of the latest rulings.
+        pub since: Option<i64>,
     }
 
     metadata! {
@@ -304,7 +331,10 @@ pub mod report {
             base_url: &str,
             path_builder_input: <Self::PathBuilder as PathBuilder>::Input<'_>,
         ) -> Result<http::Request<Self::Body>, IntoHttpError> {
-            let query = format!("arbiter={}", self.arbiter);
+            let mut query = format!("arbiter={}", self.arbiter);
+            if let Some(since) = self.since {
+                query.push_str(&format!("&since={since}"));
+            }
             let url =
                 Self::make_endpoint_url(path_builder_input, base_url, &[&self.room_id], &query)?;
             Ok(http::Request::builder().method(Self::METHOD).uri(url).body(ruma::api::EmptyBody)?)
@@ -317,6 +347,9 @@ pub mod report {
         /// The rulings.
         #[serde(default)]
         pub rulings: Vec<super::Ruling>,
+        /// The blobs the log holds for them, by the ruling's `canonical`.
+        #[serde(default)]
+        pub commits: std::collections::BTreeMap<String, ruma::serde::Base64>,
     }
 
     impl IncomingResponse for LatestResponse {
@@ -469,6 +502,73 @@ impl Photon {
             })
             .await?;
         Ok(found.flatten())
+    }
+
+    /// Vanilla MLS rooms fail safe. Membership is frozen while the arbiter
+    /// is unreachable: a membership change needs a commit only the arbiter
+    /// can sequence, and a kick whose commit cannot land would leave the
+    /// kicked leaf reading the room. The change fails instead, and the
+    /// group never gets out of step with the state.
+    pub(crate) async fn refuse_membership_change_if_arbiter_unreachable(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<()> {
+        let Some(arbiter) = self.arbiter(room_id).await? else { return Ok(()) };
+        if !arbiter.vanilla_mls {
+            return Ok(());
+        }
+        let request = report::Latest {
+            room_id: super::arbiter_room(room_id),
+            arbiter: arbiter.server_name.clone(),
+            since: None,
+        };
+        if let Err(error) = self.client.send(request).await {
+            debug!(%room_id, ?error, "fermion: the arbiter is unreachable");
+            return Err(mls_err("the arbiter is unreachable; membership is frozen"));
+        }
+        Ok(())
+    }
+
+    /// The backstop to the freeze above, for the moment between a kick
+    /// going out and its commit landing (the arbiter lost in between, or
+    /// the kick received before the commit): nothing new is encrypted
+    /// while the live group holds a leaf of a user the room's state has
+    /// removed, since the kicked device would read it. The send fails and
+    /// a reconcile is asked for; the caller retries once the commit is
+    /// through.
+    pub(crate) async fn refuse_if_group_stale(&self, room_id: &RoomId) -> Result<()> {
+        if !self.vanilla_mls(room_id).await {
+            return Ok(());
+        }
+        let Some(users) = self
+            .with_dag(room_id, |dag| {
+                members(dag, &[MembershipState::Join, MembershipState::Invite])
+            })
+            .await?
+        else {
+            return Ok(());
+        };
+        let stale = self
+            .with_group(room_id, |group, _, _| {
+                Ok(group
+                    .members()
+                    .filter_map(|m| device_of(&m.credential))
+                    .any(|(user, _)| !users.contains(&user)))
+            })
+            .await?
+            .unwrap_or(false);
+        if stale {
+            self.reconcile_later(room_id);
+            return Err(mls_err(
+                "the group still holds a device the room removed; waiting for the commit",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the room is sequenced for vanilla MLS.
+    pub(crate) async fn vanilla_mls(&self, room_id: &RoomId) -> bool {
+        self.arbiter(room_id).await.ok().flatten().is_some_and(|a| a.vanilla_mls)
     }
 
     /// Reconcile on a fresh task, so an injection (which may itself be a
@@ -831,10 +931,12 @@ impl Photon {
         // is cost a delay.
         if let Some(arbiter) = &arbiter
             && !held.waited
+            && !arbiter.vanilla_mls
         {
             let request = report::Latest {
                 room_id: super::arbiter_room(room_id),
                 arbiter: arbiter.server_name.clone(),
+                since: None,
             };
             match self.client.send(request).await {
                 Ok(latest) => {
@@ -866,8 +968,21 @@ impl Photon {
                 }
             }
         }
+        // Sequenced: read the arbiter's log first, so we build on its
+        // tip rather than learn we were behind by being refused.
+        if arbiter.as_ref().is_some_and(|a| a.vanilla_mls) && !self.ignores_log() {
+            self.pull_log(room_id).await;
+        }
         // Read again: a commit may have landed while we asked.
         let Some(held) = self.epochs(room_id).await? else { return Ok(()) };
+        // Sequenced: the log holds a commit we have yet to apply (its
+        // event waits for its parents). Ours would be built on an epoch
+        // the room has left, and logged all the same.
+        if held.log_parked {
+            info!(%room_id, "fermion: a logged commit is parked here; not committing on the epoch before it");
+            self.reconcile_delayed(room_id, 1).await;
+            return Ok(());
+        }
         let base = held.winner().clone();
         let Some(base_name) = held.name_of(&base).map(str::to_owned) else {
             warn!(%room_id, "fermion: our epoch has no name for the arbiter");
@@ -941,7 +1056,8 @@ impl Photon {
         else {
             return Ok(());
         };
-        let names = (base_name, super::commit_name(&commit));
+        let vanilla = arbiter.as_ref().is_some_and(|a| a.vanilla_mls);
+        let mut names = (base_name, super::commit_name(&commit));
         let (commit, packed) = self.commit_parts(commit).await?;
         let mut content = CommitContent {
             epoch,
@@ -954,9 +1070,37 @@ impl Photon {
         // No event of ours is built on the old epoch and encrypted under
         // the new one: receivers apply commits after their parents.
         let sending = self.state().sending.lock().await;
+        // Sequenced: the arbiter logs the commit as it is fanned out (the
+        // encrypted event), named by its hash, so the event is built and
+        // encrypted before the report and the ruling rides beside the
+        // ciphertext, not inside it.
+        let mut sealed = None;
+        if vanilla {
+            let pdu = self.build_event(room_id, COMMIT_TYPE, None, &content).await?;
+            // Not accepted into our DAG until it is logged: a refused
+            // commit must leave no event behind.
+            let Some(mut recipients) = self
+                .with_dag(room_id, |dag| {
+                    members(dag, &[MembershipState::Join, MembershipState::Invite])
+                })
+                .await?
+            else {
+                return Ok(());
+            };
+            // The removed get the commit too.
+            for user in &removed_users {
+                if !recipients.contains(user) {
+                    recipients.push(user.clone());
+                }
+            }
+            let (ciphertext, _, devices) = self.encrypt_event(room_id, &recipients, &pdu).await?;
+            names.1 = super::commit_name(&ciphertext);
+            sealed = Some((pdu, ciphertext, devices));
+        }
         let mut ruling = None;
         if let Some(arbiter) = &arbiter {
-            match self.report(room_id, arbiter, &names, &resolve_names).await {
+            let blob = sealed.as_ref().map(|(_, c, _)| Base64::new(c.clone()));
+            match self.report(room_id, arbiter, &names, &resolve_names, blob).await {
                 // The commit carries the ruling, verified or not: receivers
                 // verify it themselves, and our key fetch failing should not
                 // keep it from them.
@@ -965,21 +1109,77 @@ impl Photon {
                 // this may make is resolved when it is back.
                 Err(error) => warn!(%room_id, ?error, "fermion: could not ask the arbiter"),
             }
-        }
-        content.ruling = ruling.clone();
-        let pdu = self.build_event(room_id, COMMIT_TYPE, None, &content).await?;
-        info!(%room_id, epoch, added = added.len(), removed = removals.len(), resolves = resolves.len(), ruled = content.ruling.is_some(), "fermion: committing");
-        self.stamp_own(room_id, &pdu.event_id, Some(&base)).await?;
-        let mut recipients = self.accept_built(room_id, &pdu).await?;
-        // The removed get the commit too.
-        for user in &removed_users {
-            if !recipients.contains(user) {
-                recipients.push(user.clone());
+            // Sequenced: no ruling (refused as built on nothing the log
+            // holds, or the arbiter unreachable) means no commit. Discard
+            // it and try again after a delay, once what we lack has
+            // arrived.
+            if vanilla && ruling.is_none() {
+                info!(%room_id, "fermion: the arbiter did not log our commit; discarding it");
+                self.with_group_at(room_id, &base, |group, provider, _| {
+                    group.clear_pending_commit(provider).map_err(mls_err)
+                })
+                .await?;
+                drop(sending);
+                self.reconcile_delayed(room_id, 1).await;
+                return Ok(());
+            }
+            // Logged, but not next after the last entry we processed:
+            // entries we have not seen precede ours. Read them first. If
+            // one moved our epoch, ours is stale for everyone and is
+            // discarded; if none did (garbage, or commits that did not
+            // apply), ours applies for everyone and we go on.
+            if let (true, Some(ruling)) = (vanilla, &ruling)
+                && !self.ignores_log()
+                && self.behind(room_id, ruling.index).await?
+            {
+                self.pull_log_until(room_id, arbiter, Some(ruling.index)).await;
+                let moved = self.epochs(room_id).await?.is_none_or(|h| h.current != base);
+                if moved {
+                    info!(%room_id, index = ruling.index, "fermion: our commit was logged behind another's; discarding it");
+                    self.with_group_at(room_id, &base, |group, provider, _| {
+                        group.clear_pending_commit(provider).map_err(mls_err)
+                    })
+                    .await?;
+                    if self.verified(room_id, arbiter, ruling).await {
+                        self.note_ruling(room_id, ruling).await?;
+                    }
+                    drop(sending);
+                    self.reconcile_delayed(room_id, 1).await;
+                    return Ok(());
+                }
             }
         }
-        self.with_loaded(|mls| Ok(mls.note_applied(room_id, &pdu.event_id))).await?;
-        self.inject(room_id, &[&pdu]).await?;
-        let sent = self.fan_out(&recipients, &pdu).await;
+        let (pdu, sent) = match sealed {
+            Some((pdu, ciphertext, devices)) => {
+                info!(%room_id, epoch, added = added.len(), removed = removals.len(), index = ruling.as_ref().map(|r| r.index), "fermion: committing (sequenced)");
+                self.stamp_own(room_id, &pdu.event_id, Some(&base)).await?;
+                self.accept_built(room_id, &pdu).await?;
+                // Ours is applied by the merge below, not by the DAG walk
+                // the injection starts.
+                self.with_loaded(|mls| Ok(mls.note_applied(room_id, &pdu.event_id))).await?;
+                self.inject(room_id, &[&pdu]).await?;
+                let sent =
+                    self.send_encrypted(room_id, devices, ciphertext, &base, ruling.clone()).await;
+                (pdu, sent)
+            }
+            None => {
+                content.ruling = ruling.clone();
+                let pdu = self.build_event(room_id, COMMIT_TYPE, None, &content).await?;
+                info!(%room_id, epoch, added = added.len(), removed = removals.len(), resolves = resolves.len(), ruled = content.ruling.is_some(), "fermion: committing");
+                self.stamp_own(room_id, &pdu.event_id, Some(&base)).await?;
+                let mut recipients = self.accept_built(room_id, &pdu).await?;
+                // The removed get the commit too.
+                for user in &removed_users {
+                    if !recipients.contains(user) {
+                        recipients.push(user.clone());
+                    }
+                }
+                self.with_loaded(|mls| Ok(mls.note_applied(room_id, &pdu.event_id))).await?;
+                self.inject(room_id, &[&pdu]).await?;
+                let sent = self.fan_out(&recipients, &pdu).await;
+                (pdu, sent)
+            }
+        };
         self.with_group_at_resolving(
             room_id,
             &base,
@@ -1019,6 +1219,7 @@ impl Photon {
                 commit: pdu.wire.clone(),
                 history: chunks.into_iter().next().unwrap_or_default(),
                 history_cut,
+                ruling: if vanilla { ruling.clone() } else { None },
             };
             let to = labelled.clone().unwrap_or_else(|| room_id.to_owned());
             let payload = self.pack(&serde_json::to_vec(&payload)?).await?;
@@ -1037,6 +1238,7 @@ impl Photon {
         arbiter: &ArbiterContent,
         (base, epoch): &(String, String),
         resolves: &[String],
+        commit: Option<Base64>,
     ) -> Result<report::Response> {
         let request = report::Request {
             room_id: super::arbiter_room(room_id),
@@ -1045,6 +1247,8 @@ impl Photon {
                 base: base.clone(),
                 epoch: epoch.clone(),
                 resolves: resolves.to_vec(),
+                vanilla_mls: arbiter.vanilla_mls,
+                commit,
             },
         };
         Ok(self.client.send(request).await.map_err(crate::Error::from)?)
@@ -1059,6 +1263,14 @@ impl Photon {
     /// refusal in `unruled`).
     pub(crate) async fn rule_unruled(&self, room_id: &RoomId, content: &CommitContent) {
         let Ok(Some(arbiter)) = self.arbiter(room_id).await else { return };
+        // A sequenced room's commits are ruled by their log entry, which
+        // only the committer can write (the arbiter wants the blob): a
+        // commit reaching us without one came by another route, and the
+        // log has its ruling.
+        if arbiter.vanilla_mls {
+            self.pull_log_later(room_id);
+            return;
+        }
         let Ok(commit) = self.commit_bytes(content).await else { return };
         let name = super::commit_name(&commit);
         let Ok(Some(held)) = self.epochs(room_id).await else { return };
@@ -1074,7 +1286,7 @@ impl Photon {
             .filter_map(|e| held.name_of(&epoch(e)))
             .map(str::to_owned)
             .collect();
-        match self.report(room_id, &arbiter, &names, &resolves).await {
+        match self.report(room_id, &arbiter, &names, &resolves, None).await {
             Ok(report::Response { ruling: Some(ruling) }) => {
                 if let Err(error) = self.on_ruling(room_id, &ruling).await {
                     warn!(%room_id, ?error, "fermion: reading a relayed ruling failed");
@@ -1086,6 +1298,145 @@ impl Photon {
             }
             Err(error) => debug!(%room_id, ?error, "fermion: could not report another's commit"),
         }
+    }
+
+    /// Sequenced rooms: read the arbiter's log past the last entry we hold
+    /// a ruling for, in order, and apply each entry that applies to our
+    /// epoch. One that does not decrypt or is not a commit is skipped for
+    /// good (every member skips it alike: the verdict is a function of the
+    /// log). One whose event waits for parents stops the read; the next
+    /// commit to land resumes it. Called when a message from an epoch we
+    /// do not hold arrives, before we commit, and on joining.
+    pub(crate) async fn pull_log(&self, room_id: &RoomId) {
+        let Ok(Some(arbiter)) = self.arbiter(room_id).await else { return };
+        if !arbiter.vanilla_mls {
+            return;
+        }
+        self.pull_log_until(room_id, &arbiter, None).await;
+    }
+
+    /// The index after the last entry we processed: what the next entry
+    /// must be. Entries arrive by fan-out too, in any order, and one that
+    /// is not next is not applied until the log has been read up to it.
+    pub(crate) async fn next_index(&self, room_id: &RoomId) -> Result<Option<u64>> {
+        Ok(self
+            .epochs(room_id)
+            .await?
+            .map(|held| held.rulings.iter().map(|r| r.index + 1).max().unwrap_or(0)))
+    }
+
+    /// Whether entries we have not processed precede `index`.
+    async fn behind(&self, room_id: &RoomId, index: u64) -> Result<bool> {
+        Ok(self.next_index(room_id).await?.is_some_and(|next| index > next))
+    }
+
+    /// [`Self::pull_log`], stopping before `until` (our own entry, which
+    /// we merge rather than read).
+    async fn pull_log_until(&self, room_id: &RoomId, arbiter: &ArbiterContent, until: Option<u64>) {
+        if !self.state().fermion.pulling.lock().await.insert(room_id.to_owned()) {
+            return;
+        }
+        let result = self.pull_log_inner(room_id, arbiter, until).await;
+        self.state().fermion.pulling.lock().await.remove(room_id);
+        if let Err(error) = result {
+            warn!(%room_id, ?error, "fermion: reading the arbiter's log failed");
+        }
+    }
+
+    async fn pull_log_inner(
+        &self,
+        room_id: &RoomId,
+        arbiter: &ArbiterContent,
+        until: Option<u64>,
+    ) -> Result<()> {
+        loop {
+            let Some(held) = self.epochs(room_id).await? else { return Ok(()) };
+            let since = held.rulings.iter().map(|r| r.index).max();
+            let request = report::Latest {
+                room_id: super::arbiter_room(room_id),
+                arbiter: arbiter.server_name.clone(),
+                // A room we hold no ruling for: from the start.
+                since: Some(since.map_or(-1, |s| s as i64)),
+            };
+            let latest = self.client.send(request).await.map_err(crate::Error::from)?;
+            if latest.rulings.is_empty() {
+                return Ok(());
+            }
+            let count = latest.rulings.len();
+            for ruling in latest.rulings {
+                if until.is_some_and(|until| ruling.index >= until) {
+                    return Ok(());
+                }
+                if !self.verified(room_id, arbiter, &ruling).await {
+                    warn!(%room_id, index = ruling.index, "fermion: a log entry's ruling does not verify");
+                    return Ok(());
+                }
+                let Some(blob) = latest.commits.get(&ruling.canonical) else {
+                    // Pruned. Either we took this commit as it was sent
+                    // (only its ruling passed us by), or we are further
+                    // behind than the log reaches. Read on past it either
+                    // way: stopping here would read the same entry on every
+                    // pull and never reach the ones still held.
+                    // Shortcut: truly behind, a re-add is the remedy; not
+                    // asked for here.
+                    warn!(%room_id, index = ruling.index, "fermion: the log no longer holds an entry we lack");
+                    self.note_ruling(room_id, &ruling).await?;
+                    continue;
+                };
+                // Under our epoch as it is now: the entry before may have
+                // moved it.
+                let Some(held) = self.epochs(room_id).await? else { return Ok(()) };
+                let current = held.current.clone();
+                // An entry that fails to read is skipped like one that
+                // fails to apply: not a commit for our epoch.
+                let outcome = self
+                    .receive_entry(room_id, current, blob.as_bytes().to_vec(), ruling.clone())
+                    .await
+                    .unwrap_or_else(|error| crate::photon::Ingested::Dropped(error.to_string()));
+                debug!(%room_id, index = ruling.index, ?outcome, "fermion: log entry");
+                // Its ruling is noted whatever became of it, so the next
+                // read starts after it; parked, the entry's commit is in
+                // the DAG and lands when its parents do.
+                self.note_ruling(room_id, &ruling).await?;
+                if outcome == crate::photon::Ingested::Parked {
+                    self.with_loaded(|mls| {
+                        if let Some(held) = mls.epochs.get_mut(room_id) {
+                            held.log_parked = true;
+                            mls.epochs_dirty = true;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                    return Ok(());
+                }
+            }
+            if count < 64 {
+                return Ok(());
+            }
+        }
+    }
+
+    fn ignores_log(&self) -> bool {
+        #[cfg(any(test, feature = "testing"))]
+        return self.state().fermion.ignore_log.load(Ordering::Relaxed);
+        #[cfg(not(any(test, feature = "testing")))]
+        false
+    }
+
+    /// Test access: commit without reading the log, as a member trying to
+    /// clobber the tip with a stale commit would.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_ignore_log_for_testing(&self, ignore: bool) {
+        self.state().fermion.ignore_log.store(ignore, Ordering::Relaxed);
+    }
+
+    /// Test access: read the log now, waiting for a read in progress.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn pull_log_for_testing(&self, room_id: &RoomId) {
+        while self.state().fermion.pulling.lock().await.contains(room_id) {
+            sleep(Duration::from_millis(5)).await;
+        }
+        self.pull_log(room_id).await;
     }
 
     /// A server's ed25519 signing keys (the arbiter's), fetched through our
@@ -1274,8 +1625,12 @@ impl Photon {
 /// The raw content of the arbiter event for genesis.
 pub(crate) fn arbiter_content(
     server_name: &ServerName,
+    vanilla_mls: bool,
 ) -> Result<Box<serde_json::value::RawValue>> {
-    Ok(serde_json::value::to_raw_value(&ArbiterContent { server_name: server_name.to_owned() })?)
+    Ok(serde_json::value::to_raw_value(&ArbiterContent {
+        server_name: server_name.to_owned(),
+        vanilla_mls,
+    })?)
 }
 
 #[cfg(test)]

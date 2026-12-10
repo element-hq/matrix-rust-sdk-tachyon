@@ -20,7 +20,7 @@ use openmls::{
 };
 use openmls_traits::dmls_traits::DmlsEpoch;
 use ruma::{
-    OwnedDeviceId, OwnedUserId, RoomId, TransactionId,
+    OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId, TransactionId,
     events::{
         AnyMessageLikeEventContent, StaticEventContent as _, ToDeviceEvent, macros::EventContent,
     },
@@ -30,7 +30,10 @@ use ruma::{
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use super::{device_of, mls_err};
+use super::{
+    arbiter::{COMMIT_TYPE, Ruling},
+    commit_name, device_of, mls_err,
+};
 use crate::photon::{
     Error, Ingested, Photon, Result,
     event::Pdu,
@@ -53,10 +56,14 @@ pub struct FermionEncryptedContent {
     /// The DMLS epoch id it was encrypted in: all that says which room
     /// this is for.
     pub epoch: Base64,
+    /// In a vanilla-MLS room, a commit's ruling: the arbiter logged this
+    /// ciphertext (the ruling names its hash) at this index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruling: Option<Ruling>,
 }
 
-/// A message waiting for its epoch.
-pub(crate) type Waiting = (DmlsEpoch, Vec<u8>);
+/// A message waiting for its epoch, with its ruling if it carried one.
+pub(crate) type Waiting = (DmlsEpoch, Vec<u8>, Option<Ruling>);
 
 /// `MLSMessage.wire_format` of a PrivateMessage (RFC 9420 §6).
 const PRIVATE_MESSAGE: [u8; 2] = [0, 2];
@@ -115,7 +122,22 @@ impl Photon {
     ) -> Result<()> {
         let (message, epoch, devices) =
             self.encrypt_mls(users, room_id, event_type, plaintext).await?;
-        self.send_encrypted(room_id, devices, message, &epoch).await
+        self.send_encrypted(room_id, devices, message, &epoch, None).await
+    }
+
+    /// Encrypt a PDU as [`Self::fan_out`] would, without sending: the
+    /// ciphertext, the epoch it is under, and the devices it is for.
+    pub(crate) async fn encrypt_event(
+        &self,
+        room_id: &RoomId,
+        users: &[OwnedUserId],
+        pdu: &Pdu,
+    ) -> Result<(Vec<u8>, DmlsEpoch, BTreeSet<Recipient>)> {
+        let plaintext = Raw::new(&PhotonEventContent { event: pdu.wire.clone() })
+            .map_err(crate::Error::from)?
+            .cast_unchecked();
+        let plaintext = self.stamp(plaintext).await?;
+        self.encrypt_mls(users, room_id, PhotonEventContent::TYPE, plaintext).await
     }
 
     /// Encrypt `{type, content}` under the room's current epoch for the
@@ -154,13 +176,15 @@ impl Photon {
         Ok(encrypted)
     }
 
-    /// Send a ciphertext of the room's group to `devices`.
+    /// Send a ciphertext of the room's group to `devices`, with the ruling
+    /// the arbiter gave it if the room is sequenced.
     pub(crate) async fn send_encrypted(
         &self,
         room_id: &RoomId,
         devices: BTreeSet<Recipient>,
         message: Vec<u8>,
         epoch: &DmlsEpoch,
+        ruling: Option<Ruling>,
     ) -> Result<()> {
         if devices.is_empty() {
             return Ok(());
@@ -168,6 +192,7 @@ impl Photon {
         let content = FermionEncryptedContent {
             message: Base64::new(message),
             epoch: Base64::new(epoch.0.clone()),
+            ruling,
         };
         let content: Raw<serde_json::Value> =
             Raw::new(&content).map_err(crate::Error::from)?.cast_unchecked();
@@ -209,9 +234,25 @@ impl Photon {
         &self,
         event: ToDeviceEvent<FermionEncryptedContent>,
     ) -> Result<Ingested> {
-        let FermionEncryptedContent { message, epoch } = event.content;
+        let FermionEncryptedContent { message, epoch, ruling } = event.content;
         let message = message.into_inner();
-        self.receive_mls_bytes((DmlsEpoch(epoch.into_inner()), message)).await
+        // A ruling names the ciphertext it was given: one naming another
+        // is not this message's.
+        let ruling = ruling.filter(|r| r.canonical == commit_name(&message));
+        self.receive_mls_bytes(None, (DmlsEpoch(epoch.into_inner()), message, ruling)).await
+    }
+
+    /// An entry of the arbiter's log, read because we were behind: the
+    /// ciphertext under what we take to be its epoch (our current one, in
+    /// a sequenced room), and its ruling.
+    pub(crate) async fn receive_entry(
+        &self,
+        room_id: &RoomId,
+        epoch: DmlsEpoch,
+        bytes: Vec<u8>,
+        ruling: Ruling,
+    ) -> Result<Ingested> {
+        self.receive_mls_bytes(Some(room_id), (epoch, bytes, Some(ruling))).await
     }
 
     /// Keep a message for the commit that brings its epoch.
@@ -223,19 +264,43 @@ impl Photon {
         queue.push(waiting);
     }
 
-    /// Read a message of whichever room holds its epoch.
-    async fn receive_mls_bytes(&self, waiting: Waiting) -> Result<Ingested> {
-        let (epoch, bytes) = waiting;
-        let room_id = self
-            .with_loaded(|mls| {
-                Ok(mls.epochs.iter().find(|(_, h)| h.holds(&epoch)).map(|(r, _)| r.clone()))
-            })
-            .await?;
+    /// Read a message of `room_id`, or of whichever room holds its epoch.
+    async fn receive_mls_bytes(
+        &self,
+        room_id: Option<&RoomId>,
+        waiting: Waiting,
+    ) -> Result<Ingested> {
+        let (epoch, bytes, ruling) = waiting;
+        let room_id = match room_id {
+            Some(room_id) => Some(room_id.to_owned()),
+            None => {
+                self.with_loaded(|mls| {
+                    Ok(mls.epochs.iter().find(|(_, h)| h.holds(&epoch)).map(|(r, _)| r.clone()))
+                })
+                .await?
+            }
+        };
         let Some(room_id) = room_id else {
             // An epoch of no room we hold: the Welcome or the commit is
             // behind this, or it is not ours at all.
             debug!("fermion: message from an epoch no room holds");
-            self.park_future((epoch, bytes)).await;
+            self.park_future((epoch, bytes, ruling)).await;
+            // Sequenced: what we lack is in the arbiter's log.
+            // Shortcut: every sequenced room's log, as the message does not
+            // say which; fine while there are few.
+            let sequenced: Vec<OwnedRoomId> = self
+                .with_loaded(|mls| {
+                    Ok(mls
+                        .epochs
+                        .iter()
+                        .filter(|(_, h)| h.vanilla)
+                        .map(|(r, _)| r.clone())
+                        .collect())
+                })
+                .await?;
+            for room_id in sequenced {
+                self.pull_log_later(&room_id);
+            }
             return Ok(Ingested::Parked);
         };
         let room_id = &*room_id;
@@ -267,7 +332,9 @@ impl Photon {
                 // Every leaf in the group was checked, on its Add or in the
                 // Welcome's tree, to be bound to the device it names
                 // (`bound_device`), so the credential is the sender; except
-                // in an epoch a refused commit made (`wanted`, above).
+                // in an epoch a refused commit made (`wanted`, above) and
+                // in a sequenced room, where a refused commit's leaves are
+                // in the tree unaccepted (`Epochs::unaccepted`).
                 let Some(sender) = device_of(processed.credential()) else {
                     return Ok(Err("sender credential".into()));
                 };
@@ -282,18 +349,32 @@ impl Photon {
                 }
                 match processed.into_content() {
                     ProcessedMessageContent::ApplicationMessage(message) => {
-                        Ok(Ok((sender, message.into_bytes())))
+                        Ok(Ok((sender, key, message.into_bytes())))
                     }
                     _ => Ok(Err("not an application message".into())),
                 }
             })
             .await?;
-        let ((user, device_id), plaintext) = match decrypted {
+        if let Some(Ok((_, Some(key), _))) = &decrypted
+            && self.epochs(room_id).await?.is_some_and(|h| h.unaccepted.contains(key))
+        {
+            return Ok(Ingested::Dropped("from a leaf the room does not accept".into()));
+        }
+        let ((user, device_id), _, plaintext) = match decrypted {
             // An epoch we have not reached, or no group yet (the Welcome is
             // behind this, or we are a new device): keep it for the commit.
             None => {
                 debug!(%room_id, "fermion: message from an epoch we do not hold");
-                self.park_future((epoch, bytes)).await;
+                // An entry read from the log is never parked: it was given
+                // our epoch, so this is a group we are not in yet.
+                if ruling.is_some() && self.vanilla_mls(room_id).await {
+                    return Ok(Ingested::Dropped("no group to read the log with".into()));
+                }
+                self.park_future((epoch, bytes, ruling)).await;
+                // Sequenced: what we lack is in the arbiter's log.
+                if self.vanilla_mls(room_id).await {
+                    self.pull_log_later(room_id);
+                }
                 return Ok(Ingested::Parked);
             }
             Some(Err(reason)) => {
@@ -301,7 +382,17 @@ impl Photon {
             }
             Some(Ok(decrypted)) => decrypted,
         };
-        self.dispatch(room_id, user, device_id, &plaintext, Some(&epoch)).await
+        self.dispatch(room_id, user, device_id, &plaintext, Some(&epoch), ruling).await
+    }
+
+    /// [`Photon::pull_log`] on its own task.
+    pub(crate) fn pull_log_later(&self, room_id: &RoomId) {
+        let client = self.client.downgrade();
+        let room_id = room_id.to_owned();
+        spawn(async move {
+            let Some(client) = client.get() else { return };
+            client.photon().pull_log(&room_id).await;
+        });
     }
 
     /// Handle a decrypted `{type, content}` from an authenticated device.
@@ -312,6 +403,7 @@ impl Photon {
         device_id: OwnedDeviceId,
         plaintext: &[u8],
         epoch: Option<&DmlsEpoch>,
+        ruling: Option<Ruling>,
     ) -> Result<Ingested> {
         #[derive(Deserialize)]
         struct Plaintext {
@@ -338,6 +430,18 @@ impl Photon {
         if let Some(epoch) = epoch {
             let hex: String = epoch.iter().map(|b| format!("{b:02x}")).collect();
             self.state().set_epoch_of(event_id.clone(), hex);
+        }
+        // A commit's ruling rode beside the ciphertext: kept for
+        // `apply_commit`, which may run now or once the event's parents are
+        // in.
+        if let Some(ruling) = ruling
+            && pdu.wire.event_type == COMMIT_TYPE
+        {
+            let mut logged = self.state().fermion.logged.lock().await;
+            if logged.len() >= super::APPLIED {
+                logged.remove(0);
+            }
+            logged.push((event_id.clone(), ruling));
         }
         let outcome = self.ingest(&user, pdu).await?;
         let device: Option<crate::photon::Peer> = self
@@ -378,7 +482,7 @@ impl Photon {
         }
         debug!(%room_id, count = waiting.len(), "fermion: retrying messages that waited for a commit");
         for waiting in waiting {
-            match self.receive_mls_bytes(waiting).await {
+            match self.receive_mls_bytes(None, waiting).await {
                 Ok(Ingested::Accepted | Ingested::Parked) => {}
                 Ok(outcome) => debug!(%room_id, ?outcome, "fermion: retried message not accepted"),
                 Err(error) => warn!(%room_id, ?error, "fermion: retrying a message failed"),
