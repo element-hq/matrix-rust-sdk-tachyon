@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use matrix_sdk::{
     Client, RoomState,
-    photon::fermion::{arbiter::COMMIT_TYPE, device_of},
+    photon::fermion::{
+        arbiter::{COMMIT_TYPE, CommitContent},
+        device_of,
+    },
     ruma::{
         OwnedDeviceId, OwnedRoomId, OwnedUserId,
         events::{
@@ -126,6 +129,27 @@ async fn test_arbiter_adds_invited_devices_and_removes_kicked_ones() {
 /// The epoch of the room's group as `bob` holds it, if he holds the group.
 pub(crate) async fn bobs_group(bob: &Client, room_id: &OwnedRoomId) -> Option<u64> {
     bob.photon().with_group_for_testing(room_id, |g| g.epoch().as_u64()).await
+}
+
+/// The epoch that the room's latest fork resolution (a commit that closes
+/// other extremities) was built on, or that its latest commit was built on
+/// if no commit resolved a fork.
+pub(crate) async fn resolution_base(client: &Client, room_id: &OwnedRoomId) -> Vec<u8> {
+    client
+        .photon()
+        .with_dag_for_testing(room_id, |dag| {
+            let contents: Vec<CommitContent> = dag
+                .linearize()
+                .unwrap()
+                .into_iter()
+                .filter(|p| p.wire.event_type == COMMIT_TYPE)
+                .map(|p| serde_json::from_str(p.wire.content.get()).unwrap())
+                .collect();
+            let commit =
+                contents.iter().rfind(|c| !c.resolves.is_empty()).or(contents.last()).unwrap();
+            commit.base.clone().into_inner()
+        })
+        .await
 }
 
 /// An invited device joins the group from its Welcome, even if the Welcome
@@ -337,6 +361,22 @@ pub(crate) fn hold(
         .unwrap_or_default()
 }
 
+/// Queue `held` for `recipient` again, ahead of whatever is queued now.
+pub(crate) fn release(
+    queue: &Arc<Mutex<PendingToDeviceMessages>>,
+    recipient: &Client,
+    mut held: Vec<Raw<AnyToDeviceEvent>>,
+) {
+    let mut queue = queue.lock().unwrap();
+    let queued = queue
+        .entry(recipient.user_id().unwrap().to_owned())
+        .or_default()
+        .entry(recipient.device_id().unwrap().to_owned())
+        .or_default();
+    held.append(queued);
+    *queued = held;
+}
+
 /// Each message is one MLS message to the other member, with no key shares.
 /// A kicked member's device is removed from the group, after which it can
 /// neither send to the room nor be sent to.
@@ -458,6 +498,95 @@ async fn test_messages_of_a_future_epoch_wait_for_the_commit() {
     assert_eq!(bobs_group(&bob, &room_id).await, Some(2));
     assert_eq!(timeline_bodies(&bob, &room_id).await, ["hello"]);
     drop(traffic);
+}
+
+/// Two commits on the same epoch fork the group. Both members read both
+/// branches, the author of the lowest extremity resolves the fork onto the
+/// branch the arbiter ruled canonical, and traffic continues in one epoch.
+#[async_test]
+async fn test_concurrent_commits_fork_and_the_lowest_extremity_resolves() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+    let bob_room = bob.get_room(&room_id).unwrap();
+    let extremities =
+        async |client: &Client| client.photon().extremities_for_testing(&room_id).await;
+    assert_eq!(extremities(&alice).await, extremities(&bob).await);
+
+    // Both rotate their leaf on epoch 1 before seeing the other's commit;
+    // bob cannot reach the arbiter, so his goes out unruled and forks
+    // alice's (with the arbiter reachable it would have been dropped).
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    alice_room.send(RoomMessageEventContent::text_plain("from alice's branch")).await.unwrap();
+    drop(traffic);
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    arbiter.cut.lock().unwrap().push(bob.user_id().unwrap().to_owned());
+    bob.photon().rotate_leaf(&room_id).await.unwrap();
+    arbiter.cut.lock().unwrap().clear();
+    bob_room.send(RoomMessageEventContent::text_plain("from bob's branch")).await.unwrap();
+    drop(traffic);
+    let (e2a, e2b) = (extremities(&alice).await, extremities(&bob).await);
+    assert_ne!(e2a, e2b);
+
+    // The author of the lowest extremity resolves the fork as soon as it
+    // sees it, on a task of its own, so capture both clients' traffic
+    // from here on.
+    let traffic = server
+        .capture_put_to_device_traffic_from(
+            &[alice.user_id().unwrap(), bob.user_id().unwrap()],
+            queue.clone(),
+        )
+        .await;
+
+    // Bob applies alice's commit on epoch 1 as a sibling branch and reads
+    // her message from it.
+    assert_eq!(relay(&server, &queue, &bob).await, 2);
+    assert_eq!(extremities(&bob).await, [e2b[0].clone(), e2a[0].clone()]);
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(2));
+    assert_eq!(timeline_bodies(&bob, &room_id).await, ["from alice's branch", "from bob's branch"]);
+
+    // Alice does the same (and may get bob's resolution with it).
+    assert!(relay(&server, &queue, &alice).await >= 2);
+    assert_eq!(
+        timeline_bodies(&alice, &room_id).await,
+        ["from alice's branch", "from bob's branch"]
+    );
+
+    // The resolver resolves (a no-op if its task already did); the other
+    // does nothing.
+    let (resolver, other) = if e2a[0] < e2b[0] { (&alice, &bob) } else { (&bob, &alice) };
+    resolver.photon().reconcile(&room_id).await.unwrap();
+    drop(traffic);
+    let e3 = extremities(resolver).await;
+    assert_eq!(e3.len(), 1);
+    assert!(e3 != e2a && e3 != e2b);
+
+    // The other follows: the resolution, built on alice's branch (the one
+    // the ruling her commit carried names), carrying the ruling on itself
+    // (bob's add, alice's rotation, then the resolution and bob's rotation
+    // as alice reported it when it reached her unruled, in whichever order
+    // those two were reported); one extremity, and traffic flows on it.
+    relay(&server, &queue, other).await;
+    assert_eq!(extremities(other).await, e3);
+    for client in [resolver, other] {
+        let ruling = client.photon().ruling_for_testing(&room_id).await;
+        assert!(ruling.as_ref().is_some_and(|(index, _)| *index >= 2), "{ruling:?}");
+    }
+    assert_eq!(resolution_base(resolver, &room_id).await, e2a[0]);
+    assert_eq!(group(&alice, &room_id).await.0, 3);
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(3));
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    bob_room.send(RoomMessageEventContent::text_plain("merged")).await.unwrap();
+    drop(traffic);
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    assert_eq!(timeline_bodies(&alice, &room_id).await.last().unwrap(), "merged");
+    for client in [&alice, &bob] {
+        client.photon().reconcile(&room_id).await.unwrap();
+        assert_eq!(extremities(client).await, e3, "nothing left to resolve");
+    }
 }
 
 /// A commit that adds a device of a user who is neither invited nor joined
@@ -669,6 +798,60 @@ async fn test_a_refused_branch_two_deep_is_resolved_and_readable() {
     drop(traffic);
     assert_eq!(relay(&server, &queue, &alice).await, 1);
     assert_eq!(group(&alice, &room_id).await.0, 3);
+}
+
+/// A member cut off from the arbiter commits anyway and forks the group.
+/// Once the arbiter is reachable again the fork is resolved onto the branch
+/// the arbiter ruled canonical, and traffic continues.
+#[async_test]
+async fn test_a_fork_from_a_netsplit_is_resolved_on_the_canonical_branch() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let cut = arbiter.cut;
+    let bob_room = bob.get_room(&room_id).unwrap();
+    let extremities =
+        async |client: &Client| client.photon().extremities_for_testing(&room_id).await;
+
+    // Bob cannot reach the arbiter: he commits anyway, concurrently with
+    // alice, whose commit the arbiter accepted.
+    cut.lock().unwrap().push(bob.user_id().unwrap().to_owned());
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    drop(traffic);
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    bob.photon().rotate_leaf(&room_id).await.unwrap();
+    drop(traffic);
+    let (e2a, e2b) = (extremities(&alice).await, extremities(&bob).await);
+    assert_ne!(e2a, e2b);
+    // The author of the lowest extremity will resolve, possibly as soon as
+    // it sees the fork: capture its traffic from here.
+    let (resolver, other) = if e2a[0] < e2b[0] { (&alice, &bob) } else { (&bob, &alice) };
+    let traffic =
+        server.capture_put_to_device_traffic(resolver.user_id().unwrap(), queue.clone()).await;
+    assert_eq!(relay(&server, &queue, &bob).await, 1);
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+
+    // The netsplit heals and the resolver resolves. Alice's branch is the
+    // arbiter's head: a resolution built on bob's is rejected and redone on
+    // alice's, unless bob resolved while cut off, in which case the arbiter
+    // learns of it when it is next asked.
+    cut.lock().unwrap().clear();
+    resolver.photon().reconcile(&room_id).await.unwrap();
+    drop(traffic);
+    let e3 = extremities(resolver).await;
+    assert_eq!(e3.len(), 1);
+    assert!(relay(&server, &queue, other).await >= 1);
+    other.photon().reconcile(&room_id).await.unwrap();
+    assert_eq!(extremities(other).await, e3);
+    assert_eq!(group(&alice, &room_id).await.0, 3);
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(3));
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    bob_room.send(RoomMessageEventContent::text_plain("healed")).await.unwrap();
+    drop(traffic);
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    assert_eq!(timeline_bodies(&alice, &room_id).await.last().unwrap(), "healed");
 }
 
 /// As in a plain photon room, an event whose parents were lost is held back
