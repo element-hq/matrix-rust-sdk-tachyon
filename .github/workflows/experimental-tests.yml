@@ -1,7 +1,7 @@
 name: Experimental tests
 
-# Test-only CI for the experimental photon feature. Runs the Rust
-# test suite on the crates that feature touches and nothing else - no
+# Test-only CI for the experimental photon and fermion features. Runs the Rust
+# test suite on the crates those features touch and nothing else - no
 # benchmarks, bindings generation, publishing or other deploy steps.
 #
 # `contents: read` is required so the default GITHUB_TOKEN can check out this
@@ -62,3 +62,8 @@ jobs:
             --features matrix-sdk/e2e-encryption,matrix-sdk/sqlite,matrix-sdk/testing,matrix-sdk/experimental-photon \
             --no-fail-fast \
             -E 'not (test(test_open_test_vector))'
+          cargo nextest run \
+            -p matrix-sdk \
+            --features matrix-sdk/sqlite,matrix-sdk/testing,matrix-sdk/experimental-fermion \
+            --no-fail-fast \
+            -E 'test(photon) | test(fermion)'

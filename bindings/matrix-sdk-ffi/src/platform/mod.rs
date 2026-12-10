@@ -690,6 +690,8 @@ pub fn init_platform(
     #[cfg(all(feature = "js", target_family = "wasm"))]
     {
         console_error_panic_hook::set_once();
+        // OpenMLS logs through `log`; forward it to the console too.
+        let _ = tracing_log::LogTracer::init();
     }
     #[cfg(not(target_family = "wasm"))]
     {

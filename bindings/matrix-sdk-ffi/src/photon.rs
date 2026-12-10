@@ -18,6 +18,10 @@ impl Client {
         if require_cross_signed_devices {
             self.inner.encryption().bootstrap_cross_signing_if_needed(None).await?;
         }
+        // Fermion: publish MLS KeyPackages, so this device can be added to
+        // rooms' MLS groups.
+        #[cfg(feature = "experimental-fermion")]
+        self.inner.photon().top_up_key_packages().await.map_err(matrix_sdk::Error::from)?;
         Ok(())
     }
 
@@ -48,5 +52,23 @@ impl Client {
         let export =
             self.inner.photon().export_room(&room_id).await.map_err(matrix_sdk::Error::from)?;
         Ok(export.to_string())
+    }
+
+    /// Debugging: a photon room's MLS group as this device holds it (epoch,
+    /// held DMLS epochs, ratchet tree leaves), as JSON; `None` without a
+    /// group. Always `None` in a build without fermion.
+    pub async fn photon_export_mls(&self, room_id: String) -> Result<Option<String>, ClientError> {
+        let room_id = ruma::RoomId::parse(room_id)?;
+        #[cfg(feature = "experimental-fermion")]
+        {
+            let export =
+                self.inner.photon().export_mls(&room_id).await.map_err(matrix_sdk::Error::from)?;
+            Ok(export.map(|e| e.to_string()))
+        }
+        #[cfg(not(feature = "experimental-fermion"))]
+        {
+            let _ = room_id;
+            Ok(None)
+        }
     }
 }
