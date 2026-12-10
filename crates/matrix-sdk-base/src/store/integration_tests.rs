@@ -1140,8 +1140,10 @@ impl StateStoreIntegrationTests for DynStateStore {
         let members = self.get_user_ids(room_id, RoomMemberships::empty()).await?;
         assert_eq!(members, vec![user_id.to_owned()]);
 
+        let other = user_id!("@other:localhost");
         let mut changes = StateChanges::default();
         changes.add_stripped_member(room_id, user_id, custom_stripped_membership_event(user_id));
+        changes.add_stripped_member(room_id, other, custom_stripped_membership_event(other));
         changes.add_room(RoomInfo::new(room_id, RoomState::Invited));
         self.save_changes(&changes).await?;
 
@@ -1149,8 +1151,32 @@ impl StateStoreIntegrationTests for DynStateStore {
         assert!(matches!(member_event, MemberEvent::Stripped(_)));
         assert_eq!(self.get_room_infos(&RoomLoadSettings::default()).await?.len(), 1);
 
-        let members = self.get_user_ids(room_id, RoomMemberships::empty()).await?;
-        assert_eq!(members, vec![user_id.to_owned()]);
+        let mut members = self.get_user_ids(room_id, RoomMemberships::empty()).await?;
+        members.sort();
+        let mut expected = vec![user_id.to_owned(), other.to_owned()];
+        expected.sort();
+        assert_eq!(members, expected);
+
+        // Joining replaces the stripped state.
+        let mut changes = StateChanges::default();
+        changes
+            .state
+            .entry(room_id.to_owned())
+            .or_default()
+            .entry(StateEventType::RoomMember)
+            .or_default()
+            .insert(user_id.into(), membership_event().cast());
+        changes.add_room(RoomInfo::new(room_id, RoomState::Joined));
+        self.save_changes(&changes).await?;
+
+        let member_event = self.get_member_event(room_id, user_id).await?.unwrap().deserialize()?;
+        assert!(matches!(member_event, MemberEvent::Sync(_)));
+        // Stripped state the join didn't overwrite is gone too.
+        let other_event = self.get_member_event(room_id, other).await?;
+        assert!(
+            other_event.is_none_or(|e| matches!(e.deserialize(), Ok(MemberEvent::Sync(_)))),
+            "stale stripped state survived joining"
+        );
 
         Ok(())
     }
