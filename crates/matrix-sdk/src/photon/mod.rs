@@ -18,6 +18,7 @@ pub mod identity;
 pub mod inject;
 pub mod lifecycle;
 pub mod neutrino;
+pub mod repair;
 mod store;
 mod time;
 pub mod transport;
@@ -56,8 +57,9 @@ use self::{
     event::{Pdu, PduError, PduWire},
     inject::RoomUpdate,
     transport::{
-        DEVICES_FIELD, PhotonEncryptedContent, PhotonEventContent, PhotonInviteContent, Recipient,
-        SHARED_TO_DEVICE_FEATURE, device_list_hash, recipient_set_hash, shared_to_device,
+        DEVICES_FIELD, PhotonEncryptedContent, PhotonEventContent, PhotonInviteContent,
+        PhotonSyncContent, Recipient, SHARED_TO_DEVICE_FEATURE, device_list_hash,
+        recipient_set_hash, shared_to_device,
     },
 };
 use crate::{
@@ -115,6 +117,14 @@ impl Eligible {
     }
 }
 
+/// An outstanding `get_missing`.
+struct Asking {
+    /// When it was sent, or when its latest chunk of answer arrived.
+    at: ruma::time::Instant,
+    /// Ids we'd have asked for meanwhile, to ask for once it's answered.
+    deferred: HashSet<OwnedEventId>,
+}
+
 /// Per-client photon state, hung off `ClientInner`.
 #[derive(Default)]
 pub(crate) struct PhotonState {
@@ -126,7 +136,10 @@ pub(crate) struct PhotonState {
     /// The device each parked event came from, which holds its ancestry and
     /// so is the one to ask for its missing parents.
     parked_from: Mutex<HashMap<OwnedEventId, OwnedDeviceId>>,
-    handler: OnceLock<[EventHandlerHandle; 2]>,
+    handler: OnceLock<[EventHandlerHandle; 3]>,
+    /// Event ids we asked a peer for, and which device we asked: we may
+    /// accept them from any answer until they arrive.
+    wanted: Mutex<HashMap<OwnedRoomId, HashMap<OwnedEventId, OwnedDeviceId>>>,
     /// Event ids a peer was asked for and answered without, per room:
     /// nobody has supplied them, so events waiting on them may be accepted
     /// over the gap. Still accepted from any answer that brings them.
@@ -136,6 +149,12 @@ pub(crate) struct PhotonState {
     /// a peer takes every ancestor of what we hold as held too.
     // Shortcut: in memory; a restart forgets them until rediscovered.
     holes: Mutex<HashMap<OwnedRoomId, HashSet<OwnedEventId>>>,
+    /// Outstanding `get_missing`s, one per room and peer at a time, as
+    /// answers can queue for a minute behind the peer's backlog and every
+    /// overlapping request refetches the same gap.
+    asking: Mutex<HashMap<(OwnedRoomId, OwnedDeviceId), Asking>>,
+    /// Rooms we asked a peer for with `get_room`.
+    asked_rooms: Mutex<HashSet<OwnedRoomId>>,
     /// Users whose device lists we have queried; later changes reach us via
     /// the device-list hash their messages carry.
     queried: Mutex<HashSet<OwnedUserId>>,
@@ -164,6 +183,12 @@ pub(crate) struct PhotonState {
     eligible_gen: AtomicU64,
     /// Whether the task that invalidates `eligible` is running.
     watching_devices: AtomicBool,
+    /// How long an unanswered `get_missing` keeps other peers from being
+    /// asked (see [`repair`]).
+    ask_patience_ms: AtomicU64,
+    /// How long an unanswered `get_missing` holds off asking the same peer
+    /// again (see [`repair`]).
+    ask_timeout_ms: AtomicU64,
     /// How many timeline events [`Photon::show`] has injected, ever.
     #[cfg(any(test, feature = "testing"))]
     shown_timeline: AtomicU64,
@@ -171,7 +196,12 @@ pub(crate) struct PhotonState {
 
 impl PhotonState {
     pub(crate) fn new() -> Self {
-        Self { require_cross_signed: AtomicBool::new(true), ..Default::default() }
+        Self {
+            require_cross_signed: AtomicBool::new(true),
+            ask_patience_ms: AtomicU64::new(repair::ASK_PATIENCE_MS),
+            ask_timeout_ms: AtomicU64::new(repair::ASK_TIMEOUT_MS),
+            ..Default::default()
+        }
     }
 }
 
@@ -275,15 +305,63 @@ impl Client {
                         .await;
                 },
             );
-            [events, invites]
+            let sync = self.add_event_handler(
+                |event: ToDeviceEvent<PhotonSyncContent>,
+                 info: Option<EncryptionInfo>,
+                 raw: RawEvent,
+                 client: Client| async move {
+                    let photon = client.photon();
+                    handled(&client, "sync", photon.receive_sync(event, info, claim(&raw))).await;
+                },
+            );
+            [events, invites, sync]
         });
         photon
+    }
+}
+
+/// Who a control message came from, and where an answer to it goes.
+#[derive(Clone, Debug)]
+pub(crate) enum Peer {
+    /// A device, reached by Olm.
+    Device(Device),
+}
+
+impl Peer {
+    pub(crate) fn user_id(&self) -> &UserId {
+        match self {
+            Self::Device(device) => device.user_id(),
+        }
+    }
+
+    pub(crate) fn device_id(&self) -> &DeviceId {
+        match self {
+            Self::Device(device) => device.device_id(),
+        }
+    }
+}
+
+impl From<Device> for Peer {
+    fn from(device: Device) -> Self {
+        Self::Device(device)
     }
 }
 
 impl Photon {
     fn state(&self) -> &PhotonState {
         &self.client.inner.photon
+    }
+
+    /// How long an unanswered `get_missing` keeps other peers from being
+    /// asked (default 30 s); 0 asks any peer whose heads show it ahead.
+    pub fn set_ask_patience_ms(&self, ms: u64) {
+        self.state().ask_patience_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// How long an unanswered `get_missing` holds off asking the same peer
+    /// again (default 90 s).
+    pub fn set_ask_timeout_ms(&self, ms: u64) {
+        self.state().ask_timeout_ms.store(ms, Ordering::Relaxed);
     }
 
     /// Test access: how many timeline events `show` has injected, ever.
@@ -931,7 +1009,13 @@ impl Photon {
         if pdu.room_id() != room_id {
             return Ok(Ingested::Dropped("PDU room != Megolm session room".into()));
         }
+        let device = self.sender_device(&decrypted.encryption_info).await.map(Peer::from);
         if self.with_dag(&room_id, |_| Ok(())).await?.is_none() {
+            // A room we hold no DAG for: likely our account is in it but this
+            // device is new. Keep the event and ask the sender for the room.
+            if let Some(device) = device {
+                self.request_room(&room_id, &device).await?;
+            }
             // An event sent by a member key is instead checked by its
             // signature once the room is here.
             if !identity::is_member_key(&pdu.wire.sender) && pdu.wire.sender != sender {
@@ -940,7 +1024,15 @@ impl Photon {
             self.park(&room_id, [pdu]).await;
             return Ok(Ingested::Parked);
         }
-        self.ingest(&sender, pdu).await
+        let event_id = pdu.event_id.clone();
+        let outcome = self.ingest(&sender, pdu).await?;
+        if outcome == Ingested::Parked
+            && let Some(device) = device
+        {
+            self.state().parked_from.lock().await.insert(event_id, device.device_id().to_owned());
+            self.request_parents(&room_id, &device).await?;
+        }
+        Ok(outcome)
     }
 
     /// Park events until their parents (or their room) arrive, within
