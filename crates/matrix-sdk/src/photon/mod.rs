@@ -20,40 +20,81 @@ pub mod lifecycle;
 pub mod neutrino;
 mod store;
 mod time;
+pub mod transport;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ops::Deref as _,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
+use matrix_sdk_base::crypto::CollectStrategy;
+use matrix_sdk_common::executor::spawn;
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedUserId, RoomId, TransactionId,
-    events::AnySyncStateEvent, serde::Raw,
+    MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedUserId, RoomId, TransactionId, UserId,
+    events::{AnySyncStateEvent, StaticEventContent as _},
+    serde::Raw,
+    to_device::DeviceIdOrAllDevices,
 };
 use tokio::sync::Mutex;
-use tracing::info;
+use tracing::{debug, info};
 
 use self::{
     dag::{DagError, RoomDag, StateMap, Verdict},
     event::{Pdu, PduError, PduWire},
     inject::RoomUpdate,
+    transport::{
+        DEVICES_FIELD, PhotonEncryptedContent, PhotonEventContent, Recipient,
+        SHARED_TO_DEVICE_FEATURE, device_list_hash, recipient_set_hash, shared_to_device,
+    },
 };
-use crate::Client;
+use crate::{Client, encryption::identities::Device};
+
+/// A user's devices photon talks to, and their [`device_list_hash`].
+struct Eligible {
+    /// The crypto crate's devices, not [`Device`]: that one holds the
+    /// client, which holds this cache, and the reference cycle would keep
+    /// the client from ever being freed.
+    devices: Vec<matrix_sdk_base::crypto::Device>,
+    hash: String,
+    /// Whether these needed cross-signing.
+    required: bool,
+}
+
+impl Eligible {
+    fn devices<'a>(&'a self, client: &'a Client) -> impl Iterator<Item = Device> + 'a {
+        self.devices.iter().map(|inner| Device { inner: inner.clone(), client: client.clone() })
+    }
+}
 
 /// Per-client photon state, hung off `ClientInner`.
 #[derive(Default)]
 pub(crate) struct PhotonState {
     /// Loaded room DAG working sets.
     dags: Mutex<HashMap<OwnedRoomId, RoomDag>>,
+    /// Users whose device lists we have queried; later changes reach us via
+    /// the device-list hash their messages carry.
+    queried: Mutex<HashSet<OwnedUserId>>,
+    /// The recipient set we last sent each room's events to, as a base for
+    /// the next delta when the server supports shared to-device content.
+    sent_sets: Mutex<HashMap<OwnedRoomId, BTreeSet<Recipient>>>,
     /// The resolved state we last injected for each room, so injections carry
     /// only what resolution changed.
     shown: Mutex<HashMap<OwnedRoomId, Arc<StateMap>>>,
     /// Only talk to devices cross-signed by their owner (and require our own
     /// cross-signing). Off in tests.
     require_cross_signed: AtomicBool,
+    /// Each user's eligible devices, cached because verifying their
+    /// cross-signing for every message is expensive. A user's entry is
+    /// dropped whenever a key query returns them.
+    eligible: Mutex<HashMap<OwnedUserId, Arc<Eligible>>>,
+    /// Bumped on every invalidation, so a lookup racing one isn't cached.
+    eligible_gen: AtomicU64,
+    /// Whether the task that invalidates `eligible` is running.
+    watching_devices: AtomicBool,
 }
 
 impl PhotonState {
@@ -139,6 +180,313 @@ impl Photon {
         mut f: impl FnMut(&mut RoomDag) -> R,
     ) -> R {
         self.with_dag(room_id, |dag| Ok(f(dag))).await.unwrap().expect("room exists")
+    }
+
+    fn strategy(&self) -> CollectStrategy {
+        if self.require_cross_signed() {
+            CollectStrategy::IdentityBasedStrategy
+        } else {
+            CollectStrategy::AllDevices
+        }
+    }
+
+    /// Fetch `users`' keys from their homeservers, and if `track` also
+    /// subscribe to changes to them.
+    pub(crate) async fn query_keys(&self, users: &[OwnedUserId], track: bool) -> Result<()> {
+        let encryption = self.client.encryption();
+        if track {
+            return Ok(encryption.track_and_query_users(users).await?);
+        }
+        for user in users {
+            encryption.request_user_identity(user).await?;
+        }
+        Ok(())
+    }
+
+    /// The eligible devices of `users`, after refreshing their device lists.
+    pub(crate) async fn devices(&self, users: &[OwnedUserId]) -> Result<Vec<Device>> {
+        let own_device = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
+        // No server room is shared, so the server never reports these users'
+        // device-list changes: query each once, then rely on the hash of
+        // their own devices that every message of theirs carries
+        // (`check_devices`). Inbound traffic from a device we don't know
+        // triggers its own query (`signed_after_query`).
+        let fresh: Vec<OwnedUserId> = {
+            let queried = self.state().queried.lock().await;
+            users.iter().filter(|u| !queried.contains(*u)).cloned().collect()
+        };
+        if !fresh.is_empty() {
+            self.query_keys(&fresh, true).await?;
+            self.state().queried.lock().await.extend(fresh);
+        }
+        let mut devices = Vec::new();
+        for user in users {
+            let eligible = self.eligible(user).await?;
+            devices.extend(eligible.devices(&self.client).filter(|d| d.device_id() != own_device));
+        }
+        Ok(devices)
+    }
+
+    /// [`device_list_hash`] of `user`'s eligible devices as we know them.
+    async fn devices_hash(&self, user: &UserId) -> Result<String> {
+        Ok(self.eligible(user).await?.hash.clone())
+    }
+
+    /// `user`'s devices we talk to: not dehydrated, and cross-signed by their
+    /// owner if we require that.
+    async fn eligible(&self, user: &UserId) -> Result<Arc<Eligible>> {
+        self.watch_devices().await;
+        let require = self.require_cross_signed();
+        if let Some(eligible) = self.state().eligible.lock().await.get(user)
+            && eligible.required == require
+        {
+            return Ok(eligible.clone());
+        }
+        let generation = self.state().eligible_gen.load(Ordering::SeqCst);
+        let devices: Vec<Device> = self
+            .client
+            .encryption()
+            .get_user_devices(user)
+            .await?
+            .devices()
+            .filter(|d| !d.is_dehydrated() && (!require || d.is_cross_signed_by_owner()))
+            .collect();
+        let keys: Vec<_> = devices
+            .iter()
+            .filter_map(|d| Some((d.device_id().to_owned(), d.ed25519_key()?.to_base64())))
+            .collect();
+        let hash = device_list_hash(keys.iter().map(|(id, key)| (id.as_str(), key.clone())));
+        let devices = devices.into_iter().map(|d| d.inner).collect();
+        let eligible = Arc::new(Eligible { devices, hash, required: require });
+        let mut cache = self.state().eligible.lock().await;
+        if self.state().eligible_gen.load(Ordering::SeqCst) == generation {
+            cache.insert(user.to_owned(), eligible.clone());
+        }
+        Ok(eligible)
+    }
+
+    /// Drop users' cached devices whenever a key query returns them (new,
+    /// changed or deleted devices; any identity, changed or not).
+    async fn watch_devices(&self) {
+        if self.state().watching_devices.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let olm = self.client.olm_machine().await;
+        let Some(olm) = olm.as_ref() else {
+            self.state().watching_devices.store(false, Ordering::SeqCst);
+            return;
+        };
+        let mut changes = olm.store().identities_stream_raw();
+        // Weak, so the task doesn't keep the client alive.
+        let client = self.client.downgrade();
+        spawn(async move {
+            use futures_util::StreamExt as _;
+            while let Some((identities, devices)) = changes.next().await {
+                let Some(client) = client.get() else { return };
+                let users: HashSet<OwnedUserId> = identities
+                    .new
+                    .iter()
+                    .chain(&identities.changed)
+                    .chain(&identities.unchanged)
+                    .map(|i| i.user_id().to_owned())
+                    .chain(
+                        devices
+                            .new
+                            .iter()
+                            .chain(&devices.changed)
+                            .chain(&devices.deleted)
+                            .map(|d| d.user_id().to_owned()),
+                    )
+                    .collect();
+                let state = &client.inner.photon;
+                state.eligible_gen.fetch_add(1, Ordering::SeqCst);
+                let mut eligible = state.eligible.lock().await;
+                for user in users {
+                    eligible.remove(&user);
+                }
+            }
+        });
+    }
+
+    /// Add the hash of our own devices to an outbound payload. The server
+    /// always reports our own device-list changes, so this is fresh.
+    async fn stamp<T>(&self, content: Raw<T>) -> Result<Raw<T>> {
+        let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
+        let mut object: serde_json::Map<String, serde_json::Value> =
+            content.deserialize_as_unchecked().map_err(crate::Error::from)?;
+        object.insert(DEVICES_FIELD.to_owned(), self.devices_hash(&me).await?.into());
+        Ok(Raw::new(&object).map_err(crate::Error::from)?.cast_unchecked())
+    }
+
+    /// Encrypt a PDU once and send the same ciphertext to every eligible
+    /// device of `users`. This is Megolm: our room key is shared with them
+    /// first, and the crypto crate rotates it when a device it was shared
+    /// with is no longer among them.
+    pub(crate) async fn fan_out(&self, users: &[OwnedUserId], pdu: &Pdu) -> Result<()> {
+        let plaintext = Raw::new(&PhotonEventContent { event: pdu.wire.clone() })
+            .map_err(crate::Error::from)?
+            .cast_unchecked();
+        self.fan_out_payload(users, &pdu.room_id(), PhotonEventContent::TYPE, plaintext).await
+    }
+
+    /// [`Self::fan_out`] for any plaintext payload of the room.
+    pub(crate) async fn fan_out_payload(
+        &self,
+        users: &[OwnedUserId],
+        room_id: &RoomId,
+        event_type: &str,
+        plaintext: Raw<ruma::events::AnyMessageLikeEventContent>,
+    ) -> Result<()> {
+        let plaintext = self.stamp(plaintext).await?;
+        self.fan_out_megolm(users, room_id, event_type, plaintext).await
+    }
+
+    /// Megolm-encrypt and send, sharing our room key first.
+    async fn fan_out_megolm(
+        &self,
+        users: &[OwnedUserId],
+        room_id: &RoomId,
+        event_type: &str,
+        plaintext: Raw<ruma::events::AnyMessageLikeEventContent>,
+    ) -> Result<()> {
+        let devices = self.devices(users).await?;
+        let room_id = room_id.to_owned();
+        if devices.is_empty() {
+            // Nobody to send to; still drop the key so whoever left doesn't
+            // get it back when the next member arrives.
+            if let Some(olm) = self.client.olm_machine().await.as_ref() {
+                olm.discard_room_key(&room_id).await.map_err(crate::Error::from)?;
+            }
+            return Ok(());
+        }
+        self.client.claim_one_time_keys(users.iter().map(|u| u.deref())).await?;
+        let settings = matrix_sdk_base::crypto::EncryptionSettings {
+            sharing_strategy: self.strategy(),
+            ..Default::default()
+        };
+        // Shortcut: not deduplicated against concurrent sends to the same
+        // room; wrap in `group_session_deduplicated_handler` if they race.
+        let (requests, ciphertext, devices) = {
+            let olm = self.client.olm_machine().await;
+            let olm = olm.as_ref().ok_or(crate::Error::NoOlmMachine)?;
+            let requests = olm
+                .share_room_key(&room_id, users.iter().map(|u| u.deref()), settings)
+                .await
+                .map_err(crate::Error::from)?;
+            // The key may not have gone to every device we know (the sharing
+            // strategy, a pending key query); sending them the ciphertext
+            // anyway loses the event for them for good.
+            let session = olm
+                .store()
+                .get_outbound_group_session(&room_id)
+                .await
+                .map_err(crate::Error::from)?;
+            let (keyed, unkeyed): (Vec<_>, Vec<_>) = devices
+                .into_iter()
+                .partition(|d| session.as_ref().is_some_and(|s| s.is_shared_with(d)));
+            if !unkeyed.is_empty() {
+                let unkeyed: Vec<_> = unkeyed.iter().map(|d| d.device_id().to_owned()).collect();
+                debug!(?unkeyed, "photon: not sending to devices without the room key");
+            }
+            let encrypted = olm
+                .encrypt_room_event_raw(&room_id, event_type, &plaintext)
+                .await
+                .map_err(crate::Error::from)?;
+            (requests, encrypted.content, keyed)
+        };
+        for request in requests {
+            let response =
+                self.client.send_to_device(&request).await.map_err(crate::Error::from)?;
+            self.client
+                .mark_request_as_sent(&request.txn_id, &response)
+                .await
+                .map_err(crate::Error::from)?;
+        }
+
+        let content = PhotonEncryptedContent {
+            room_id: room_id.clone(),
+            ciphertext: ciphertext.cast_unchecked(),
+        };
+        let content: Raw<serde_json::Value> =
+            Raw::new(&content).map_err(crate::Error::from)?.cast_unchecked();
+        if self.shared_to_device().await {
+            let set = devices
+                .iter()
+                .map(|d| (d.user_id().to_owned(), d.device_id().to_owned()))
+                .collect();
+            return self.send_shared(&room_id, set, PhotonEncryptedContent::TYPE, content).await;
+        }
+
+        let content: Raw<ruma::events::AnyToDeviceEventContent> = content.cast_unchecked();
+        let mut messages = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for device in &devices {
+            messages.entry(device.user_id().to_owned()).or_default().insert(
+                DeviceIdOrAllDevices::DeviceId(device.device_id().to_owned()),
+                content.clone(),
+            );
+        }
+        let request = ruma::api::client::to_device::send_event_to_device::v3::Request::new_raw(
+            PhotonEncryptedContent::TYPE.into(),
+            TransactionId::new(),
+            messages,
+        );
+        self.client.send(request).await.map_err(crate::Error::from)?;
+        Ok(())
+    }
+
+    /// Whether the server takes shared to-device content.
+    async fn shared_to_device(&self) -> bool {
+        self.client
+            .unstable_features()
+            .await
+            .is_ok_and(|features| features.contains(&SHARED_TO_DEVICE_FEATURE.into()))
+    }
+
+    /// Send `content` once to `set`, as a delta against the set we last sent
+    /// this room's events to, falling back to the full list if the server
+    /// no longer has that one.
+    async fn send_shared(
+        &self,
+        room_id: &RoomId,
+        set: BTreeSet<Recipient>,
+        event_type: &str,
+        content: Raw<serde_json::Value>,
+    ) -> Result<()> {
+        let full = shared_to_device::Recipients {
+            add: set.iter().cloned().collect(),
+            ..Default::default()
+        };
+        let previous = self.state().sent_sets.lock().await.get(room_id).cloned();
+        let mut recipients = match &previous {
+            Some(previous) => shared_to_device::Recipients {
+                base: Some(recipient_set_hash(previous)),
+                add: set.difference(previous).cloned().collect(),
+                remove: previous.difference(&set).cloned().collect(),
+            },
+            None => full.clone(),
+        };
+        loop {
+            let had_base = recipients.base.is_some();
+            let request = shared_to_device::Request {
+                event_type: event_type.to_owned(),
+                txn_id: TransactionId::new(),
+                body: shared_to_device::RequestBody { content: content.clone(), recipients },
+            };
+            match self.client.send(request).await {
+                Ok(_) => break,
+                // Shortcut: any 400 on a delta is taken as an evicted base.
+                Err(error)
+                    if had_base
+                        && error.as_client_api_error().is_some_and(|e| e.status_code == 400) =>
+                {
+                    debug!("photon: recipient set evicted, resending the full list");
+                    recipients = full.clone();
+                }
+                Err(error) => return Err(crate::Error::from(error).into()),
+            }
+        }
+        self.state().sent_sets.lock().await.insert(room_id.to_owned(), set);
+        Ok(())
     }
 
     /// Hand an update to the base store with member ids aliased to
