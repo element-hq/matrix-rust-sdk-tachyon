@@ -1,0 +1,245 @@
+# Hadron threat model
+
+Who hadron defends against, what each of them can and cannot do, and
+what is knowingly left undefended. It covers the whole stack that a
+hadron room runs on: photon (the room on the client), fermion and boson
+(the MLS group, forks, the arbiter), member keys, hadron (external-commit
+joins, saved rooms) and the shared leaf.
+
+`DESIGN.md` says what the model is. `INVARIANTS.md` states each guarantee
+and the test that checks it; the ids below (T1, S7 and so on) are its.
+`KNOWN_ISSUES.md` lists what is open. `docs/boson/DESIGN.md` §4 has the
+arbiter's threat model in more detail. Where this file and
+`INVARIANTS.md` disagree about whether something holds, `INVARIANTS.md`
+is the one to trust.
+
+Status words: **holds** (enforced, see the invariant), **accepted**
+(known, decided not to defend), **open** (wanted, not built; do not
+rely on it), **reasoned** (follows from the design, no test shows it).
+
+## 1. What is protected
+
+| Asset | Meaning |
+|---|---|
+| Content | Messages, state events, membership, room names, ephemeral traffic. |
+| Authorship | An event is its sender's and nobody else's; a user's actions are bounded by their power level. |
+| Membership | Who can read: exactly the devices of users the room's state says are joined or invited. |
+| A user's identity in a room | Who may act as the user there: their leaf, and what may replace it. |
+| History | Past traffic, after a key is lost or a member leaves. |
+| Metadata | Which room, who is in it, who talks when. |
+| Availability | The room keeps working, across netsplits of days. |
+
+## 2. What is trusted, and for what
+
+| Party | Trusted for | Not trusted for |
+|---|---|---|
+| A member's device | The content it can read; speaking as its own user. | Anything of another user. |
+| The user's cross-signing master key | Being the user: it is the member id, and the root every leaf and signing key chains to. | n/a (it is the root) |
+| The recovery key (secret storage) | Being the user after everything else is lost: it holds the succession key and the cross-signing keys. | n/a |
+| The user's own homeserver | Liveness: login, to-device delivery, device lists, account data, one-time keys. That a session it logged out stays logged out: it witnesses a leaf's move only for one that is logged in (S15). | Content, ordering, membership, other users' devices, which saved copy is newest (R8). |
+| The arbiter (optional) | The order of concurrent commits, with fraud detectable. | Content, membership, validity of anything. |
+| Other homeservers, the network | Nothing. | |
+| The MLS library, the SDK, the device's OS and storage | Correctness. | Out of scope (§6). |
+
+Users verify each other out of band, as in any Matrix E2EE room. An
+unverified user is whoever their homeserver says they are, at first
+contact (G6, E7 below).
+
+## 3. Adversaries
+
+### 3.1 The network, a stranger, another homeserver
+
+| Can | Cannot | Status |
+|---|---|---|
+| See ciphertext sizes and timing where it sits on the path. | Read, forge or get a leaf taken (no wanted device, G2). | holds |
+| Ask the arbiter for a receipt for a commit, real or made up. | Have any member build on it. | holds |
+| Send malformed or oversized input to a member it can address. | Crash or wedge a room by one malformed event. | holds for the cases known (a malformed member event is skipped); **open**: some queues are bounded only indirectly, file downloads are uncapped, and the MLS library panics on some local storage errors (`KNOWN_ISSUES.md`) |
+
+### 3.2 A homeserver against its own users
+
+It carries all of a user's traffic, and holds their device list, account
+data and published keys.
+
+| Can | Cannot | Result | Status |
+|---|---|---|---|
+| Drop, delay or replay to-device traffic. | Forge it, or reorder a room's events (their order is the DAG's, signed). | Indistinguishable from a netsplit; repair fills the gap when traffic resumes. Nothing is refused for its age (T5). | holds |
+| Feed a user one branch of a fork and hide the other. | Make them build on a commit they refused or lack. | A split view while the isolation lasts; merges when it ends. | holds |
+| Add a device to the user's device list. | Get it a leaf: not cross-signed, it is no device (G1); cross-signed by a stolen self-signing key, it is still let into nothing (S7, S10). | Nothing. | holds |
+| Witness a leaf move for a device it should have logged out (with that device's help: it holds no leaf key to make a line with). | Make a line itself. | The removed device takes the leaf back (S15). | **accepted**: it is the party that does the removing |
+| Serve an old copy of the saved rooms, or of the saved device group, or none. | Open them (R5, R6). | A new device starts from an old state: as if traffic since had been dropped. A device group it is pointed at is joined only on the word of a device this one verified (S10); a recovery with nobody to ask starts a new one (S11). An old copy of secret storage names an old device group to a login with the recovery key: with a device since removed that the server still lists, that login lands in the group as it was, with that device and no current key (S14). | **accepted** (R8) |
+| Serve stale, repeated or no KeyPackages. | Make one it built be taken (signed by the device, leaf bound to the user). | A user with no usable package cannot be invited to a room of shared leaves (the bundle is sealed to one): denial only. A Welcome replayed against a last-resort package: **open**, not verified (`docs/boson/KNOWN_ISSUES.md` §3). | holds / open |
+| Withhold or swap another user's cross-signing keys before the users have verified. | Do so afterwards. | First contact is the server's word, as everywhere in Matrix. | **accepted** |
+| Serve another master key for a user who is in a room. | Unseat their leaf there or seat one of its own: a leaf is checked against the member id in the room's state (G1). | Nothing in rooms the user is in. Where two members claim the address, the key it serves picks between them (§1a of `INVARIANTS.md`). | holds |
+| See which of its users' devices exchange envelopes, and when. | See a room id, state, or content. | §4. | **open** |
+
+### 3.3 The arbiter
+
+| Can | Cannot | Status |
+|---|---|---|
+| Order concurrent commits as it likes, so pick which fork wins. | Add or remove anyone (every member validates every commit); read anything; issue two rulings members will both follow without it showing. | holds |
+| With a member's homeserver: keep that member on a separate ruled history. | Keep it up past the isolation, or change membership. | holds |
+| Sequenced (`vanilla_mls`) rooms: stall membership changes by being unreachable; store commit ciphertext. | Read it, or split the group. | holds (the stall is by design) |
+| Be impersonated by the homeserver that relays its key. | n/a | **open** (the arbiter's key is not pinned in room state) |
+
+Replacing a misbehaving arbiter is **open**.
+
+### 3.4 A current member, acting in bad faith
+
+| Can | Cannot | Status |
+|---|---|---|
+| Read everything while a member. Fork, refuse honest commits, churn. | Add a device the room's state does not want, remove one it wants (G2, G4); roll another's leaf back to an older key. | holds; the remedy is the kick |
+| Write any event their power level allows. | Write as another user, whoever relays the event (E1). | holds |
+| Relay another's event with its content cut to the redacted form. | Alter it otherwise. | **accepted** (the first copy held wins) |
+| Prove to a third party what another member wrote (events are signed). | n/a | **accepted**: no deniability |
+| Keep everything they read. | Read what is sent after their removal is merged. | holds; between the removal and its merge on each fork: **accepted** |
+
+An invited user is a member for repair: they are sent state, and
+messages from the point of the invite. **accepted**
+
+### 3.5 A removed member
+
+| Can | Cannot | Status |
+|---|---|---|
+| Keep what they read. | Rejoin by external commit: their leaf is not wanted (G3). | holds |
+| Send on an epoch from before their removal (a fork from there). | Change the room's state: it follows the seal of the winning epoch. | holds |
+| Report commits to the arbiter. | Have them built on. | holds |
+
+### 3.6 A user's own device, compromised
+
+Rooms of one leaf per user. For rooms of a leaf per device see §3.8.
+
+**While it is still one of the user's devices** it is the user: it holds
+the leaf key, the self-signing seed and the master key.
+
+| Can | Status |
+|---|---|
+| Read every room and speak as the user in all of them. | inherent |
+| Let further devices into the device group (S7: it is a sibling there). | inherent |
+| Pin the user's leaves to a succession key of its own, after which the user's recovery key replaces nothing (S13). | **accepted**; for the remedy and its limits see "Once a device has taken the leaf" below |
+| It cannot read the succession key (secret storage only, R3), so until it re-pins, the recovery key takes the leaf back. | holds |
+
+**Once the user removes it** (the remaining devices rotate the leaf key):
+
+| Can | Cannot | Status |
+|---|---|---|
+| Read what it already held, and past epochs not yet retired. | Take the leaf back with the key it kept or a line it extends (S2). | holds |
+| Write events positioned before the rotation. | Sign anything positioned after it (E3); have its sealed traffic answered (S4); take the user's member slot back with a member event under the old key (E8). | holds |
+| Sign a new device with the self-signing key. | Get that device into the device group, so the leaf key (S7). | holds |
+| Make a succession key with the master key. | Replace any leaf with it: every leaf is pinned (S5, S6). Accept an invite as the user, if the inviter shares a room with them: the invite names their leaf (G6). Where the inviter does not, it can, with the server's help: **accepted** (§5). | holds / accepted |
+| Open an invite bundle or a Welcome made with a KeyPackage from before, for as long as the server serves one and a committer claims it (it keeps the private halves; the day's grace only makes the user's own devices forget theirs). | Where the committer shares a room with the user: a package under a key the leaf has left adds nobody (G6). At first contact the committer takes what it is served. | holds / accepted at first contact |
+| Read rooms saved under the keys it held. | Read anything saved after the rotation (R5). | holds |
+| Read the device group as saved (who the user's devices are). | Any room from it (R6). | holds |
+
+In rooms that have not heard of the rotation (the far side of a
+netsplit) the old key still stands until they do: validity is by
+position (T2). **accepted**
+
+**Once a device has taken the leaf** (by re-pinning before it is
+removed, S13, or by a move of the leaf from before its removal that wins
+under one of the limits of S15), the user's own devices and recovery key
+do not get it back.
+What is left:
+
+- *Kick and re-invite, by each room.* A member with power removes the
+  user; the leaf goes with the next commit; the invite names the leaf
+  the inviter knows the user by (G6) and the join has to follow from
+  it. **Weak, and untested for shared leaves**: the inviter's client
+  takes the latest line it has seen in any room it shares with the
+  user, which is the thief's wherever the thief got there; if it names
+  none, the thief (who holds the cross-signing keys) accepts the invite
+  as validly as the user; nobody is asked which line is the real one;
+  a user who is a room's only admin has nobody to kick them.
+- *A new identity.* The user resets cross-signing, which is a new
+  member id; each room invites the new id and removes the old. The
+  thief's keys chain to the old master key and get nothing from the
+  new invite. This works, at the price of the user being a new member
+  in every room, room by room.
+
+### 3.7 The recovery key, or secret storage, stolen
+
+Whoever holds it is the user: they read the succession key and the
+cross-signing keys, replace the leaf in every room and open the saved
+rooms. Nothing in hadron limits this, and nothing is meant to.
+While a device of the user's is online the thief need not even replace
+the leaf: that device lets theirs into the device group on the
+succession key's signature (S14), and no room sees a change. The
+user's devices see a new device in their device group, and the account
+a new device; rooms see nothing but a new slot when it first sends.
+Changing the recovery key *with* the old one carries the succession key
+over, so the thief's copy still works; only a reset *without* it makes
+a new succession key and retires the old (R9). **accepted**, and worth
+telling users.
+
+The reverse: a user who loses the recovery key and every device has
+lost the account in every room. With a device left, they reset recovery
+and nothing is lost (R9).
+
+### 3.8 Rooms of a leaf per device (hadron without the shared leaf)
+
+| Gap | Status |
+|---|---|
+| A device dumped once can come back at any time by external commit as itself: its MLS signer and identity are static. Only logging the device out closes it. | **open** (reasoned) |
+| Every verified device holds the self-signing seed, from which the event signing key and the key of the saved rooms derive: a dumped device forges the user's events and reads the saved rooms until cross-signing is reset, which is a new identity in every room. | **open** |
+
+The shared leaf exists to close these; a deployment that cares about a
+dumped device should use it.
+
+## 4. What is not hidden
+
+- **The membership graph**: every envelope names its sender and its
+  recipients, and invites, key claims and key queries are made logged
+  in. Hadron does not hide it (`DESIGN.md` §8).
+- **The arbiter** sees who commits, when, and the shape of the commit
+  DAG, for a room it knows by a hash of its id.
+- **Timing and size** of traffic.
+- Hidden, where a conventional encrypted room shows them: the room id,
+  state, membership events, power levels, and (with a shared leaf)
+  which of a user's devices is which in a room.
+
+## 5. Limits of the cryptographic properties
+
+| Property | What holds | What does not |
+|---|---|---|
+| Confidentiality | MLS; only wanted leaves hold an epoch. | n/a |
+| Forward secrecy | Across epochs by a puncturable init secret; within one, message keys kept an hour (`docs/boson/KNOWN_ISSUES.md` §1); an epoch's secrets go when it retires. | Epochs are retired by leaving the extremity set, not by time, so a long netsplit keeps them (T3, by requirement). An external commit's init secret is not puncturable. **accepted** |
+| Post-compromise security | Shared leaf: removal of the device rotates the leaf key and everything derived from it (§3.6). Every commit rotates the committer's path. | Per-device leaves: §3.8. A device not removed is never healed. |
+| Authenticity | Every event signed by a key chained to the sender's master key, judged where it sits (E1, E3). | Rooms made by an mxid with no cross-signing are unsigned (E4); a client that requires cross-signing refuses them. |
+| First contact | An invite names the leaf the inviter knows the user by from a room they share, and the room takes no other leaf or member event for them (G6, E7). | An inviter who shares no room with the user names nothing: a stolen master key, with the server's help, can then accept the invite as the user. The alternative, members remembering a user's leaf outside the room's history, would have members judge the same join differently (T1). A malicious inviter can name nothing, which is the same case. **accepted** |
+| Deniability | None. | **accepted** |
+| Availability | No single party can stop a room: forks heal, repair is between members. | A member can churn; the arbiter can stall a sequenced room; resource limits are partial (§3.1). |
+
+## 6. Out of scope
+
+- A compromised device that the user has not removed (it is the user).
+- Malware on the device, its OS, its storage at rest.
+- Bugs in the MLS library beyond those listed in `KNOWN_ISSUES.md`, and
+  side channels.
+- Traffic analysis by a global observer.
+- Coercion of a user; a verified user who lies.
+- The homeserver's own authentication (who may log in as the user).
+  A login is not a device of the user's until it is cross-signed and
+  let into the device group.
+
+## 7. Open, in the order it matters
+
+0. Three limits that make a row above weaker than it reads
+   (`INVARIANTS.md` §1a): a removed device's messages from before its
+   removal, on epochs still held (§3.6: its move of the leaf and its
+   member event lose, S15, E8); self-asserted locators (§3.4); rotation
+   that depends on one device and on the server's device list (§3.2,
+   §3.6).
+1. Per-device-leaf rooms: a dumped device comes back (§3.8). Use the
+   shared leaf.
+2. The arbiter's key is not pinned; the arbiter cannot be replaced.
+3. A device not yet removed can re-pin the leaf (S13): accepted, but
+   the only remedy that holds is a new identity, room by room; kick and
+   re-invite is weak and untested (§3.6).
+4. Denial of service: queue bounds, download size, panics in the MLS
+   library.
+5. The membership graph is visible to homeservers.
+6. Welcome replay against a last-resort KeyPackage (not verified).
+7. Not tested against a real homeserver: a second device let in by
+   verification (not the recovery key), a change of recovery key, a
+   recovery-key login with no device online, and what a removed device
+   can still do. The rows of §3.6 are checked against the mock server
+   only.

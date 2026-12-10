@@ -4,7 +4,7 @@ A proto-MSC for encrypting a photon room (`docs/photon/MSC.md`) with one
 MLS group. It specifies the wire format, how members process commits when
 commits may fork, the arbiter's protocol, and how room state is bound to
 the commit order. It does not specify the rooms themselves (photon does)
-or how a device joins with no member online.
+or how a device joins with no member online (`docs/hadron/DESIGN.md`).
 The reasons for the design, and how the SDK implements it, are in
 [`DESIGN.md`](DESIGN.md). Everything here is implemented except what is
 marked *proposed*.
