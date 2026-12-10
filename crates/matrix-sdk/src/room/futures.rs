@@ -270,6 +270,26 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
         } = self;
 
         let fut = async move {
+            #[cfg(feature = "experimental-photon")]
+            if room.is_photon() {
+                // The room does not exist on the server: the photon layer
+                // authorises the event, adds it to the timeline and sends
+                // it to the other members itself.
+                room.ensure_room_joined()?;
+                let txn_id = transaction_id.unwrap_or_else(TransactionId::new);
+                Span::current().record("transaction_id", tracing::field::debug(&txn_id));
+                let event_id = room
+                    .client
+                    .photon()
+                    .send_event_with_txn(room.room_id(), event_type, None, &content, Some(&txn_id))
+                    .await?;
+                Span::current().record("event_id", tracing::field::debug(&event_id));
+                return Ok(SendMessageLikeEventResult {
+                    response: send_message_event::v3::Response::new(event_id),
+                    encryption_info: None,
+                });
+            }
+
             let PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info } =
                 prepare_message_like_event(room, event_type, content, transaction_id).await?;
 
@@ -618,6 +638,17 @@ impl<'a> IntoFuture for SendRawStateEvent<'a> {
         let Self { room, event_type, state_key, content, tracing_span, request_config } = self;
 
         let fut = async move {
+            #[cfg(feature = "experimental-photon")]
+            if room.is_photon() {
+                room.ensure_room_joined()?;
+                let event_id = room
+                    .client
+                    .photon()
+                    .send_event(room.room_id(), event_type, Some(state_key), &content)
+                    .await?;
+                return Ok(send_state_event::v3::Response::new(event_id));
+            }
+
             let PreparedStateEvent { event_type, state_key, content } =
                 prepare_state_event(room, event_type, state_key, content).await?;
 

@@ -34,13 +34,15 @@ use std::{
 use matrix_sdk_base::crypto::CollectStrategy;
 use matrix_sdk_common::executor::spawn;
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedUserId, RoomId, TransactionId, UserId,
-    events::{AnySyncStateEvent, StaticEventContent as _},
+    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, TransactionId,
+    UserId,
+    events::{AnySyncStateEvent, StaticEventContent as _, room::member::MembershipState},
     serde::Raw,
     to_device::DeviceIdOrAllDevices,
 };
+use serde::Serialize;
 use tokio::sync::Mutex;
-use tracing::{debug, info};
+use tracing::{debug, info, instrument};
 
 use self::{
     dag::{DagError, RoomDag, StateMap, Verdict},
@@ -180,6 +182,146 @@ impl Photon {
         mut f: impl FnMut(&mut RoomDag) -> R,
     ) -> R {
         self.with_dag(room_id, |dag| Ok(f(dag))).await.unwrap().expect("room exists")
+    }
+
+    /// Author an event in a photon room: accept it locally, show it, and fan
+    /// it out to every device of the room's joined and invited users.
+    #[instrument(skip(self, content))]
+    pub async fn send_event(
+        &self,
+        room_id: &RoomId,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: &impl Serialize,
+    ) -> Result<OwnedEventId> {
+        self.send_event_with_txn(room_id, event_type, state_key, content, None).await
+    }
+
+    /// [`Self::send_event`] with the transaction id of the local echo this
+    /// event retires.
+    pub(crate) async fn send_event_with_txn(
+        &self,
+        room_id: &RoomId,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: &impl Serialize,
+        txn_id: Option<&TransactionId>,
+    ) -> Result<OwnedEventId> {
+        let (pdu, recipients) = self.author(room_id, event_type, state_key, content).await?;
+        self.inject_with_txn(room_id, &[&pdu], txn_id).await?;
+        self.fan_out(&recipients, &pdu).await?;
+        Ok(pdu.event_id)
+    }
+
+    /// Build an event on the room's extremities and accept it into our DAG,
+    /// refusing what our own copy of the room would reject. Returns the event
+    /// and the users who should receive it.
+    pub(crate) async fn author(
+        &self,
+        room_id: &RoomId,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: &impl Serialize,
+    ) -> Result<(Pdu, Vec<OwnedUserId>)> {
+        let sender = self.member_id().await?;
+        self.author_as(room_id, &sender, event_type, state_key, content).await
+    }
+
+    /// [`Self::author`] under one of our ids other than the member id: a
+    /// join of an invite that named our mxid.
+    pub(crate) async fn author_as(
+        &self,
+        room_id: &RoomId,
+        sender: &UserId,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: &impl Serialize,
+    ) -> Result<(Pdu, Vec<OwnedUserId>)> {
+        let pdu = self.build_event_as(room_id, sender, event_type, state_key, content).await?;
+        let users = self.accept_built(room_id, &pdu).await?;
+        Ok((pdu, users))
+    }
+
+    async fn build_event_as(
+        &self,
+        room_id: &RoomId,
+        sender: &UserId,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: &impl Serialize,
+    ) -> Result<Pdu> {
+        let sender = sender.to_owned();
+        let signer = self.signer(&sender).await?;
+        let mut content = serde_json::value::to_raw_value(content)?;
+        // The app names users by address; the room's power levels are by
+        // member id (what `identity::alias_event` undoes on the way out).
+        if event_type == "m.room.power_levels" {
+            let mut levels: serde_json::Value = serde_json::from_str(content.get())?;
+            if let Some(users) = levels.get_mut("users").and_then(|u| u.as_object_mut()) {
+                let mut by_member = serde_json::Map::new();
+                for (user, level) in std::mem::take(users) {
+                    let member = match <&UserId>::try_from(user.as_str()) {
+                        Ok(user) => self.member_in(room_id, user).await?.to_string(),
+                        Err(_) => user,
+                    };
+                    by_member.insert(member, level);
+                }
+                *users = by_member;
+                content = serde_json::value::to_raw_value(&levels)?;
+            }
+        }
+        let ts = MilliSecondsSinceUnixEpoch::now();
+        // `with_dag` may run the closure again after loading more of the
+        // DAG: a rerun must return the same event.
+        let mut built = None;
+        self.with_dag(room_id, |dag| match &built {
+            Some(pdu) => Ok(Pdu::clone(pdu)),
+            None => Ok(built
+                .insert(build(
+                    dag,
+                    sender.clone(),
+                    event_type,
+                    state_key,
+                    content.clone(),
+                    ts,
+                    signer.as_ref(),
+                )?)
+                .clone()),
+        })
+        .await?
+        .ok_or_else(|| Error::UnknownRoom(room_id.to_owned()))
+    }
+
+    /// The second half of [`Self::author`]: accept a built event into our
+    /// DAG, refusing what our own copy of the room would reject, and return
+    /// the users who should receive it.
+    pub(crate) async fn accept_built(
+        &self,
+        room_id: &RoomId,
+        pdu: &Pdu,
+    ) -> Result<Vec<OwnedUserId>> {
+        // `with_dag` may run the closure again after loading more of the
+        // DAG, by when the event may be accepted: keep the members before.
+        let mut before = None;
+        self.with_dag(room_id, |dag| {
+            // Members before as well as after, so a kick, ban or leave still
+            // reaches the user it removes.
+            let memberships = [MembershipState::Join, MembershipState::Invite];
+            let mut users = match &before {
+                Some(users) => Vec::clone(users),
+                None => before.insert(members(dag, &memberships)?).clone(),
+            };
+            let pdu = submit(dag, pdu.clone())?;
+            debug!(sender = %pdu.wire.sender, event_id = %pdu.event_id, event_type = pdu.wire.event_type, "photon: authored");
+            for user in members(dag, &memberships)? {
+                if !users.contains(&user) {
+                    users.push(user);
+                }
+            }
+            Ok(users)
+        })
+        .await?
+        .ok_or_else(|| Error::UnknownRoom(room_id.to_owned()))
     }
 
     fn strategy(&self) -> CollectStrategy {
@@ -664,6 +806,16 @@ fn submit(dag: &mut RoomDag, pdu: Pdu) -> Result<Pdu> {
         }
         Verdict::Duplicate => unreachable!("fresh timestamp"),
     }
+}
+
+/// Members with one of `memberships`, as the Matrix users they are reached
+/// at (see [`identity`]), which is what recipient lists, device lists and
+/// sender checks need. The member ids themselves are in the DAG's state.
+pub(crate) fn members(
+    dag: &mut RoomDag,
+    memberships: &[MembershipState],
+) -> Result<Vec<OwnedUserId>> {
+    identity::member_users(dag, memberships)
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

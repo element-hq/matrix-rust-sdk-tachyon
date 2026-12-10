@@ -919,7 +919,18 @@ impl RoomSendQueue {
                             // Send Queue will continue as if everything
                             // happened successfully. This feature is not
                             // considered “crucial”.
-                            if let Some(event_cache) = room.client().event_cache()
+                            // The photon layer has already written a photon
+                            // room's event to the event cache. Saving it
+                            // again here would be a second write of the same
+                            // event id, which the cache backends do not all
+                            // resolve the same way.
+                            #[cfg(feature = "experimental-photon")]
+                            let eager_save = !room.is_photon();
+                            #[cfg(not(feature = "experimental-photon"))]
+                            let eager_save = true;
+
+                            if eager_save
+                                && let Some(event_cache) = room.client().event_cache()
                                 && let Ok((room_event_cache, _drop_handles)) =
                                     event_cache.room(room.room_id()).await
                             {
