@@ -93,6 +93,10 @@ experimental-fermion = [
 # whose rooms are saved encrypted in the user's account data. See
 # docs/hadron/DESIGN.md.
 experimental-hadron = ["experimental-fermion"]
+# Hadron with one MLS leaf per user, shared by that user's devices, for
+# every client (without this feature a client opts in at run time). See
+# docs/hadron/VIRTUAL_CLIENTS.md.
+experimental-hadron-shared = ["experimental-hadron"]
 
 # Enable experimental support for encrypting state events; see
 # https://github.com/matrix-org/matrix-rust-sdk/issues/5397.

@@ -8,7 +8,8 @@
 //! common case is one commit per change. Each commit is authored into the
 //! DAG as `org.matrix.experimental.fermion.v1.commit` after the membership
 //! and device changes it reacts to, and each added device is sent a
-//! Welcome, Olm-encrypted.
+//! Welcome, Olm-encrypted (or, with one leaf per user, sealed to the init
+//! key of the KeyPackage that added the leaf).
 //!
 //! The arbiter is the homeserver named in the room's arbiter state event,
 //! which counts only if the room's creator sent it. It judges nothing: a
@@ -173,6 +174,10 @@ pub struct CommitContent {
     /// at its user's device list again before judging the commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joiner: Option<ruma::OwnedDeviceId>,
+    /// Hadron: on an external commit into its user's device group by a
+    /// device with no leaf there, who let it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admit: Option<super::shared::Admit>,
 }
 
 /// A Welcome for a device just added to a room's group, Olm-encrypted from
@@ -638,10 +643,44 @@ impl Photon {
         };
         let others: Vec<OwnedUserId> = users.iter().filter(|u| *u != me).cloned().collect();
         self.devices(&others).await?;
-        let mut wanted = Wanted::default();
+        let shared = self.shared_in(room_id).await;
+        // Our device group takes only devices our self-signing key signed,
+        // whatever is asked of other rooms: a leaf there is given our leaf
+        // in every room. That is not what lets one in (the key is on every
+        // device, so a stolen one signs its own): see `shared::admitted`.
+        let signed_only = self.is_device_group(room_id).await
+            && !self.state().fermion.unvetted.load(Ordering::Relaxed);
+        let mut wanted = Wanted { masters: shared.then(BTreeMap::new), ..Default::default() };
+        for user in users.iter().filter(|user| shared && !joined.contains(*user)) {
+            let member = self.member_in(room_id, user).await?;
+            let said = self
+                .with_dag(room_id, |dag| crate::photon::identity::leaf_said(dag, &member))
+                .await?
+                .flatten();
+            if let Some(said) = said {
+                wanted.invited.insert(user.clone(), said.into_bytes());
+            }
+        }
         for user in &users {
             let eligible = self.eligible(user).await?;
-            if eligible.devices.is_empty() && user != me {
+            // One leaf per user: any one device stands for them, if we know
+            // the master key their leaf chains to.
+            let master = match shared {
+                true => self.master_in(room_id, user).await?,
+                false => None,
+            };
+            if let (Some(master), Some(masters)) = (master, &mut wanted.masters) {
+                // No device of theirs is looked for: a leaf is checked
+                // against the master key alone, and a KeyPackage of theirs
+                // is claimed from whichever device has one.
+                masters.insert(user.clone(), master);
+                wanted.devices.insert(
+                    (user.clone(), super::SHARED.into()),
+                    super::Adding::User(user.clone()),
+                );
+                continue;
+            }
+            if (eligible.devices.is_empty() || shared) && user != me {
                 // Nothing known (their server is unreachable, or they have
                 // not uploaded keys yet): their leaves are taken on trust
                 // until the list arrives, and we ask again next time.
@@ -649,14 +688,18 @@ impl Photon {
                 // send, so trusting an invitee's leaves would let a member
                 // plant one of their own under a user nobody can reach.
                 self.forget_queried(user).await;
-                if joined.contains(user) {
+                // Never where leaves are shared: the room names each
+                // member's master key, and a leaf not under it is nobody's.
+                if joined.contains(user) && !shared {
                     wanted.unknown.insert(user.clone());
                 }
             }
-            for device in eligible.devices(&self.client) {
-                wanted
-                    .devices
-                    .insert((device.user_id().to_owned(), device.device_id().to_owned()), device);
+            let vetted = |d: &Device| !signed_only || d.is_cross_signed_by_owner();
+            for device in eligible.devices(&self.client).filter(|d| !shared && vetted(d)) {
+                wanted.devices.insert(
+                    (device.user_id().to_owned(), device.device_id().to_owned()),
+                    super::Adding::Device(device),
+                );
             }
         }
         Ok(Some(wanted))
@@ -682,20 +725,56 @@ impl Photon {
         let Some(base) = self.epochs(room_id).await?.map(|h| h.winner().clone()) else {
             return Ok(());
         };
-        let Some((present, removals, removed_users, rank, among_ours)) = self
+        // One leaf per user: our leaf here is still under a key ours has
+        // moved on from (a device of ours left, and whoever changed the
+        // key did not get to this room, or its commit was lost). Whichever
+        // device of ours holds the new key moves it.
+        let ours = match self.shared_in(room_id).await {
+            true => Some(
+                self.with_loaded(|mls| Ok((mls.signer.public().to_vec(), mls.identity.clone())))
+                    .await?,
+            ),
+            false => None,
+        };
+        // One leaf per user: our leaf is as the package that added us made
+        // it, so no commit of ours has filled the nodes above it, and every
+        // commit carries a ciphertext for us alone (for every such leaf,
+        // which is what makes commits grow with the room). One commit of
+        // ours fills them. (A leaf per device adds itself by a commit.)
+        let shared = ours.is_some();
+        let Some((present, removals, removed_users, rank, among_ours, behind, unfilled)) = self
             .with_group_at(room_id, &base, |group, _, _| {
                 let own = group.own_leaf_index();
+                let unfilled = shared
+                    && group.members().nth(1).is_some()
+                    && group.own_leaf_node().is_some_and(|leaf| {
+                        matches!(
+                            leaf.leaf_node_source(),
+                            openmls::treesync::LeafNodeSource::KeyPackage(_)
+                        )
+                    });
+                let behind = ours.is_some_and(|(key, ours)| {
+                    let ours: Credential = BasicCredential::new(ours).into();
+                    group.member_at(own).is_some_and(|leaf| {
+                        leaf.signature_key != key && super::succeeds(&leaf.credential, &ours)
+                    })
+                });
                 let mut present = BTreeSet::new();
                 let mut removals = Vec::new();
                 let mut removed_users = Vec::new();
                 let mut rank = 0u32;
-                // Our place among our own user's devices here: how many of
-                // their leaves come before ours. An election by user is every
+                // Our place among our own user's devices here: the slot we
+                // send from in a leaf they share, else how many of their
+                // leaves come before ours. An election by user is every
                 // device of that user's to win, and all would commit at once.
-                let mut among_ours = 0u32;
+                let mut among_ours = match group.configuration().sibling_slot() {
+                    Some(slot) => u32::from(slot.min(dmls::SLOTS)),
+                    None => 0,
+                };
                 for member in group.members() {
                     rank += u32::from(member.index < own);
-                    if member.index < own
+                    if group.configuration().sibling_slot().is_none()
+                        && member.index < own
                         && device_of(&member.credential).is_some_and(|(user, _)| user == me)
                     {
                         among_ours += 1;
@@ -719,16 +798,22 @@ impl Photon {
                         }
                     }
                 }
-                Ok((present, removals, removed_users, rank, among_ours))
+                // A leaf's devices share its rank: those not first among
+                // them wait their turn behind it.
+                // Shortcut: so they wait alongside the next leaves' devices.
+                if group.configuration().sibling_slot().is_some() {
+                    rank += among_ours;
+                }
+                Ok((present, removals, removed_users, rank, among_ours, behind, unfilled))
             })
             .await?
         else {
             return Ok(());
         };
-        let mut missing: Vec<Device> = wanted
+        let mut missing: Vec<super::Adding> = wanted
             .devices
             .iter()
-            .filter(|(k, _)| **k != (me.to_owned(), own_device.to_owned()))
+            .filter(|(k, _)| **k != wanted.leaf_of(me, own_device))
             .filter(|(k, _)| !present.contains(*k))
             .map(|(_, d)| d.clone())
             .collect();
@@ -737,7 +822,10 @@ impl Photon {
         // fork: devices that added themselves at once sit on sibling epochs
         // none of them can read (a joiner holds no base), and whoever does
         // hold the base brings the rest over with a Welcome.
-        if !forked && self.hadron(room_id).await {
+        // Shortcut: never in our device group, where the KeyPackages we
+        // publish are our shared leaf's; a device of ours left on a losing
+        // branch there has to join again.
+        if (!forked && self.hadron(room_id).await) || self.is_device_group(room_id).await {
             missing.clear();
         }
         let lowest = self
@@ -773,6 +861,22 @@ impl Photon {
             self.state().fermion.restless.lock().unwrap().remove(room_id);
         }
         if missing.is_empty() && removals.is_empty() && !forked && !seal_mine {
+            // Nothing but our own leaf to move: after a delay, since the
+            // device that changed the key is on its way round the rooms.
+            if behind && !elected {
+                self.reconcile_delayed(room_id, among_ours + 1).await;
+            } else if unfilled && !elected {
+                // Shortcut: staggered by leaf over eight delays, so members
+                // who come online in the same delay and share a place in
+                // eight fork; stagger by the whole rank if rooms fill in
+                // bursts.
+                self.reconcile_delayed(room_id, rank % 8 + 1).await;
+            } else if behind || unfilled {
+                info!(%room_id, behind, unfilled, "hadron: committing for our own leaf");
+                return self
+                    .commit(room_id, Vec::new(), Vec::new(), Vec::new(), Vec::new(), false)
+                    .await;
+            }
             return Ok(());
         }
         // Who commits: for a fork, the author of its lowest extremity (an
@@ -812,13 +916,130 @@ impl Photon {
                 .entry(room_id.to_owned())
                 .or_default() += 1;
         }
-        let claimed = self.claim_key_packages(&missing).await?;
+        let mut claimed = self.claim_key_packages(&missing).await?;
+        // A package is checked against the master key the homeserver
+        // serves; the leaf it adds, against the one the room names.
+        claimed.retain(|(_, package)| {
+            let node = package.leaf_node();
+            wanted.bound(node.credential(), node.signature_key().as_slice()).is_some()
+        });
+        let claimed = self.current_packages(room_id, claimed).await?;
         if claimed.is_empty() && removals.is_empty() && !forked && !seal_mine {
             return Ok(());
         }
-        let added: Vec<Device> = claimed.iter().map(|(d, _)| d.clone()).collect();
+        let added: Vec<super::Adding> = claimed.iter().map(|(d, _)| d.clone()).collect();
         let packages: Vec<KeyPackage> = claimed.into_iter().map(|(_, p)| p).collect();
         self.commit(room_id, packages, removals, added, removed_users, true).await
+    }
+
+    /// One leaf per user: the claimed packages whose leaf is one the
+    /// user's leaf, as their own member events name it in the rooms we
+    /// hold, may give way to. A package under a key the leaf has moved
+    /// from is one a device that left can still open, and after the grace
+    /// period only it can: the server serves what it likes.
+    async fn current_packages(
+        &self,
+        room_id: &RoomId,
+        claimed: Vec<(super::Adding, KeyPackage)>,
+    ) -> Result<Vec<(super::Adding, KeyPackage)>> {
+        if !self.shared_in(room_id).await {
+            return Ok(claimed);
+        }
+        let mut current = Vec::new();
+        for (device, package) in claimed {
+            let member = self.member_in(room_id, device.user_id()).await?;
+            let known = self
+                .known_leaf(&member, device.user_id())
+                .await?
+                .map(|known| Credential::from(BasicCredential::new(known.into_bytes())));
+            if known.is_none_or(|known| super::succeeds(&known, package.leaf_node().credential())) {
+                current.push((device, package));
+            } else {
+                warn!(%room_id, user = %device.user_id(), "hadron: a key package under a key their leaf has left");
+            }
+        }
+        Ok(current)
+    }
+
+    /// One leaf per user: a KeyPackage of the leaf of a user about to be
+    /// invited. Their invite bundle and Welcome are sealed to its init key
+    /// and it adds their leaf ([`Self::add_invited`]). It must be their
+    /// master key's, and no step back from the leaf their own member
+    /// events name.
+    // Shortcut: a one-time package while they last, then the fallback,
+    // whose key opens every invite sealed to it until it is replaced.
+    pub(crate) async fn invited_package(
+        &self,
+        member: &ruma::UserId,
+        user: &ruma::UserId,
+    ) -> Result<KeyPackage> {
+        let master = self.master_key(user).await?;
+        let known = self
+            .known_leaf(member, user)
+            .await?
+            .map(|known| Credential::from(BasicCredential::new(known.into_bytes())));
+        let leaf = (user.to_owned(), ruma::OwnedDeviceId::from(super::SHARED));
+        // Any device of theirs may have published for the leaf, and each
+        // holds what the others did: the server gives one of whichever
+        // has one, and we need not know their devices.
+        // Shortcut: one of a device left on a key the leaf has moved from
+        // (still signed in, no longer given the key) is no use, so we
+        // claim again, spending its packages until a current one comes;
+        // its fallback, which is never spent, can still stand in the way
+        // of another device's. Have the server keep packages per user,
+        // replaced when the leaf moves, if that is met.
+        let from = super::Adding::User(user.to_owned());
+        for _ in 0..=super::keys::WANTED {
+            let claimed = self.claim_key_packages(std::slice::from_ref(&from)).await?;
+            let Some((_, package)) = claimed.into_iter().next() else { break };
+            let node = package.leaf_node();
+            let bound = master.as_ref().is_some_and(|master| {
+                super::verify_shared(node.credential(), node.signature_key().as_slice(), master)
+                    .as_ref()
+                    == Some(&leaf)
+            });
+            if bound && known.as_ref().is_none_or(|known| super::succeeds(known, node.credential()))
+            {
+                return Ok(package);
+            }
+            warn!(%user, "hadron: a key package that is not their leaf's");
+        }
+        Err(crate::photon::Error::NotAuthorized(format!(
+            "{user} has no key package to seal an invite to"
+        )))
+    }
+
+    /// One leaf per user: add the leaf of a user we just invited, by an
+    /// ordinary commit and a Welcome (`docs/hadron/VIRTUAL_CLIENTS.md`
+    /// §3.5), so their join is no commit at all. Only the inviter does
+    /// this, so nobody races to. `package` is the one their invite was
+    /// sealed to ([`Self::invited_package`]).
+    pub(crate) async fn add_invited(
+        &self,
+        room_id: &RoomId,
+        user: &ruma::UserId,
+        package: KeyPackage,
+    ) -> Result<()> {
+        let _one_at_a_time = self.state().fermion.reconciling.lock().await;
+        let Some(wanted) = self.wanted_devices(room_id).await? else { return Ok(()) };
+        let leaf = (user.to_owned(), ruma::OwnedDeviceId::from(super::SHARED));
+        let Some(device) = wanted.devices.get(&leaf).cloned() else { return Ok(()) };
+        let present = self
+            .with_group(room_id, |group, _, _| {
+                Ok(group.members().any(|m| device_of(&m.credential).as_ref() == Some(&leaf)))
+            })
+            .await?
+            .unwrap_or(true);
+        if present {
+            return Ok(());
+        }
+        // Not the leaf their invite names: they add themselves.
+        let node = package.leaf_node();
+        if wanted.bound(node.credential(), node.signature_key().as_slice()).is_none() {
+            warn!(%room_id, %user, "hadron: a key package that is not the invited leaf's");
+            return Ok(());
+        }
+        self.commit(room_id, vec![package], Vec::new(), vec![device], Vec::new(), false).await
     }
 
     /// The other extremities of a room's group: the branches of a fork we
@@ -842,9 +1063,10 @@ impl Photon {
     #[cfg(any(test, feature = "testing"))]
     pub async fn commit_add_for_testing(&self, room_id: &RoomId, device: &Device) -> Result<()> {
         let _one_at_a_time = self.state().fermion.reconciling.lock().await;
-        let claimed = self.claim_key_packages(std::slice::from_ref(device)).await?;
+        let adding = super::Adding::Device(device.clone());
+        let claimed = self.claim_key_packages(std::slice::from_ref(&adding)).await?;
         let packages = claimed.into_iter().map(|(_, p)| p).collect();
-        self.commit(room_id, packages, Vec::new(), vec![device.clone()], Vec::new(), false).await
+        self.commit(room_id, packages, Vec::new(), vec![adding], Vec::new(), false).await
     }
 
     /// Test access: commit adding a leaf that claims `device` under a fresh
@@ -878,8 +1100,8 @@ impl Photon {
                 Ok(bundle.key_package().clone())
             })
             .await?;
-        self.commit(room_id, vec![package], Vec::new(), vec![device.clone()], Vec::new(), false)
-            .await
+        let adding = super::Adding::Device(device.clone());
+        self.commit(room_id, vec![package], Vec::new(), vec![adding], Vec::new(), false).await
     }
 
     /// Test access: label the Welcomes we send as `room_id`'s, whatever
@@ -927,7 +1149,7 @@ impl Photon {
         room_id: &RoomId,
         packages: Vec<KeyPackage>,
         removals: Vec<LeafNodeIndex>,
-        added: Vec<Device>,
+        added: Vec<super::Adding>,
         removed_users: Vec<OwnedUserId>,
         weighed: bool,
     ) -> Result<()> {
@@ -1010,9 +1232,9 @@ impl Photon {
         // the room's send lock across both if it still shows.
         if weighed {
             let Some(wanted) = self.wanted_devices(room_id).await? else { return Ok(()) };
-            let adds = added.iter().all(|d| {
-                wanted.devices.contains_key(&(d.user_id().to_owned(), d.device_id().to_owned()))
-            });
+            let adds = added
+                .iter()
+                .all(|d| wanted.devices.contains_key(&wanted.leaf_of(d.user_id(), d.device_id())));
             let leaves = self
                 .with_group_at(room_id, &base, |group, _, _| {
                     let own = group.own_leaf_index();
@@ -1044,16 +1266,50 @@ impl Photon {
         let mut resolve_names: Vec<String> =
             resolves.iter().filter_map(|e| held.name_of(e).map(str::to_owned)).collect();
         resolve_names.extend(refused.iter().map(|r| r.name.clone()).filter(|n| !n.is_empty()));
-        let Some((epoch, commit, welcome)) = self
+        // One leaf per user: a commit of ours gives this device a slot to
+        // send from, if it has none.
+        let slot_for = match self.shared_in(room_id).await {
+            true => self.client.device_id().map(ToOwned::to_owned),
+            false => None,
+        };
+        let shared = slot_for.is_some();
+        // And moves the leaf to the key we make leaves with now, if the
+        // leaf's is an earlier one (a device of ours left since).
+        let newer = match shared {
+            true => Some(self.with_loaded(|mls| mls.current_leaf_key()).await?),
+            false => None,
+        };
+        let Some((epoch, commit, welcome, listening)) = self
             .with_group_at(room_id, &base, |group, provider, signer| {
+                let listening = group.configuration().sibling_slot() == Some(dmls::LISTEN);
+                let newer = newer
+                    .as_ref()
+                    .filter(|(_, identity)| super::shared::is_behind(group, identity));
+                let credential = slot_for.and_then(|device| match newer {
+                    Some((_, identity)) => super::shared::rekeyed(group, &device, identity),
+                    None => super::shared::with_slot(group, &device),
+                });
+                let key = newer.map_or(signer, |(key, _)| key);
+                let credential = credential.map(|credential| CredentialWithKey {
+                    credential,
+                    signature_key: key.public().into(),
+                });
+                let leaf = credential
+                    .clone()
+                    .map(|c| LeafNodeParameters::builder().with_credential_with_key(c).build())
+                    .unwrap_or_default();
+                let new_signer = newer.zip(credential).map(|((signer, _), credential_with_key)| {
+                    NewSignerBundle { signer, credential_with_key }
+                });
                 let bundle = group
-                    .commit_with_membership_changes(
+                    .commit_changing_signer(
                         provider,
                         signer,
                         packages,
                         removals.clone(),
                         Vec::new(),
-                        LeafNodeParameters::default(),
+                        leaf,
+                        new_signer,
                     )
                     .map_err(mls_err)?;
                 let welcome = bundle
@@ -1062,7 +1318,7 @@ impl Photon {
                     .transpose()
                     .map_err(mls_err)?;
                 let commit = bundle.dmls_message.to_bytes().map_err(mls_err)?;
-                Ok((group.epoch().as_u64() + 1, commit, welcome))
+                Ok((group.epoch().as_u64() + 1, commit, welcome, listening))
             })
             .await?
         else {
@@ -1079,6 +1335,7 @@ impl Photon {
             resolves: resolves.iter().map(|e| Base64::new(e.0.clone())).collect(),
             ruling: None,
             joiner: None,
+            admit: None,
         };
         // No event of ours is built on the old epoch and encrypted under
         // the new one: receivers apply commits after their parents.
@@ -1189,7 +1446,20 @@ impl Photon {
                 }
                 self.with_loaded(|mls| Ok(mls.note_applied(room_id, &pdu.event_id))).await?;
                 self.inject(room_id, &[&pdu]).await?;
-                let sent = self.fan_out(&recipients, &pdu).await;
+                // One leaf per user: a device with no slot yet cannot
+                // encrypt to the epoch it closes, so its commit (which
+                // gives it one) goes as an external joiner's does.
+                // Shortcut: not in a sequenced room, whose commits are
+                // logged as ciphertext; take the slot before the arbiter
+                // is asked if the two are ever used together.
+                let sent = if listening {
+                    use crate::photon::transport::{PhotonSyncContent, SyncBody};
+                    let body = SyncBody::Join { events: vec![pdu.wire.clone()] };
+                    let content = PhotonSyncContent { room_id: room_id.to_owned(), body };
+                    self.send_sync_to_users(&recipients, &content).await
+                } else {
+                    self.fan_out(&recipients, &pdu).await
+                };
                 (pdu, sent)
             }
         };
@@ -1215,7 +1485,7 @@ impl Photon {
         let want: Vec<_> = pdu.prev_events.iter().chain(&pdu.prev_state_events).cloned().collect();
         // The history is what each added user may read, so one payload per
         // user.
-        let mut by_user: BTreeMap<OwnedUserId, Vec<Device>> = BTreeMap::new();
+        let mut by_user: BTreeMap<OwnedUserId, Vec<super::Adding>> = BTreeMap::new();
         for device in added {
             by_user.entry(device.user_id().to_owned()).or_default().push(device);
         }
@@ -1238,6 +1508,7 @@ impl Photon {
             let payload = self.pack(&serde_json::to_vec(&payload)?).await?;
             debug!(%room_id, %user, devices = ?devices.iter().map(|d| d.device_id()).collect::<Vec<_>>(), "fermion: welcoming");
             let content = FermionWelcomeContent { room_id: to, payload };
+            let devices: Vec<Device> = devices.iter().filter_map(|d| d.device().cloned()).collect();
             self.send_to_devices(&devices, FermionWelcomeContent::TYPE, &content).await?;
         }
         Ok(())

@@ -173,7 +173,21 @@ impl Photon {
         else {
             return Err(Error::UnknownRoom(room_id.to_owned()));
         };
-        Ok(encrypted)
+        if !self.shared_in(room_id).await {
+            return Ok(encrypted);
+        }
+        // One leaf per user: a leaf names a user, and the message goes to
+        // all their devices, whichever those are (to-device's own `*`, as
+        // the leaf is named): nobody's device list is looked at. Ours too,
+        // which share our leaf.
+        // Shortcut: so this device is sent its own messages back, and drops
+        // them unread (a device cannot read its own slot).
+        let (message, epoch, mut leaves) = encrypted;
+        let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
+        if users.iter().any(|user| user == me) {
+            leaves.insert((me.to_owned(), super::SHARED.into()));
+        }
+        Ok((message, epoch, leaves))
     }
 
     /// Send a ciphertext of the room's group to `devices`, with the ruling
@@ -196,6 +210,8 @@ impl Photon {
         };
         let content: Raw<serde_json::Value> =
             Raw::new(&content).map_err(crate::Error::from)?.cast_unchecked();
+        // (A recipient may be a user's `*`: the server expands it as it
+        // does in an ordinary request.)
         if self.shared_to_device().await {
             return self
                 .send_shared(room_id, devices, FermionEncryptedContent::TYPE, content)
@@ -215,10 +231,11 @@ impl Photon {
             Raw::new(content).map_err(crate::Error::from)?.cast_unchecked();
         let mut messages = BTreeMap::<_, BTreeMap<_, _>>::new();
         for (user, device) in devices {
-            messages
-                .entry(user)
-                .or_default()
-                .insert(DeviceIdOrAllDevices::DeviceId(device), content.clone().cast_unchecked());
+            let device = match device == super::SHARED {
+                true => DeviceIdOrAllDevices::AllDevices,
+                false => DeviceIdOrAllDevices::DeviceId(device),
+            };
+            messages.entry(user).or_default().insert(device, content.clone().cast_unchecked());
         }
         let request = ruma::api::client::to_device::send_event_to_device::v3::Request::new_raw(
             event_type.into(),

@@ -579,7 +579,7 @@ impl Photon {
         content: &impl Serialize,
     ) -> Result<Pdu> {
         let sender = sender.to_owned();
-        let signer = self.signer(&sender).await?;
+        let signer = self.signer(Some(room_id), &sender).await?;
         let mut content = serde_json::value::to_raw_value(content)?;
         // The app names users by address; the room's power levels are by
         // member id (what `identity::alias_event` undoes on the way out).
