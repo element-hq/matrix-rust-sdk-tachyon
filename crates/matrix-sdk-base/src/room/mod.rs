@@ -251,6 +251,13 @@ impl Room {
         self.info.read().sync_info == SyncInfo::FullySynced
     }
 
+    /// Whether this is a photon room: it exists only on the participating
+    /// clients, so no server room API may be called for it.
+    #[cfg(feature = "experimental-photon")]
+    pub fn is_photon(&self) -> bool {
+        self.info.read().is_photon()
+    }
+
     /// Check if the room state has been at least partially synced.
     ///
     /// See [`Room::is_state_fully_synced`] for more info.

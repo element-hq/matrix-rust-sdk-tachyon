@@ -679,6 +679,13 @@ pub struct RoomInfo {
     /// stamp nicely acts as a default fallback.
     #[serde(default)]
     pub(crate) recency_stamp: Option<RoomRecencyStamp>,
+
+    /// Whether this is a photon room: it exists only on the participating
+    /// clients, never on the homeserver. Nothing about it may be sent to the
+    /// server's room APIs.
+    #[cfg(feature = "experimental-photon")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) photon: bool,
 }
 
 impl RoomInfo {
@@ -701,7 +708,21 @@ impl RoomInfo {
             cached_display_name: None,
             cached_user_defined_notification_mode: None,
             recency_stamp: None,
+            #[cfg(feature = "experimental-photon")]
+            photon: false,
         }
+    }
+
+    /// Mark this room as a photon room (see [`RoomInfo::is_photon`]).
+    #[cfg(feature = "experimental-photon")]
+    pub fn mark_photon(&mut self) {
+        self.photon = true;
+    }
+
+    /// Whether this is a photon room: client-side only, never on the server.
+    #[cfg(feature = "experimental-photon")]
+    pub fn is_photon(&self) -> bool {
+        self.photon
     }
 
     /// Mark this Room as joined.
@@ -1589,6 +1610,8 @@ mod tests {
             cached_display_name: None,
             cached_user_defined_notification_mode: None,
             recency_stamp: Some(42.into()),
+            #[cfg(feature = "experimental-photon")]
+            photon: false,
         };
 
         let info_json = json!({
