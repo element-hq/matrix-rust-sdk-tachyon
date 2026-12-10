@@ -12,4 +12,5 @@
 //!
 //! See `docs/photon/DESIGN.md` for the design.
 
+pub mod event;
 pub mod identity;
