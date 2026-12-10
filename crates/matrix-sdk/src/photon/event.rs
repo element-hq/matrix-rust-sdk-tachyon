@@ -128,7 +128,8 @@ pub struct Pdu {
     /// Derived: whether the event failed the auth rules.
     pub rejected: bool,
     /// Derived: a message authorised against the state before it but not
-    /// against the current state when it arrived.
+    /// against the current state when it arrived, or a state event void
+    /// under the room's seal.
     pub soft_failed: bool,
 }
 

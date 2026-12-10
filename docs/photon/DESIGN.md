@@ -164,6 +164,11 @@ the only one trusted for them.
 **Redactions** are judged when shown: one takes effect only if its sender
 is the target's sender or has the room's `redact` power level.
 
+**The seal.** `RoomDag` can be given a *seal*: a set of state heads such
+that a state event counts only if it is an ancestor of the seal, built on
+it, or authorised by the state at it. Photon rooms set none. It is how the MLS layer binds room state to the
+order of its commits (`docs/boson/DESIGN.md` §3.6).
+
 ## 7. Sending and receiving
 
 `Room::send` and the send queue route to `Photon::send_event` for a photon

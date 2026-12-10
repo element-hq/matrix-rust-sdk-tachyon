@@ -93,8 +93,37 @@ impl Photon {
         Err(Error::Stuck)
     }
 
-    /// Store a DAG built in memory (a room we created or were invited to),
-    /// replacing any we had for the room.
+    /// Move the room's seal (see [`RoomDag::move_seal`]). If that changes
+    /// whether any event counts, rebuild the room from every event it holds
+    /// and show the state that results.
+    // Shortcut: a full rebuild per change in what counts; recompute from the
+    // earliest changed event if rooms grow to where this shows.
+    #[cfg(feature = "experimental-fermion")]
+    pub(crate) async fn seal_at(&self, room_id: &RoomId, seal: Vec<OwnedEventId>) -> Result<()> {
+        let Some(reseal) =
+            self.with_dag(room_id, |dag| Ok(dag.move_seal(seal.clone())?)).await?.flatten()
+        else {
+            return Ok(());
+        };
+        tracing::info!(%room_id, "photon: the seal moved; rebuilding the room");
+        let Some(wires) = self
+            .with_dag(room_id, |dag| {
+                Ok(dag.all_events()?.into_iter().map(|p| p.wire.clone()).collect::<Vec<_>>())
+            })
+            .await?
+        else {
+            return Ok(());
+        };
+        let (dag, leftovers) = RoomDag::rebuild_sealed(wires, seal, reseal)?;
+        if !leftovers.is_empty() {
+            warn!(%room_id, count = leftovers.len(), "photon: events left over by the rebuild");
+        }
+        self.insert_dag(dag).await?;
+        self.show_state(room_id).await
+    }
+
+    /// Store a DAG built in memory (a room we created, were invited to, or
+    /// rebuilt), replacing any we had for the room.
     pub(crate) async fn insert_dag(&self, mut dag: RoomDag) -> Result<()> {
         let room_id = dag.room_id().to_owned();
         // No event is signed in a room created without member keys, so
