@@ -821,6 +821,7 @@ pub(crate) fn members(
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use matrix_sdk_test::async_test;
+    use ruma::owned_user_id;
     use serde_json::json;
 
     use super::*;
@@ -1022,6 +1023,17 @@ mod tests {
         }
     }
 
+    #[async_test]
+    async fn test_members_by_membership() {
+        let client = logged_in_client(None).await;
+        let (mut dag, _) = room_with(&client).await;
+        let me = client.user_id().unwrap().to_owned();
+        let mut expected = vec![owned_user_id!("@alice:example.org"), me];
+        expected.sort();
+        assert_eq!(members(&mut dag, &[MembershipState::Join]).unwrap(), expected);
+        assert!(members(&mut dag, &[MembershipState::Invite]).unwrap().is_empty());
+    }
+
     /// A redaction takes effect only for the target's sender or a user
     /// with the `redact` power level.
     #[async_test]
@@ -1044,5 +1056,174 @@ mod tests {
             let r = redaction(&dag, by, of);
             assert_eq!(dag.unauthorised_redaction(&r).unwrap(), refused, "{by}");
         }
+    }
+
+    /// A member event that auth accepts must not fail the room for content
+    /// ruma would not parse.
+    #[async_test]
+    async fn test_a_malformed_member_event_is_still_a_membership() {
+        let client = logged_in_client(None).await;
+        let (mut dag, _) = room_with(&client).await;
+        let odd = pdu(
+            &dag,
+            ALICE,
+            "m.room.member",
+            Some(ALICE),
+            json!({"membership": "join", "displayname": 5}),
+        );
+        assert_eq!(dag.accept(odd).unwrap(), Verdict::Accepted);
+        assert_eq!(members(&mut dag, &[MembershipState::Join]).unwrap().len(), 2);
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod send_tests {
+    use std::time::Duration;
+
+    use matrix_sdk_test::async_test;
+    use ruma::{TransactionId, events::room::message::RoomMessageEventContent};
+    use serde_json::json;
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path_regex},
+    };
+
+    use crate::{send_queue::RoomSendQueueUpdate, test_utils::logged_in_client_with_server};
+
+    #[async_test]
+    async fn test_room_send_paths_go_through_photon() {
+        let (client, server) = logged_in_client_with_server().await;
+        client.photon().set_require_cross_signed_devices(false);
+        Mock::given(method("POST"))
+            .and(path_regex("/_matrix/client/.*/keys/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"device_keys": {}})))
+            // Three sends, one device-list query (the list is queried once
+            // per user).
+            .expect(1)
+            .mount(&server)
+            .await;
+        let room_id = client.photon().create_room(Some("photon")).await.unwrap();
+        let room = client.get_room(&room_id).unwrap();
+        let (cache, _) = client.event_cache().unwrap().room(&room_id).await.unwrap();
+        let baseline = cache.subscribe().await.unwrap().0.len();
+
+        // Direct send: no /send on the (unmocked) server, echo carries the txn.
+        let txn = TransactionId::new();
+        let response = room
+            .send(RoomMessageEventContent::text_plain("hi"))
+            .with_transaction_id(txn.clone())
+            .await
+            .unwrap();
+        let events = cache.subscribe().await.unwrap().0;
+        assert_eq!(events.len(), baseline + 1);
+        assert_eq!(events[baseline].event_id(), Some(&*response.response.event_id));
+        let echo = events[baseline].raw().deserialize_as::<serde_json::Value>().unwrap();
+        assert_eq!(echo["unsigned"]["transaction_id"], json!(txn));
+
+        // State: shows up in the room state.
+        room.send_state_event_raw("m.room.topic", "", json!({"topic": "photons"})).await.unwrap();
+        assert_eq!(room.topic().as_deref(), Some("photons"));
+        // A membership event's echo carries the membership it replaced.
+        let me = client.user_id().unwrap().to_owned();
+        room.send_state_event_raw(
+            "m.room.member",
+            me.as_str(),
+            json!({"membership": "join", "displayname": "p"}),
+        )
+        .await
+        .unwrap();
+        let events = cache.subscribe().await.unwrap().0;
+        let echo = events.last().unwrap().raw().deserialize_as::<serde_json::Value>().unwrap();
+        assert_eq!(echo["unsigned"]["prev_content"]["membership"], json!("join"));
+
+        // Send queue: sent, and exactly one copy in the cache.
+        let queue = room.send_queue();
+        let (_, mut watch) = queue.subscribe().await.unwrap();
+        queue.send(RoomMessageEventContent::text_plain("queued").into()).await.unwrap();
+        let sent = loop {
+            let update =
+                tokio::time::timeout(Duration::from_secs(5), watch.recv()).await.unwrap().unwrap();
+            if let RoomSendQueueUpdate::SentEvent { event_id, .. } = update {
+                break event_id;
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let events = cache.subscribe().await.unwrap().0;
+        assert_eq!(events.len(), baseline + 4);
+        assert_eq!(events.iter().filter(|e| e.event_id() == Some(&*sent)).count(), 1);
+    }
+
+    #[async_test]
+    async fn test_shared_sends_deltas_and_reseeds_after_eviction() {
+        use std::{
+            collections::BTreeSet,
+            sync::{Arc, Mutex},
+        };
+
+        use ruma::{UserId, owned_room_id};
+
+        use super::{PhotonEncryptedContent, Recipient, recipient_set_hash};
+
+        let (client, server) = logged_in_client_with_server().await;
+        let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let evicted = Arc::new(Mutex::new(false));
+        let (b, e) = (bodies.clone(), evicted.clone());
+        Mock::given(method("PUT"))
+            .and(path_regex("/sendToDevice/org.matrix.experimental.photon.v1.encrypted/"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                let has_base = body["recipients"].get("base").is_some();
+                b.lock().unwrap().push(body);
+                if has_base && *e.lock().unwrap() {
+                    ResponseTemplate::new(400).set_body_json(json!({
+                        "errcode": "ORG.MATRIX.EXPERIMENTAL.UNKNOWN_RECIPIENT_SET",
+                        "error": "unknown",
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({}))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let room_id = owned_room_id!("!r:example.org");
+        let content = PhotonEncryptedContent {
+            room_id: room_id.clone(),
+            ciphertext: serde_json::from_value(json!({"algorithm": "m.megolm.v1.aes-sha2"}))
+                .unwrap(),
+        };
+        let pair = |user: &str, device: &str| -> Recipient {
+            (UserId::parse(format!("@{user}:example.org")).unwrap(), device.into())
+        };
+        let (a, b, c) = (pair("a", "A"), pair("b", "B"), pair("c", "C"));
+        let photon = client.photon();
+        let abc = BTreeSet::from([a.clone(), b.clone(), c.clone()]);
+
+        let content: ruma::serde::Raw<serde_json::Value> =
+            ruma::serde::Raw::new(&content).unwrap().cast_unchecked();
+        let event_type = <PhotonEncryptedContent as ruma::events::StaticEventContent>::TYPE;
+        let send = |set: BTreeSet<Recipient>| {
+            let (photon, room_id, content) = (photon.clone(), room_id.clone(), content.clone());
+            async move { photon.send_shared(&room_id, set, event_type, content).await.unwrap() }
+        };
+        // First send: full list.
+        send(abc.clone()).await;
+        // hash(a b c) - b.
+        let ac = BTreeSet::from([a.clone(), c.clone()]);
+        send(ac.clone()).await;
+        // Server forgot: the delta is refused and the full list resent.
+        *evicted.lock().unwrap() = true;
+        send(abc.clone()).await;
+
+        let bodies = bodies.lock().unwrap();
+        let recipients: Vec<_> = bodies.iter().map(|b| b["recipients"].clone()).collect();
+        assert_eq!(recipients[0], json!({"add": [a, b, c]}));
+        assert_eq!(recipients[1], json!({"base": recipient_set_hash(&abc), "remove": [b]}));
+        assert_eq!(recipients[2], json!({"base": recipient_set_hash(&ac), "add": [b]}));
+        assert_eq!(recipients[3], json!({"add": [a, b, c]}));
+        assert_eq!(bodies.len(), 4);
+        assert_eq!(bodies[0]["content"]["room_id"], json!(room_id));
+        // Matches Synapse's `recipient_set_hash` for the same set.
+        assert_eq!(recipient_set_hash(&abc), "KRO/o0xYG7dLXmUh/JZwuKXg0/AUYoBx+CXxGJopT6M");
     }
 }
