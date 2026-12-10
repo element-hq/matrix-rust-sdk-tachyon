@@ -176,6 +176,16 @@ async fn joined_pair(
     (alice, bob, room_id)
 }
 
+/// Drop everything queued for `recipient`.
+fn lose(queue: &Arc<Mutex<PendingToDeviceMessages>>, recipient: &Client) -> usize {
+    queue
+        .lock()
+        .unwrap()
+        .get_mut(recipient.user_id().unwrap())
+        .and_then(|devices| devices.remove(recipient.device_id().unwrap()))
+        .map_or(0, |messages| messages.len())
+}
+
 /// The SDK's typed state setters (room name, power levels) are sent as photon
 /// events and reach the other member.
 #[async_test]
@@ -237,6 +247,204 @@ async fn test_rejoin_after_kick_shows_the_whole_state() {
         .collect();
     joined.sort();
     assert_eq!(joined, [alice.user_id().unwrap().to_owned(), bob_id]);
+}
+
+/// An event whose parents were lost in transit is held back, the parents are
+/// requested from the sender, and all of them then appear in order.
+#[async_test]
+async fn test_lost_events_are_fetched_when_a_child_arrives() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id) = joined_pair(&server, &queue).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+
+    // Two of alice's messages never reach bob; the third does and is parked.
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice_room.send(RoomMessageEventContent::text_plain("one")).await.unwrap();
+    alice_room.send(RoomMessageEventContent::text_plain("two")).await.unwrap();
+    assert_eq!(lose(&queue, &bob), 2);
+    alice_room.send(RoomMessageEventContent::text_plain("three")).await.unwrap();
+    drop(traffic);
+    // Bob asks alice for the parents.
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    assert_eq!(relay(&server, &queue, &bob).await, 1);
+    assert!(timeline_bodies(&bob, &room_id).await.is_empty());
+    drop(traffic);
+    // Alice answers; bob shows all three.
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    assert_eq!(relay(&server, &queue, &bob).await, 1);
+    assert_eq!(timeline_bodies(&bob, &room_id).await, ["one", "two", "three"]);
+    drop(traffic);
+}
+
+/// A kick whose parent event was lost is still applied: the kicker answers
+/// the kicked user's request for the events leading up to the kick.
+#[async_test]
+async fn test_kick_that_outran_its_parents_still_lands() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id) = joined_pair(&server, &queue).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+
+    // Bob misses a rename, then gets the kick built on it, which parks.
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice_room.set_name("renamed".to_owned()).await.unwrap();
+    assert_eq!(lose(&queue, &bob), 1);
+    alice_room.kick_user(bob.user_id().unwrap(), None).await.unwrap();
+    drop(traffic);
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    // The kick, and the key of the fresh Megolm session it is encrypted
+    // under.
+    assert_eq!(relay(&server, &queue, &bob).await, 2);
+    drop(traffic);
+    let bob_room = bob.get_room(&room_id).unwrap();
+    assert_eq!(bob_room.state(), RoomState::Joined);
+
+    // Bob's no longer a member, but alice still answers for what led up to
+    // the kick, so bob learns he's out.
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    assert_eq!(relay(&server, &queue, &bob).await, 1);
+    drop(traffic);
+    assert_eq!(bob_room.state(), RoomState::Left);
+}
+
+/// A lost event that nothing later refers to is recovered when the sender's
+/// periodic resync announces its DAG heads.
+#[async_test]
+async fn test_resync_heads_repair_a_quiet_room() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id) = joined_pair(&server, &queue).await;
+
+    // Alice's last message is lost and nothing follows it.
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice
+        .get_room(&room_id)
+        .unwrap()
+        .send(RoomMessageEventContent::text_plain("lost"))
+        .await
+        .unwrap();
+    assert_eq!(lose(&queue, &bob), 1);
+    // Her periodic resync tells bob her heads.
+    alice.photon().resync().await.unwrap();
+    drop(traffic);
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    assert_eq!(relay(&server, &queue, &bob).await, 1);
+    drop(traffic);
+    // Bob asked for the unknown head (his own heads are behind, so no reply);
+    // alice answers.
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    assert_eq!(relay(&server, &queue, &bob).await, 1);
+    assert_eq!(timeline_bodies(&bob, &room_id).await, ["lost"]);
+    let alice_heads =
+        alice.photon().with_dag_for_testing(&room_id, |d| d.event_extremities()).await;
+    let bob_heads = bob.photon().with_dag_for_testing(&room_id, |d| d.event_extremities()).await;
+    assert_eq!(alice_heads, bob_heads);
+    drop(traffic);
+}
+
+/// Only one request for missing events is open per peer: a second request
+/// waits for the answer to the first and then asks for what is still
+/// missing.
+#[async_test]
+async fn test_second_repair_ask_follows_the_first_answer() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id) = joined_pair(&server, &queue).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+
+    // Two lost messages, each announced by a resync; bob asks for each
+    // before either answer arrives.
+    for body in ["lost1", "lost2"] {
+        let traffic =
+            server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+        alice_room.send(RoomMessageEventContent::text_plain(body)).await.unwrap();
+        assert_eq!(lose(&queue, &bob), 1);
+        alice.photon().resync().await.unwrap();
+        drop(traffic);
+        let traffic =
+            server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+        assert_eq!(relay(&server, &queue, &bob).await, 1);
+        drop(traffic);
+    }
+    // One ask is in flight per peer, so the second waits for the first
+    // answer, then goes out with what's still missing.
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    drop(traffic);
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    assert_eq!(relay(&server, &queue, &bob).await, 1);
+    drop(traffic);
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    assert_eq!(relay(&server, &queue, &bob).await, 1);
+    assert_eq!(timeline_bodies(&bob, &room_id).await, ["lost1", "lost2"]);
+    drop(traffic);
+}
+
+/// A member's new device learns of the room from another member's resync,
+/// fetches its state, and then fetches the history that later events refer
+/// to.
+#[async_test]
+async fn test_new_device_bootstraps_room_and_fetches_history() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id) = joined_pair(&server, &queue).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice_room.send(RoomMessageEventContent::text_plain("before")).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    drop(traffic);
+
+    // Bob logs in on a new device, which holds no photon state.
+    let bob2 = server.set_up_new_device_for_encryption(&bob, "B0B2".into(), vec![&alice]).await;
+    bob2.photon().set_require_cross_signed_devices(false);
+    bob2.update_tracked_users_for_testing([alice.user_id().unwrap()]).await;
+    server.mock_sync().ok_and_run(&bob2, |_| {}).await;
+    assert!(bob2.get_room(&room_id).is_none());
+
+    // Alice's resync reaches it; it asks her for the room.
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice.photon().resync().await.unwrap();
+    drop(traffic);
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    assert_eq!(relay(&server, &queue, &bob2).await, 1);
+    drop(traffic);
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    assert_eq!(relay(&server, &queue, &bob2).await, 1);
+    let bob2_room = bob2.get_room(&room_id).expect("bootstrapped");
+    assert_eq!(bob2_room.state(), RoomState::Joined);
+    assert_eq!(bob2_room.name().as_deref(), Some("photon"));
+
+    // Alice's next message cites history the bundle didn't carry; the new
+    // device fetches it.
+    alice_room.send(RoomMessageEventContent::text_plain("hello")).await.unwrap();
+    drop(traffic);
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    // Alice's Megolm key, then the event.
+    assert_eq!(relay(&server, &queue, &bob2).await, 2);
+    drop(traffic);
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    assert_eq!(relay(&server, &queue, &bob2).await, 1);
+    assert_eq!(timeline_bodies(&bob2, &room_id).await, ["before", "hello"]);
+    drop(traffic);
 }
 
 /// Two events sent concurrently end up in the same order in both clients'
