@@ -1305,6 +1305,49 @@ impl Photon {
         self.with_loaded(|mls| Ok(mls.provider.storage.encryption_key_pair_count())).await.unwrap()
     }
 
+    /// A room's epoch extremities, the current first, each with the commit
+    /// that opened it, for a heads announcement.
+    pub(crate) async fn extremity_heads(
+        &self,
+        room_id: &RoomId,
+    ) -> Vec<super::transport::EpochHead> {
+        self.with_loaded(|mls| {
+            Ok(mls.epochs.get(room_id).map_or_else(Vec::new, |held| {
+                std::iter::once(&held.current)
+                    .chain(&held.siblings)
+                    .map(|e| super::transport::EpochHead {
+                        epoch: ruma::serde::Base64::new(e.0.clone()),
+                        commit: held.opened_by(e).cloned(),
+                    })
+                    .collect()
+            }))
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Of a peer's announced epoch extremities, those we hold no partition
+    /// for (every epoch, if we hold no group for the room).
+    pub(crate) async fn unheld_heads(
+        &self,
+        room_id: &RoomId,
+        theirs: &[super::transport::EpochHead],
+    ) -> Vec<super::transport::EpochHead> {
+        self.with_loaded(|mls| {
+            Ok(theirs
+                .iter()
+                .filter(|h| {
+                    mls.epochs
+                        .get(room_id)
+                        .is_none_or(|held| !held.holds(&DmlsEpoch(h.epoch.as_bytes().to_vec())))
+                })
+                .cloned()
+                .collect())
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// Test access to a room's extremities, the current epoch id first.
     #[cfg(any(test, feature = "testing"))]
     pub async fn extremities_for_testing(&self, room_id: &RoomId) -> Vec<Vec<u8>> {

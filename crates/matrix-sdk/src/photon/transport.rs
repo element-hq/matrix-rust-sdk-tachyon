@@ -56,6 +56,17 @@ pub struct PhotonSyncContent {
     pub body: SyncBody,
 }
 
+/// An MLS epoch extremity in a [`SyncBody::Heads`]: its id and the commit
+/// event that opened it (absent for genesis or a Welcome's epoch).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct EpochHead {
+    /// The DMLS epoch id.
+    pub epoch: ruma::serde::Base64,
+    /// The commit event that opened it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<OwnedEventId>,
+}
+
 /// The messages of [`PhotonSyncContent`].
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,6 +76,10 @@ pub enum SyncBody {
     Heads {
         /// Event and state extremities.
         heads: Vec<OwnedEventId>,
+        /// The MLS epoch extremities (fermion), so a peer that holds the
+        /// DAG but not the group's epochs can tell.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        epochs: Vec<EpochHead>,
         /// Set on the answer, so it isn't answered again.
         #[serde(default)]
         reply: bool,

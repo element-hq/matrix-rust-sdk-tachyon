@@ -22,7 +22,7 @@ use super::{
     dag::RoomDag,
     event::{Pdu, PduWire},
     members,
-    transport::{PhotonInviteContent, PhotonSyncContent, SyncBody},
+    transport::{EpochHead, PhotonInviteContent, PhotonSyncContent, SyncBody},
 };
 
 /// How long a room's outstanding `get_missing` holds off the next one to
@@ -68,11 +68,38 @@ impl Photon {
             let (heads, users) = found;
             let content = PhotonSyncContent {
                 room_id: room_id.to_owned(),
-                body: SyncBody::Heads { heads, reply: false },
+                body: SyncBody::Heads {
+                    heads,
+                    epochs: self.epoch_heads(room_id).await,
+                    reply: false,
+                },
             };
             self.send_sync_to_users(&users, &content).await?;
         }
         Ok(())
+    }
+
+    /// Our MLS epoch extremities for a heads announcement; none without
+    /// fermion.
+    async fn epoch_heads(&self, room_id: &RoomId) -> Vec<EpochHead> {
+        #[cfg(feature = "experimental-fermion")]
+        return self.extremity_heads(room_id).await;
+        #[cfg(not(feature = "experimental-fermion"))]
+        {
+            let _ = room_id;
+            Vec::new()
+        }
+    }
+
+    /// Of a peer's epoch extremities, those we do not hold.
+    async fn epochs_unheld(&self, room_id: &RoomId, theirs: &[EpochHead]) -> Vec<EpochHead> {
+        #[cfg(feature = "experimental-fermion")]
+        return self.unheld_heads(room_id, theirs).await;
+        #[cfg(not(feature = "experimental-fermion"))]
+        {
+            let _ = room_id;
+            theirs.to_vec()
+        }
     }
 
     /// A repair message arrived.
@@ -104,8 +131,8 @@ impl Photon {
         let PhotonSyncContent { room_id, body } = content;
         debug!(%sender, device = %device.device_id(), kind = body.kind(), "photon: sync message");
         match body {
-            SyncBody::Heads { heads, reply } => {
-                self.on_heads(&room_id, &sender, &device, heads, reply).await
+            SyncBody::Heads { heads, epochs, reply } => {
+                self.on_heads(&room_id, &sender, &device, heads, epochs, reply).await
             }
             SyncBody::GetMissing { mut want, have, parked } => {
                 // The room knows the asker by its member id.
@@ -171,6 +198,7 @@ impl Photon {
         sender: &UserId,
         device: &Peer,
         theirs: Vec<OwnedEventId>,
+        epochs: Vec<EpochHead>,
         reply: bool,
     ) -> Result<Ingested> {
         let found = self.with_dag(room_id, |dag| Ok(heads(dag))).await?;
@@ -187,11 +215,37 @@ impl Photon {
         // missing, whichever peer the event waiting on it came from.
         let mut want = unknown;
         want.extend(self.missing_parents(room_id, None).await?);
+        // An epoch extremity of theirs we do not hold: fetch the commit
+        // that opened it if we lack it; if we hold the commit, the groups
+        // have diverged (we refused or failed to apply it), which only a
+        // commit of theirs that resolves it, or a re-Welcome, can mend.
+        let unheld = self.epochs_unheld(room_id, &epochs).await;
+        for head in &unheld {
+            match &head.commit {
+                Some(id)
+                    if !want.contains(id)
+                        && self
+                            .unknown(room_id, std::slice::from_ref(id))
+                            .await?
+                            .is_some_and(|u| !u.is_empty()) =>
+                {
+                    want.push(id.clone())
+                }
+                Some(id) => {
+                    warn!(%room_id, %sender, commit = %id, "photon: a peer lives on an epoch we hold the commit of but not the epoch")
+                }
+                None => {
+                    debug!(%room_id, %sender, "photon: a peer lives on an epoch we do not hold, with no commit to fetch")
+                }
+            }
+        }
         if !want.is_empty() {
             self.request_missing(room_id, device, want).await?;
         }
         if !reply && mine.iter().any(|id| !theirs.contains(id)) {
-            self.send_sync(device, room_id, SyncBody::Heads { heads: mine, reply: true }).await?;
+            let epochs = self.epoch_heads(room_id).await;
+            self.send_sync(device, room_id, SyncBody::Heads { heads: mine, epochs, reply: true })
+                .await?;
         }
         Ok(Ingested::Accepted)
     }
@@ -227,6 +281,8 @@ impl Photon {
             .filter_map(|wire| Pdu::from_wire(wire).ok())
             .filter(|pdu| pdu.room_id() == room_id)
             .collect();
+        #[cfg(any(test, feature = "testing"))]
+        self.state().fetched.lock().await.extend(pending.iter().map(|p| p.event_id.clone()));
         let mut verified = Vec::new();
         loop {
             let (hit, rest): (Vec<_>, Vec<_>) =

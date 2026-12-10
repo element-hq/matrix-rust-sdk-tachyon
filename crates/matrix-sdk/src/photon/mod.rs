@@ -214,6 +214,10 @@ pub(crate) struct PhotonState {
     /// How long an unanswered `get_missing` holds off asking the same peer
     /// again (see [`repair`]).
     ask_timeout_ms: AtomicU64,
+    /// Every event id a peer sent us by repair or Welcome history, read or
+    /// not: what crossed the wire in plaintext.
+    #[cfg(any(test, feature = "testing"))]
+    fetched: Mutex<Vec<OwnedEventId>>,
     /// How many timeline events [`Photon::show`] has injected, ever.
     #[cfg(any(test, feature = "testing"))]
     shown_timeline: AtomicU64,
@@ -435,6 +439,13 @@ impl Photon {
     /// again (default 90 s).
     pub fn set_ask_timeout_ms(&self, ms: u64) {
         self.state().ask_timeout_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Test access: every event id peers have sent this device by repair or
+    /// Welcome history, whether or not it was kept.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn fetched_for_testing(&self) -> Vec<OwnedEventId> {
+        self.state().fetched.lock().await.clone()
     }
 
     /// Test access: how many timeline events `show` has injected, ever.
