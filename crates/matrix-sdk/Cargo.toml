@@ -58,6 +58,17 @@ qrcode = ["e2e-encryption", "matrix-sdk-base/qrcode"]
 automatic-room-key-forwarding = ["e2e-encryption", "matrix-sdk-base/automatic-room-key-forwarding"]
 experimental-send-custom-to-device = ["e2e-encryption", "matrix-sdk-base/experimental-send-custom-to-device"]
 
+# Photon: rooms held by the clients rather than a homeserver. Each client
+# keeps the room's event DAG, authorises events and resolves state itself,
+# and exchanges events as encrypted to-device messages. See
+# docs/photon/DESIGN.md.
+experimental-photon = [
+    "experimental-send-custom-to-device",
+    "matrix-sdk-base/experimental-photon",
+    "matrix-sdk-indexeddb?/experimental-photon",
+    "matrix-sdk-sqlite?/experimental-photon",
+    "ruma/state-res",
+]
 # Enable experimental support for encrypting state events; see
 # https://github.com/matrix-org/matrix-rust-sdk/issues/5397.
 experimental-encrypted-state-events = [
