@@ -723,14 +723,15 @@ fn mock_keys_signature_upload(keys: Arc<Mutex<Keys>>) -> impl Fn(&Request) -> Re
 
         for (user, signed_keys) in params.0 {
             for (key_id, raw_key) in signed_keys.iter() {
-                // Try to find a field in keys.master.
-                if let Some(existing_master_key) = keys.master.get_mut(&user) {
+                // Try to find a field in keys.master. A key id that does
+                // not parse as a key name is not a cross-signing key.
+                if let Some(existing_master_key) = keys.master.get_mut(&user)
+                    && let Ok(key_name) = key_id.try_into()
+                {
                     let mut existing = existing_master_key.deserialize().unwrap();
 
-                    let target = CrossSigningKeyId::from_parts(
-                        ruma::SigningKeyAlgorithm::Ed25519,
-                        key_id.try_into().unwrap(),
-                    );
+                    let target =
+                        CrossSigningKeyId::from_parts(ruma::SigningKeyAlgorithm::Ed25519, key_name);
 
                     if existing.keys.contains_key(&target) {
                         let param: CrossSigningKey = serde_json::from_str(raw_key.get()).unwrap();

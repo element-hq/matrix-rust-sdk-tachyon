@@ -40,6 +40,8 @@ mod latest_event;
 mod matrix_auth;
 mod media;
 mod notification;
+#[cfg(feature = "experimental-photon")]
+mod photon;
 mod refresh_token;
 mod room;
 mod room_preview;
