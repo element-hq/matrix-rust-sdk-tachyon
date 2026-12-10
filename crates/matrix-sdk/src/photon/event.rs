@@ -289,16 +289,18 @@ impl Pdu {
 
     /// Render as a sync timeline/state event for injection into the SDK.
     pub fn to_sync_event(&self) -> Raw<AnySyncTimelineEvent> {
-        self.to_sync_event_with(None, None)
+        self.to_sync_event_with(None, None, None)
     }
 
     /// Like [`Self::to_sync_event`], with optional `unsigned` fields:
     /// `transaction_id`, so that an event we sent replaces its local echo;
-    /// and `prev_content` for a state event (see
+    /// `fermion_epoch`, the MLS epoch (hex) the event was decrypted under,
+    /// for a UI to show; and `prev_content` for a state event (see
     /// [`RoomDag::prev_content`](super::dag::RoomDag::prev_content)).
     pub fn to_sync_event_with(
         &self,
         txn_id: Option<&TransactionId>,
+        epoch: Option<&str>,
         prev_content: Option<&RawJsonValue>,
     ) -> Raw<AnySyncTimelineEvent> {
         let mut value = serde_json::to_value(&self.wire).expect("wire serializes");
@@ -310,6 +312,9 @@ impl Pdu {
         let mut unsigned = serde_json::Map::new();
         if let Some(txn_id) = txn_id {
             unsigned.insert("transaction_id".to_owned(), txn_id.as_str().into());
+        }
+        if let Some(epoch) = epoch {
+            unsigned.insert("fermion_epoch".to_owned(), epoch.into());
         }
         if let Some(prev) = prev_content.and_then(|p| serde_json::from_str(p.get()).ok()) {
             unsigned.insert("prev_content".to_owned(), prev);

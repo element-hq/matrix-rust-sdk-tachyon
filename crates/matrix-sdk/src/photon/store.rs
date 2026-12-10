@@ -121,7 +121,12 @@ impl Photon {
         changes.contents = pdus
             .iter()
             .map(|pdu| {
-                TimelineEvent::from_plaintext(pdu.to_sync_event_with(None, dag.prev_content(pdu)))
+                let epoch = self.state().epoch_of(&pdu.event_id);
+                TimelineEvent::from_plaintext(pdu.to_sync_event_with(
+                    None,
+                    epoch.as_deref(),
+                    dag.prev_content(pdu),
+                ))
             })
             .collect();
         store.photon_save(dag.room_id(), changes).await.map_err(store_error)?;
@@ -208,9 +213,11 @@ impl Photon {
     ///
     /// If `reader` is given, only events that user is entitled to read are
     /// included: every state event (an invitee is sent the whole state DAG
-    /// anyway), and messages sent while the reader was joined or invited.
-    /// Without this filter any current member could fetch the room's
-    /// earlier history in plaintext.
+    /// anyway, and a commit's parents may include joins concurrent with the
+    /// reader's invite), and messages sent while the reader was joined or
+    /// invited. Without this filter any current member could fetch the
+    /// room's earlier history in plaintext, which would defeat MLS forward
+    /// secrecy.
     pub(crate) async fn events_for(
         &self,
         room_id: &RoomId,

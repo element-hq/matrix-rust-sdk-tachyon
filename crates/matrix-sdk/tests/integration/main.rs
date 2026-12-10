@@ -40,7 +40,9 @@ mod latest_event;
 mod matrix_auth;
 mod media;
 mod notification;
-#[cfg(feature = "experimental-photon")]
+// Photon rooms over Olm and Megolm. With fermion the same rooms run over
+// MLS, and `fermion.rs` covers them instead.
+#[cfg(all(feature = "experimental-photon", not(feature = "experimental-fermion")))]
 mod photon;
 mod refresh_token;
 mod room;
