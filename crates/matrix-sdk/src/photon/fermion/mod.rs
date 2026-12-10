@@ -1222,6 +1222,9 @@ pub(crate) struct State {
     /// The rooms whose member event of ours is being re-issued for its
     /// inbox key.
     inbox_refreshing: std::sync::Mutex<std::collections::HashSet<OwnedRoomId>>,
+    /// The mailboxes we read and the tokens that pay for them.
+    #[cfg(feature = "experimental-axion")]
+    pub(crate) mailboxes: crate::photon::axion::Mailboxes,
     /// How many sealed messages we took in, ever (a test probe).
     sealed: AtomicUsize,
     /// Sync messages Olm-encrypted to a device of our own (none, where
@@ -1301,6 +1304,8 @@ impl Default for State {
             usurper: Default::default(),
             succession: Default::default(),
             inbox_refreshing: Default::default(),
+            #[cfg(feature = "experimental-axion")]
+            mailboxes: Default::default(),
             sealed: AtomicUsize::new(0),
             olm_to_own: AtomicUsize::new(0),
             refusals: AtomicUsize::new(0),
