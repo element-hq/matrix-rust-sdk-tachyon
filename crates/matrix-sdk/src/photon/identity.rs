@@ -22,13 +22,16 @@
 //! signs an event, and a device can only write if it holds the
 //! self-signing key.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use ruma::{OwnedUserId, UserId, events::room::member::MembershipState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use tracing::debug;
 use vodozemac::{Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature};
+
+use super::{Result, dag::RoomDag};
 
 /// The domain of a member id. Reserved by RFC 2606: never a server.
 pub const MEMBER_KEY_DOMAIN: &str = "key.invalid";
@@ -251,6 +254,156 @@ pub fn locators_in(content: &str) -> Vec<OwnedUserId> {
         .filter_map(|l| serde_json::from_value::<Locator>(l.clone()).ok())
         .filter_map(|l| l.crypto_user())
         .collect()
+}
+
+/// The crypto users of `member` in the room: its locators, or itself when
+/// it is an address. Empty for a member key the room's state does not know.
+pub fn locators_of(dag: &mut RoomDag, member: &UserId) -> Result<Vec<OwnedUserId>> {
+    if !is_member_key(member) {
+        return Ok(vec![member.to_owned()]);
+    }
+    let state = dag.current_state()?;
+    let Some(id) = state.get(&("m.room.member".to_owned(), member.to_string())) else {
+        return Ok(Vec::new());
+    };
+    let Some(pdu) = dag.get(id)? else { return Ok(Vec::new()) };
+    Ok(locators_in(pdu.wire.content.get()))
+}
+
+/// The identity fields (`account_key`, `locators`) of `member`'s current
+/// member event, to copy into the member event that replaces it. A kick or
+/// ban written by someone else must still carry the member's locators, or
+/// nobody could alias or reach the member afterwards.
+pub fn identity_fields(dag: &mut RoomDag, member: &UserId) -> Result<Map<String, Value>> {
+    let mut fields = Map::new();
+    if !is_member_key(member) {
+        return Ok(fields);
+    }
+    let state = dag.current_state()?;
+    let Some(id) = state.get(&("m.room.member".to_owned(), member.to_string())) else {
+        return Ok(fields);
+    };
+    let Some(pdu) = dag.get(id)? else { return Ok(fields) };
+    let content: Value = serde_json::from_str(pdu.wire.content.get())?;
+    for key in [ACCOUNT_KEY, LOCATORS] {
+        if let Some(value) = content.get(key) {
+            fields.insert(key.to_owned(), value.clone());
+        }
+    }
+    Ok(fields)
+}
+
+/// Whether `user` is one of `member`'s addresses in the room.
+pub fn reaches(dag: &mut RoomDag, member: &UserId, user: &UserId) -> Result<bool> {
+    Ok(member == user || locators_of(dag, member)?.iter().any(|u| u == user))
+}
+
+/// The member id the room knows an address by: a member whose state key is
+/// the address, or whose locators include it.
+pub fn member_of(dag: &mut RoomDag, user: &UserId) -> Result<Option<OwnedUserId>> {
+    let state = dag.current_state()?;
+    if state.contains_key(&("m.room.member".to_owned(), user.to_string())) {
+        return Ok(Some(user.to_owned()));
+    }
+    for (member, locators) in member_locators(dag)?.iter() {
+        if locators.iter().any(|u| u == user) {
+            return Ok(Some(member.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Each member id of a room with its crypto users (see
+/// [`member_locators`]).
+pub type MemberLocators = Vec<(OwnedUserId, Vec<OwnedUserId>)>;
+
+/// Every member in the current state (whatever its membership) with its
+/// crypto users. Cached on the DAG per state.
+pub fn member_locators(dag: &mut RoomDag) -> Result<Arc<MemberLocators>> {
+    let state = dag.current_state()?;
+    if let Some((of, locators)) = &dag.locators
+        && Arc::ptr_eq(of, &state)
+    {
+        return Ok(locators.clone());
+    }
+    let ids: Vec<_> = state
+        .iter()
+        .filter(|((event_type, _), _)| event_type == "m.room.member")
+        .map(|(_, id)| id.clone())
+        .collect();
+    let mut out = Vec::new();
+    for pdu in dag.get_all(ids.iter())? {
+        let Some(state_key) = &pdu.wire.state_key else { continue };
+        let Ok(member) = OwnedUserId::try_from(state_key.as_str()) else { continue };
+        let locators = if is_member_key(&member) {
+            locators_in(pdu.wire.content.get())
+        } else {
+            vec![member.clone()]
+        };
+        out.push((member, locators));
+    }
+    let out = Arc::new(out);
+    dag.locators = Some((state, out.clone()));
+    Ok(out)
+}
+
+/// Members with one of `memberships`, as crypto users, deduplicated.
+pub fn member_users(
+    dag: &mut RoomDag,
+    memberships: &[MembershipState],
+) -> Result<Vec<OwnedUserId>> {
+    let state = dag.current_state()?;
+    member_users_in(dag, &state, memberships)
+}
+
+/// [`member_users`], in `state` instead of the current one.
+pub fn member_users_in(
+    dag: &mut RoomDag,
+    state: &super::dag::StateMap,
+    memberships: &[MembershipState],
+) -> Result<Vec<OwnedUserId>> {
+    let ids: Vec<_> = state
+        .iter()
+        .filter(|((event_type, _), _)| event_type == "m.room.member")
+        .map(|(_, id)| id.clone())
+        .collect();
+    let mut users: Vec<OwnedUserId> = Vec::new();
+    for pdu in dag.get_all(ids.iter())? {
+        let Some(state_key) = &pdu.wire.state_key else { continue };
+        let Ok(member) = OwnedUserId::try_from(state_key.as_str()) else { continue };
+        let content: Value = serde_json::from_str(pdu.wire.content.get())?;
+        let membership = content
+            .get("membership")
+            .and_then(Value::as_str)
+            .map(MembershipState::from)
+            .unwrap_or(MembershipState::Leave);
+        if !memberships.contains(&membership) {
+            continue;
+        }
+        let locators =
+            if is_member_key(&member) { locators_in(pdu.wire.content.get()) } else { vec![member] };
+        if locators.is_empty() {
+            debug!(?state_key, "photon: member key with no locators");
+        }
+        for user in locators {
+            if !users.contains(&user) {
+                users.push(user);
+            }
+        }
+    }
+    users.sort();
+    Ok(users)
+}
+
+/// The alias under which the base store and the UI see each member key:
+/// its first locator. Mxid-shaped member ids need no alias and have no
+/// entry.
+pub fn aliases(dag: &mut RoomDag) -> Result<BTreeMap<String, String>> {
+    Ok(member_locators(dag)?
+        .iter()
+        .filter(|(member, _)| is_member_key(member))
+        .filter_map(|(member, locators)| Some((member.to_string(), locators.first()?.to_string())))
+        .collect())
 }
 
 /// The `unsigned` field that holds the original values of the fields
