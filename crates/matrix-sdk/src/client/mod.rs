@@ -410,6 +410,11 @@ pub(crate) struct ClientInner {
     /// A central cache for events.
     pub(crate) event_cache: OnceCell<EventCache>,
 
+    /// State of the photon layer (rooms held by clients and exchanged as
+    /// encrypted to-device messages).
+    #[cfg(feature = "experimental-photon")]
+    pub(crate) photon: crate::photon::PhotonState,
+
     /// End-to-end encryption related state.
     #[cfg(feature = "e2e-encryption")]
     pub(crate) e2ee: EncryptionData,
@@ -536,6 +541,8 @@ impl ClientInner {
             well_known_lookup_disabled: StdRwLock::new(well_known_lookup_disabled),
             sync_beat: event_listener::Event::new(),
             event_cache: OnceCell::new(),
+            #[cfg(feature = "experimental-photon")]
+            photon: crate::photon::PhotonState::new(),
             send_queue_data: send_queue,
             latest_events: OnceCell::new(),
             #[cfg(feature = "e2e-encryption")]
