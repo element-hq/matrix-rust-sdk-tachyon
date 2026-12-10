@@ -314,6 +314,15 @@ pub(crate) async fn joined_pair_with(
     server: &MatrixMockServer,
     queue: &Arc<Mutex<PendingToDeviceMessages>>,
 ) -> (Client, Client, OwnedRoomId, MockArbiter) {
+    joined_pair_in(server, queue, false).await
+}
+
+/// [`joined_pair_with`], in a sequenced room if `vanilla_mls`.
+pub(crate) async fn joined_pair_in(
+    server: &MatrixMockServer,
+    queue: &Arc<Mutex<PendingToDeviceMessages>>,
+    vanilla_mls: bool,
+) -> (Client, Client, OwnedRoomId, MockArbiter) {
     server.mock_fermion_key_packages().await;
     let arbiter = server.mock_fermion_arbiter().await;
     server.mock_crypto_endpoints_preset().await;
@@ -327,7 +336,7 @@ pub(crate) async fn joined_pair_with(
     let room_id = {
         let _traffic =
             server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
-        let room_id = alice.photon().create_room(Some("fermion")).await.unwrap();
+        let room_id = alice.photon().create_room_with(Some("fermion"), vanilla_mls).await.unwrap();
         let alice_room = alice.get_room(&room_id).unwrap();
         alice_room.invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
         alice.photon().reconcile(&room_id).await.unwrap();
