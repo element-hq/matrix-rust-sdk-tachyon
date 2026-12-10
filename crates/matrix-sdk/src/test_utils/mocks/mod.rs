@@ -106,6 +106,9 @@ struct Keys {
         OwnedUserId,
         BTreeMap<OwnedDeviceId, BTreeMap<OwnedOneTimeKeyId, Raw<OneTimeKey>>>,
     >,
+    /// Devices whose last one-time key is handed out again and again, as a
+    /// server does with a fallback key.
+    never_exhausted: std::collections::BTreeSet<(OwnedUserId, OwnedDeviceId)>,
     /// Whether `/keys/query` returns a user's devices only to that user.
     devices_to_owner_only: bool,
 }
