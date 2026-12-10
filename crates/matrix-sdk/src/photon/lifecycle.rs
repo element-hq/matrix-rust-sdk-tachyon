@@ -9,10 +9,11 @@
 //! the bundle, renders an invite shell, and on join authors a join on the
 //! heads it knows and injects the history it has.
 
+use matrix_sdk_base::{RoomState, deserialized_responses::EncryptionInfo};
 use ruma::{
     OwnedRoomId, RoomId, UserId,
     events::{
-        StaticEventContent as _,
+        AnyStrippedStateEvent, StaticEventContent as _, ToDeviceEvent,
         room::{
             create::RoomCreateEventContent,
             join_rules::{JoinRule, RoomJoinRulesEventContent},
@@ -21,16 +22,29 @@ use ruma::{
             power_levels::RoomPowerLevelsEventContent,
         },
     },
+    serde::Raw,
 };
-use tracing::{info, instrument};
+use serde_json::json;
+use tracing::{info, instrument, warn};
 
 use super::{
-    Photon, Result, author_into,
+    Ingested, Photon, Result, author_into,
     dag::RoomDag,
     event::{Pdu, PduWire, ROOM_VERSION, RULES},
     identity::{self, Locator, is_member_key, member_content},
     transport::PhotonInviteContent,
 };
+
+/// State types shown in an invite shell.
+const STRIPPED_TYPES: &[&str] = &[
+    "m.room.create",
+    "m.room.join_rules",
+    "m.room.name",
+    "m.room.topic",
+    "m.room.avatar",
+    "m.room.canonical_alias",
+    "m.room.encryption",
+];
 
 impl Photon {
     /// Create a room: create, creator join, power levels, join rules and
@@ -177,8 +191,326 @@ impl Photon {
         self.send_event(room_id, "m.room.member", Some(member.as_str()), &content).await?;
         Ok(())
     }
+
+    /// An Olm-encrypted invite bundle arrived.
+    pub(crate) async fn receive_invite(
+        &self,
+        event: ToDeviceEvent<PhotonInviteContent>,
+        info: Option<EncryptionInfo>,
+        claim: Option<String>,
+    ) -> Result<Ingested> {
+        let sender = match self.authenticate(&event.sender, info.as_ref()).await {
+            Ok(sender) => sender,
+            Err(reason) => return Ok(Ingested::Dropped(reason)),
+        };
+        self.check_devices(&sender, claim).await;
+        self.ingest_invite(&sender, event.content).await
+    }
+
+    /// Verify and adopt an invite bundle from the authenticated `sender`.
+    /// A room we already hold (we left or were removed) takes the bundle's
+    /// events into its DAG rather than being replaced by it: the inviter may
+    /// be behind us, and replacing would lose history and roll state back.
+    pub(crate) async fn ingest_invite(
+        &self,
+        sender: &UserId,
+        bundle: PhotonInviteContent,
+    ) -> Result<Ingested> {
+        let mxid = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
+        let member = self.member_id().await?;
+        let me = [member, mxid];
+        let room_id = bundle.room_id.clone();
+        if self.client.get_room(&room_id).is_some_and(|room| room.state() == RoomState::Joined) {
+            return Ok(Ingested::Ignored("already joined".into()));
+        }
+        let pdus: Vec<Pdu> = bundle
+            .events
+            .iter()
+            .filter_map(|wire| Pdu::from_wire(wire.clone()).ok())
+            .filter(|pdu| pdu.room_id() == room_id)
+            .collect();
+        let merged = self
+            .with_dag(&room_id, |dag| {
+                let leftovers = dag.accept_all_with_gaps(pdus.clone())?;
+                if !leftovers.is_empty() {
+                    warn!(count = leftovers.len(), "photon: invite bundle events we couldn't take");
+                }
+                invite_shell(dag, &me, sender)
+            })
+            .await?;
+        let held = merged.is_some();
+        let stripped = match merged {
+            Some(shell) => shell,
+            None => {
+                let (mut dag, leftovers) = RoomDag::from_wires(bundle.events)?;
+                if !leftovers.is_empty() {
+                    warn!(count = leftovers.len(), "photon: invite bundle had orphan events");
+                }
+                if dag.room_id() != room_id {
+                    return Ok(Ingested::Dropped(
+                        "bundle's create does not hash to its room id".into(),
+                    ));
+                }
+                let shell = invite_shell(&mut dag, &me, sender)?;
+                if shell.is_some() {
+                    self.insert_dag(dag).await?;
+                }
+                shell
+            }
+        };
+        // The resolved state must show `sender` inviting us.
+        let Some(stripped) = stripped else {
+            return Ok(Ingested::Dropped(format!("state does not show {sender} inviting us")));
+        };
+        info!(%room_id, %sender, merged = held, "photon trace: adopted invite bundle");
+        self.client.photon_inject_invite(&room_id, stripped).await?;
+        info!(%room_id, %sender, "photon: invited");
+        Ok(Ingested::Accepted)
+    }
+}
+
+/// The invite shell (the room's basics plus both member events) if the DAG's
+/// resolved state shows `sender` inviting `me`.
+fn invite_shell(
+    dag: &mut RoomDag,
+    me: &[ruma::OwnedUserId],
+    sender: &UserId,
+) -> Result<Option<Vec<Raw<AnyStrippedStateEvent>>>> {
+    let state = dag.current_state()?;
+    // Our member event (under whichever of our ids), by a member the
+    // authenticated sender is an address of.
+    let mut invited_as = None;
+    let mut inviter = None;
+    for id in me {
+        let Some(event_id) = state.get(&("m.room.member".to_owned(), id.to_string())) else {
+            continue;
+        };
+        let Some((membership, by)) = dag.get(event_id)?.and_then(|pdu| {
+            Some((super::membership_of(&pdu.wire.content)?, pdu.wire.sender.clone()))
+        }) else {
+            continue;
+        };
+        if membership == MembershipState::Invite && identity::reaches(dag, &by, sender)? {
+            invited_as = Some(id.clone());
+            inviter = Some(by);
+            break;
+        }
+    }
+    let (Some(invited_as), Some(inviter)) = (invited_as, inviter) else { return Ok(None) };
+    let aliases = identity::aliases(dag)?;
+    let mut stripped: Vec<Raw<AnyStrippedStateEvent>> = Vec::new();
+    for ((event_type, state_key), event_id) in state.iter() {
+        let shown = STRIPPED_TYPES.contains(&event_type.as_str())
+            || (event_type == "m.room.member"
+                && (state_key == invited_as.as_str() || state_key == inviter.as_str()));
+        if shown && let Some(pdu) = dag.get(event_id)? {
+            let mut json = json!({
+                "type": pdu.wire.event_type,
+                "state_key": pdu.wire.state_key,
+                "sender": pdu.wire.sender,
+                "content": pdu.wire.content,
+            });
+            identity::alias_event(&mut json, &aliases);
+            stripped.push(Raw::from_json(serde_json::value::to_raw_value(&json)?));
+        }
+    }
+    Ok(Some(stripped))
 }
 
 fn raw(value: &impl serde::Serialize) -> serde_json::Result<Box<serde_json::value::RawValue>> {
     serde_json::value::to_raw_value(value)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use matrix_sdk_test::async_test;
+    use ruma::{OwnedUserId, owned_user_id, user_id};
+    use serde_json::json;
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path_regex},
+    };
+
+    use super::*;
+    use crate::{photon::dag::Verdict, test_utils::logged_in_client_with_server};
+
+    const ALICE: &str = "@alice:example.org";
+
+    fn pdu(
+        dag: &RoomDag,
+        sender: &str,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: serde_json::Value,
+    ) -> Pdu {
+        Pdu::from_wire(PduWire {
+            event_type: event_type.into(),
+            content: serde_json::value::to_raw_value(&content).unwrap(),
+            state_key: state_key.map(ToOwned::to_owned),
+            sender: OwnedUserId::try_from(sender).unwrap(),
+            origin_server_ts: ruma::MilliSecondsSinceUnixEpoch::now(),
+            room_id: Some(dag.room_id().to_owned()),
+            prev_events: dag.event_extremities(),
+            prev_state_events: dag.state_extremities(),
+            hashes: None,
+            signatures: None,
+        })
+        .unwrap()
+    }
+
+    /// Nobody has devices: key queries are empty and nothing is sent.
+    async fn mock_no_devices(server: &wiremock::MockServer) {
+        Mock::given(method("POST"))
+            .and(path_regex("/_matrix/client/.*/keys/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"device_keys": {}})))
+            .mount(server)
+            .await;
+    }
+
+    #[async_test]
+    async fn test_create_room_and_invite() {
+        let (client, server) = logged_in_client_with_server().await;
+        client.photon().set_require_cross_signed_devices(false);
+        mock_no_devices(&server).await;
+        let photon = client.photon();
+        let me = client.user_id().unwrap().to_owned();
+
+        let room_id = photon.create_room(Some("photon")).await.unwrap();
+        let room = client.get_room(&room_id).unwrap();
+        assert!(room.is_photon());
+        assert_eq!(room.state(), RoomState::Joined);
+        assert_eq!(room.name().as_deref(), Some("photon"));
+        assert!(room.is_state_fully_synced() || room.are_members_synced());
+        let (cache, _) = client.event_cache().unwrap().room(&room_id).await.unwrap();
+        // Create, join, power levels, join rules, name.
+        assert_eq!(cache.subscribe().await.unwrap().0.len(), 5);
+
+        let bob = user_id!("@bob:example.org");
+        room.invite_user_by_id(bob).await.unwrap();
+        let invitee = room.get_member_no_sync(bob).await.unwrap().expect("bob is a member");
+        assert_eq!(*invitee.membership(), MembershipState::Invite);
+        let joined_and_invited = photon
+            .with_dag(&room_id, |dag| {
+                super::super::members(dag, &[MembershipState::Join, MembershipState::Invite])
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(joined_and_invited, {
+            let mut v = vec![owned_user_id!("@bob:example.org"), me];
+            v.sort();
+            v
+        });
+
+        room.kick_user(bob, Some("bye")).await.unwrap();
+        let kicked = room.get_member_no_sync(bob).await.unwrap().unwrap();
+        assert_eq!(*kicked.membership(), MembershipState::Leave);
+
+        // Banning a user who was never in the room is authorised.
+        let banned = photon
+            .set_membership(&room_id, user_id!("@carol:example.org"), MembershipState::Ban, None)
+            .await;
+        assert!(banned.is_ok(), "the creator may ban anyone");
+    }
+
+    #[async_test]
+    async fn test_invite_bundle_then_join_then_kicked() {
+        let (client, server) = logged_in_client_with_server().await;
+        client.photon().set_require_cross_signed_devices(false);
+        mock_no_devices(&server).await;
+        let photon = client.photon();
+        let me = client.user_id().unwrap().to_owned();
+        let alice = owned_user_id!("@alice:example.org");
+
+        // Alice's room, with an invite for us.
+        let mut dag = RoomDag::new(crate::photon::event::tests::create()).unwrap();
+        for (t, k, c) in [
+            ("m.room.member", ALICE, json!({"membership": "join"})),
+            ("m.room.join_rules", "", json!({"join_rule": "invite"})),
+            ("m.room.name", "", json!({"name": "alice's"})),
+            ("m.room.message", "", json!({"body": "hello", "msgtype": "m.text"})),
+        ] {
+            let sk = (t != "m.room.message").then_some(k);
+            assert_eq!(dag.accept(pdu(&dag, ALICE, t, sk, c)).unwrap(), Verdict::Accepted);
+        }
+        let room_id = dag.room_id().to_owned();
+
+        // A bundle from someone who did not invite us is dropped.
+        let bundle = PhotonInviteContent { room_id: room_id.clone(), events: dag.state_wires() };
+        assert!(matches!(
+            photon.ingest_invite(&alice, bundle).await.unwrap(),
+            Ingested::Dropped(_)
+        ));
+
+        dag.accept(pdu(
+            &dag,
+            ALICE,
+            "m.room.member",
+            Some(me.as_str()),
+            json!({"membership": "invite"}),
+        ))
+        .unwrap();
+        let bundle = PhotonInviteContent { room_id: room_id.clone(), events: dag.state_wires() };
+        // Bob relaying alice's bundle is dropped too: the inviter must be
+        // the authenticated sender.
+        assert!(matches!(
+            photon.ingest_invite(user_id!("@bob:example.org"), bundle.clone()).await.unwrap(),
+            Ingested::Dropped(_)
+        ));
+        assert_eq!(photon.ingest_invite(&alice, bundle).await.unwrap(), Ingested::Accepted);
+
+        let room = client.get_room(&room_id).unwrap();
+        assert_eq!(room.state(), RoomState::Invited);
+        assert!(room.is_photon());
+        assert_eq!(room.name().as_deref(), Some("alice's"));
+        assert_eq!(room.invite_details().await.unwrap().inviter_id, alice);
+
+        // A message arriving while we're invited is kept but not shown.
+        let late =
+            pdu(&dag, ALICE, "m.room.message", None, json!({"body": "psst", "msgtype": "m.text"}));
+        dag.accept(late.clone()).unwrap();
+        assert_eq!(photon.ingest(&alice, late).await.unwrap(), Ingested::Accepted);
+
+        room.join().await.unwrap();
+        assert_eq!(room.state(), RoomState::Joined);
+        let (cache, _) = client.event_cache().unwrap().room(&room_id).await.unwrap();
+        let events = cache.subscribe().await.unwrap().0;
+        // create, alice join, join rules, name, invite, psst, our join
+        // ("hello" was a message before the bundle: not shared).
+        assert_eq!(
+            events.len(),
+            7,
+            "{:?}",
+            events.iter().map(|e| e.event_id()).collect::<Vec<_>>()
+        );
+        let our_join =
+            photon.with_dag(&room_id, |d| Ok(d.event_extremities())).await.unwrap().unwrap();
+        assert_eq!(our_join.len(), 1);
+
+        // Alice kicks us: the room flips to left.
+        let kick =
+            pdu(&dag, ALICE, "m.room.member", Some(me.as_str()), json!({"membership": "leave"}));
+        // Alice's DAG doesn't know our join yet; our DAG accepts her kick as a
+        // fork.
+        assert_eq!(photon.ingest(&alice, kick.clone()).await.unwrap(), Ingested::Accepted);
+        photon.flush_for_testing().await;
+        assert_eq!(room.state(), RoomState::Left);
+
+        // She re-invites us from her DAG, which still lacks our join: the
+        // bundle merges into ours rather than replacing it.
+        dag.accept(kick).unwrap();
+        dag.accept(pdu(
+            &dag,
+            ALICE,
+            "m.room.member",
+            Some(me.as_str()),
+            json!({"membership": "invite"}),
+        ))
+        .unwrap();
+        let bundle = PhotonInviteContent { room_id: room_id.clone(), events: dag.state_wires() };
+        assert_eq!(photon.ingest_invite(&alice, bundle).await.unwrap(), Ingested::Accepted);
+        assert_eq!(room.state(), RoomState::Invited);
+        let kept = photon.with_dag(&room_id, |d| Ok(d.contains(&our_join[0])?)).await.unwrap();
+        assert_eq!(kept, Some(true), "our join survives the re-invite");
+    }
 }

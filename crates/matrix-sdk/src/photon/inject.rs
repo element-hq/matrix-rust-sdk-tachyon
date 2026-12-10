@@ -11,7 +11,7 @@ use matrix_sdk_base::{RequestedRequiredStates, RoomState};
 use ruma::{
     OwnedRoomId, RoomId, UInt,
     api::client::sync::sync_events::msc4186 as http,
-    events::{AnySyncStateEvent, AnySyncTimelineEvent, StateEventType},
+    events::{AnyStrippedStateEvent, AnySyncStateEvent, AnySyncTimelineEvent, StateEventType},
     serde::Raw,
 };
 use tracing::{debug, instrument};
@@ -40,6 +40,20 @@ impl Client {
         room.required_state = update.state;
         room.timeline = update.timeline;
         room.bump_stamp = update.bump_stamp;
+        self.photon_process(room_id.to_owned(), room).await
+    }
+
+    /// Inject a photon invite: renders an invited room shell from stripped
+    /// state.
+    #[instrument(skip(self, invite_state))]
+    pub(crate) async fn photon_inject_invite(
+        &self,
+        room_id: &RoomId,
+        invite_state: Vec<Raw<AnyStrippedStateEvent>>,
+    ) -> Result<()> {
+        self.mark_photon(room_id, RoomState::Invited).await?;
+        let mut room = http::response::Room::new();
+        room.invite_state = Some(invite_state);
         self.photon_process(room_id.to_owned(), room).await
     }
 
@@ -214,5 +228,36 @@ mod tests {
         let (cached, _) = cache.subscribe().await.unwrap();
         assert_eq!(cached.len(), 4);
         assert_eq!(cached[3].event_id(), Some(&*msg.event_id));
+    }
+
+    #[async_test]
+    async fn test_injected_invite_renders_invited_shell() {
+        let (client, _server) = logged_in_client_with_server().await;
+        let create = create();
+        let room_id = create.room_id();
+        let me = client.user_id().unwrap().to_owned();
+        let stripped = |event_type: &str, state_key: &str, content: serde_json::Value| {
+            Raw::new(&json!({
+                "type": event_type, "state_key": state_key, "sender": "@alice:example.org",
+                "content": content,
+            }))
+            .unwrap()
+            .cast_unchecked()
+        };
+        client
+            .photon_inject_invite(
+                &room_id,
+                vec![
+                    stripped("m.room.create", "", json!({"room_version": "12"})),
+                    stripped("m.room.name", "", json!({"name": "photon"})),
+                    stripped("m.room.member", me.as_str(), json!({"membership": "invite"})),
+                ],
+            )
+            .await
+            .unwrap();
+        let room = client.get_room(&room_id).unwrap();
+        assert!(room.is_photon());
+        assert_eq!(room.state(), RoomState::Invited);
+        assert_eq!(room.name().as_deref(), Some("photon"));
     }
 }
