@@ -317,3 +317,232 @@ fn submit(dag: &mut RoomDag, pdu: Pdu) -> Result<Pdu> {
         Verdict::Duplicate => unreachable!("fresh timestamp"),
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use matrix_sdk_test::async_test;
+    use serde_json::json;
+
+    use super::*;
+    use crate::{photon::event::tests::create, test_utils::logged_in_client};
+
+    const ALICE: &str = "@alice:example.org";
+
+    fn pdu(
+        dag: &RoomDag,
+        sender: &str,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: serde_json::Value,
+    ) -> Pdu {
+        Pdu::from_wire(PduWire {
+            event_type: event_type.into(),
+            content: serde_json::value::to_raw_value(&content).unwrap(),
+            state_key: state_key.map(ToOwned::to_owned),
+            sender: OwnedUserId::try_from(sender).unwrap(),
+            origin_server_ts: MilliSecondsSinceUnixEpoch::now(),
+            room_id: Some(dag.room_id().to_owned()),
+            prev_events: dag.event_extremities(),
+            prev_state_events: dag.state_extremities(),
+            hashes: None,
+            signatures: None,
+        })
+        .unwrap()
+    }
+
+    /// A room created by alice in which `me` (the test client) is joined.
+    async fn room_with(client: &Client) -> (RoomDag, OwnedRoomId) {
+        let me = client.user_id().unwrap().to_owned();
+        let mut dag = RoomDag::new(create()).unwrap();
+        for (t, k, c) in [
+            ("m.room.member", ALICE, json!({"membership": "join"})),
+            ("m.room.join_rules", "", json!({"join_rule": "invite"})),
+            ("m.room.member", me.as_str(), json!({"membership": "invite"})),
+        ] {
+            assert_eq!(dag.accept(pdu(&dag, ALICE, t, Some(k), c)).unwrap(), Verdict::Accepted);
+        }
+        let join = pdu(
+            &dag,
+            me.as_str(),
+            "m.room.member",
+            Some(me.as_str()),
+            json!({"membership": "join"}),
+        );
+        assert_eq!(dag.accept(join).unwrap(), Verdict::Accepted);
+        let room_id = dag.room_id().to_owned();
+        let all = dag.linearize().unwrap().into_iter().cloned().collect::<Vec<_>>();
+        // A room of mxids, as a client without cross-signing makes.
+        client.photon().set_require_cross_signed_devices(false);
+        client.photon().insert_dag(dag.clone()).await.unwrap();
+        client.photon().inject(&room_id, &all.iter().collect::<Vec<_>>()).await.unwrap();
+        (dag, room_id)
+    }
+
+    /// Random forks (three replicas authoring concurrently, syncing now and
+    /// then) fed to a store-backed DAG in shuffled batches from a cold cache
+    /// must resolve as an in-memory DAG does, and the temporal state table
+    /// must give every state event its own state after.
+    #[async_test]
+    async fn test_store_backed_dag_matches_in_memory_under_forks() {
+        for seed in 1..=15 {
+            check_forks(seed).await;
+        }
+    }
+
+    async fn check_forks(seed: u64) {
+        let mut rng = seed;
+        let mut next = move |n: usize| {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 33) as usize) % n
+        };
+        let users = [ALICE, "@bob:example.org", "@carol:example.org", "@dave:example.org"];
+        let at = |pdu: Pdu, ts: u64| {
+            let mut wire = pdu.wire;
+            wire.origin_server_ts =
+                MilliSecondsSinceUnixEpoch((1_700_000_000_000 + ts).try_into().unwrap());
+            Pdu::from_wire(wire).unwrap()
+        };
+
+        let client = logged_in_client(None).await;
+        let photon = client.photon();
+        let mut base = RoomDag::new(create()).unwrap();
+        let mut setup = vec![
+            (ALICE, "m.room.member", ALICE, json!({"membership": "join"})),
+            (ALICE, "m.room.join_rules", "", json!({"join_rule": "invite"})),
+        ];
+        for user in &users[1..] {
+            setup.push((ALICE, "m.room.member", user, json!({"membership": "invite"})));
+            setup.push((user, "m.room.member", user, json!({"membership": "join"})));
+        }
+        // Ranked moderators, so kicks, re-invites and rejoins mostly pass and
+        // contend across forks.
+        setup.push((
+            ALICE,
+            "m.room.power_levels",
+            "",
+            json!({"users": {users[1]: 75, users[2]: 60}}),
+        ));
+        for (i, (sender, t, k, c)) in setup.into_iter().enumerate() {
+            let event = at(pdu(&base, sender, t, Some(k), c), i as u64);
+            assert_eq!(base.accept(event).unwrap(), Verdict::Accepted);
+        }
+        let room_id = base.room_id().to_owned();
+        photon.set_require_cross_signed_devices(false);
+        photon.insert_dag(base.clone()).await.unwrap();
+
+        let mut replicas = [base.clone(), base.clone(), base.clone()];
+        let mut made: Vec<Pdu> = Vec::new();
+        for step in 0..150u64 {
+            let r = next(3);
+            if next(6) == 0 {
+                let from = replicas[next(3)].all_events().unwrap().into_iter().cloned().collect();
+                replicas[r].accept_all(from).unwrap();
+                continue;
+            }
+            let sender = users[next(4)];
+            let target = users[1 + next(3)];
+            let (t, k, c) = match next(6) {
+                0 => ("m.room.message", None, json!({"body": step})),
+                1 => ("m.room.name", Some(""), json!({"name": format!("n{step}")})),
+                2 => ("m.room.member", Some(target), json!({"membership": "leave"})),
+                3 => ("m.room.member", Some(target), json!({"membership": "invite"})),
+                4 => ("m.room.member", Some(sender), json!({"membership": "join"})),
+                _ => ("m.room.power_levels", Some(""), json!({"users": {target: 50}})),
+            };
+            // Overlapping timestamps, so concurrent events interleave in the
+            // canonical order and late state events get spliced in.
+            let event = at(pdu(&replicas[r], sender, t, k, c), 100 + step * 10 + next(60) as u64);
+            replicas[r].accept(event.clone()).unwrap();
+            made.push(event);
+        }
+
+        let mut shuffle = |mut v: Vec<Pdu>| {
+            for i in (1..v.len()).rev() {
+                v.swap(i, next(i + 1));
+            }
+            v
+        };
+        let mut reference = base.clone();
+        assert!(reference.accept_all(shuffle(made.clone())).unwrap().is_empty());
+
+        let mut pending = shuffle(made.clone());
+        let mut stalled = 0;
+        while !pending.is_empty() {
+            let take = (1 + next(8)).min(pending.len());
+            let batch: Vec<Pdu> = pending.drain(..take).collect();
+            // Now and then from a cold start; otherwise the working set
+            // carries on, trimmed whenever it outgrows the (test-sized) cap.
+            if next(4) == 0 {
+                photon.state().dags.lock().await.clear();
+            }
+            let left = photon
+                .with_dag(&room_id, |d| Ok(d.accept_all(batch.clone())?))
+                .await
+                .unwrap()
+                .unwrap();
+            stalled = if left.len() == batch.len() { stalled + 1 } else { 0 };
+            assert!(stalled <= pending.len() + 1, "seed {seed}: stuck with {} left", pending.len());
+            pending.extend(left);
+        }
+
+        photon.state().dags.lock().await.clear();
+        let stored = photon.with_dag(&room_id, |d| Ok(d.current_state()?)).await.unwrap().unwrap();
+        assert_eq!(*stored, *reference.current_state().unwrap(), "seed {seed}: current state");
+
+        let store = photon.store().await.unwrap();
+        for event in reference.all_events().unwrap() {
+            let stored_rejected = photon
+                .with_dag(&room_id, |d| Ok(d.get(&event.event_id)?.map(|p| p.rejected)))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored_rejected,
+                Some(event.rejected),
+                "seed {seed}: verdict of {}",
+                event.event_id
+            );
+            if !event.is_state() || event.rejected {
+                continue;
+            }
+            let time = photon
+                .with_dag(&room_id, |d| Ok(d.time_of(&event.event_id)?.unwrap().to_owned()))
+                .await
+                .unwrap()
+                .unwrap();
+            let rows = store.photon_state_at(&room_id, &time).await.unwrap();
+            let stored: StateMap =
+                rows.into_iter().map(|r| ((r.event_type, r.state_key), r.event_id)).collect();
+            assert_eq!(
+                stored,
+                *reference.state_after_of(&event.event_id).unwrap(),
+                "seed {seed}: state after {}",
+                event.event_id
+            );
+        }
+    }
+
+    /// A redaction takes effect only for the target's sender or a user
+    /// with the `redact` power level.
+    #[async_test]
+    async fn test_a_redaction_needs_the_target_sender_or_power() {
+        let client = logged_in_client(None).await;
+        let (mut dag, _) = room_with(&client).await;
+        let me = client.user_id().unwrap().to_owned();
+        let text = json!({"msgtype": "m.text", "body": "hi"});
+        let hers = pdu(&dag, ALICE, "m.room.message", None, text.clone());
+        let mine = pdu(&dag, me.as_str(), "m.room.message", None, text);
+        for p in [&hers, &mine] {
+            assert_eq!(dag.accept(p.clone()).unwrap(), Verdict::Accepted);
+        }
+        let redaction = |dag: &RoomDag, by: &str, of: &Pdu| {
+            pdu(dag, by, "m.room.redaction", None, json!({"redacts": of.event_id}))
+        };
+        let cases =
+            [(me.as_str(), &hers, true), (me.as_str(), &mine, false), (ALICE, &mine, false)];
+        for (by, of, refused) in cases {
+            let r = redaction(&dag, by, of);
+            assert_eq!(dag.unauthorised_redaction(&r).unwrap(), refused, "{by}");
+        }
+    }
+}
