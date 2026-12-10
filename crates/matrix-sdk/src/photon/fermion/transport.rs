@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use matrix_sdk_common::executor::spawn;
 use openmls::{
     group::dmls::dmls_message::DmlsMessageIn,
     prelude::{tls_codec::Deserialize as _, *},
@@ -337,6 +338,18 @@ impl Photon {
             self.request_parents(room_id, &device).await?;
         }
         Ok(outcome)
+    }
+
+    /// Retry the room's messages that waited for an epoch, now that commits
+    /// have landed. On its own task: a retried message may carry the next
+    /// commit, which retries again.
+    pub(crate) fn retry_future_later(&self, room_id: &RoomId) {
+        let client = self.client.downgrade();
+        let room_id = room_id.to_owned();
+        spawn(async move {
+            let Some(client) = client.get() else { return };
+            client.photon().retry_future(&room_id).await;
+        });
     }
 
     async fn retry_future(&self, room_id: &RoomId) {

@@ -189,7 +189,6 @@ impl Photon {
     /// Claim and verify a KeyPackage of each of `devices`. Devices that have
     /// none on the server, or whose package fails to verify, are left out
     /// (and logged); the caller tries again another time.
-    #[allow(dead_code)] // Until the first commit that adds a device.
     pub(crate) async fn claim_key_packages(
         &self,
         devices: &[Device],

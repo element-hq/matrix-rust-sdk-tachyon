@@ -28,7 +28,7 @@
 //! to send inline.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -227,10 +227,67 @@ impl Epochs {
         }
     }
 
+    /// The index of the ruling naming `epoch`'s commit, if we hold one and
+    /// still trust the arbiter.
+    fn ruling_index(&self, epoch: &DmlsEpoch) -> Option<u64> {
+        if self.equivocated {
+            return None;
+        }
+        let name = self.name_of(epoch)?;
+        self.rulings.iter().find(|r| r.canonical == name).map(|r| r.index)
+    }
+
+    /// The extremity a fork is resolved on: the one on the branch the
+    /// arbiter heard of first, by the lowest ruling index of any commit on
+    /// the branch since the fork point (so a late commit on an old epoch
+    /// cannot unseat a branch ruled long before it); a branch without a
+    /// ruling loses to any with one. Between those, the lowest epoch id.
+    pub(crate) fn winner(&self) -> &DmlsEpoch {
+        let chains: Vec<Vec<&DmlsEpoch>> = std::iter::once(&self.current)
+            .chain(&self.siblings)
+            .map(|e| self.ancestry(e))
+            .collect();
+        let shared = |e: &DmlsEpoch| chains.iter().all(|c| c.contains(&e));
+        chains
+            .iter()
+            .min_by_key(|chain| {
+                let first = chain
+                    .iter()
+                    .take_while(|e| !shared(e))
+                    .filter_map(|e| self.ruling_index(e))
+                    .min();
+                (first.unwrap_or(u64::MAX), chain[0].clone())
+            })
+            .map(|chain| chain[0])
+            .expect("the current epoch is always an extremity")
+    }
+
+    /// `epoch` and its ancestors, nearest first, as far as we remember.
+    fn ancestry<'a>(&'a self, mut epoch: &'a DmlsEpoch) -> Vec<&'a DmlsEpoch> {
+        let mut out = vec![epoch];
+        while let Some((_, parent)) = self.parents.iter().find(|(e, _)| e == epoch) {
+            if out.len() > APPLIED {
+                break;
+            }
+            epoch = parent;
+            out.push(epoch);
+        }
+        out
+    }
+
     /// The commit event that opened `epoch`, if we remember it (not for
     /// genesis, nor the epoch a Welcome brought us into).
     pub(crate) fn opened_by(&self, epoch: &DmlsEpoch) -> Option<&OwnedEventId> {
         self.opened.iter().find(|(e, _)| e == epoch).map(|(_, id)| id)
+    }
+
+    pub(crate) fn author_of(&self, epoch: &DmlsEpoch) -> Option<OwnedUserId> {
+        self.started.iter().find(|(e, _, _)| e == epoch).map(|(_, a, _)| a.clone())
+    }
+
+    /// The epoch's name to the arbiter.
+    pub(crate) fn name_of(&self, epoch: &DmlsEpoch) -> Option<&str> {
+        self.started.iter().find(|(e, _, _)| e == epoch).map(|(_, _, n)| n.as_str())
     }
 
     pub(crate) fn is_tainted(&self, epoch: &DmlsEpoch) -> bool {
@@ -306,6 +363,28 @@ impl Epochs {
             self.siblings.push(new);
         }
         moved
+    }
+
+    pub(crate) fn was_applied(&self, event_id: &EventId) -> bool {
+        self.applied.iter().any(|e| e == event_id)
+    }
+
+    /// Record a commit event as applied; whether it already was.
+    pub(crate) fn note_applied(&mut self, event_id: &EventId) -> bool {
+        if self.was_applied(event_id) {
+            return true;
+        }
+        self.refused.retain(|r| r.event_id != event_id);
+        // Never forget a commit whose base we still hold: the DAG walk
+        // would apply it again, onto a past epoch, and open a fork of the
+        // room as it was then. Each applied commit opened one epoch, which
+        // is held for longer than its base, so keeping one entry per held
+        // epoch (when that is more than `APPLIED`) covers them all.
+        if self.applied.len() >= APPLIED.max(self.all().count() + 1) {
+            self.applied.remove(0);
+        }
+        self.applied.push(event_id.to_owned());
+        false
     }
 }
 
@@ -410,6 +489,37 @@ impl Mls {
         Ok(())
     }
 
+    /// Keep a group a Welcome put us in while we already hold the room's
+    /// group: a second add of us, on a fork of the branch that added us
+    /// first (each adder's Welcome carries its own branch). Its epoch joins
+    /// the extremities like a commit's would, resolving what its commit
+    /// says it resolves (the commit itself we cannot apply, its base being
+    /// one we never held), and the fork rule picks the branch like any
+    /// other. Whether the epoch was already held.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn track_sibling(
+        &mut self,
+        room_id: &RoomId,
+        mut group: DmlsGroup,
+        base: &DmlsEpoch,
+        resolves: &[DmlsEpoch],
+        author: &UserId,
+        name: &str,
+        event_id: &EventId,
+    ) -> Result<bool> {
+        let epoch = group.derive_epoch_id(self.provider.crypto()).map_err(mls_err)?;
+        let held = self.epochs.get_mut(room_id).expect("held");
+        if held.holds(&epoch) {
+            return Ok(true);
+        }
+        compact(&self.provider, &mut group, &epoch)?;
+        if held.advance(base, resolves, epoch, author, name, Some(event_id), false) {
+            self.groups.insert(room_id.to_owned(), group);
+        }
+        self.epochs_dirty = true;
+        Ok(false)
+    }
+
     /// Drop the HPKE key pairs of leaves we hold at no epoch. The store's
     /// global index keeps every key a commit path ever wrote; a commit on
     /// a held epoch needs only our leaf's key there (the rest of the path
@@ -437,6 +547,44 @@ impl Mls {
             }
         }
         let _ = self.provider.storage.gc_encryption_keys_except(&retain);
+    }
+
+    /// Forget a room's group and delete the partitions holding it.
+    pub(crate) fn drop_group(&mut self, room_id: &RoomId) {
+        let held = self.untrack(room_id);
+        self.forget(held);
+    }
+
+    /// Stop following a room's group, its partitions kept until
+    /// [`Self::forget`]: for a group about to be replaced by one tracked
+    /// in between (whose keys the sweep then keeps).
+    pub(crate) fn untrack(&mut self, room_id: &RoomId) -> Option<Epochs> {
+        self.groups.remove(room_id);
+        self.pending.remove(room_id);
+        self.epochs_dirty = true;
+        self.epochs.remove(room_id)
+    }
+
+    /// Delete the partitions of a group no longer followed.
+    pub(crate) fn forget(&mut self, held: Option<Epochs>) {
+        if let Some(held) = held {
+            for epoch in held.all() {
+                let _ = self
+                    .provider
+                    .storage
+                    .storage_provider_for_epoch(epoch.clone())
+                    .delete_epoch_data();
+            }
+            self.gc_keys();
+        }
+    }
+
+    /// Record a commit event as applied in a room.
+    pub(crate) fn note_applied(&mut self, room_id: &RoomId, event_id: &EventId) {
+        if let Some(held) = self.epochs.get_mut(room_id) {
+            held.note_applied(event_id);
+            self.epochs_dirty = true;
+        }
     }
 
     /// Delete the partitions that left the extremity set more than
@@ -566,25 +714,47 @@ impl Mls {
 /// Per-client fermion state, inside [`super::PhotonState`].
 pub(crate) struct State {
     mls: Mutex<Option<Mls>>,
+    /// One reconcile at a time (see [`arbiter`]).
+    reconciling: Mutex<()>,
     parked: member::Parked,
+    inline_limit: blob::InlineLimit,
+    /// The room our Welcomes claim to be for, if a test says so.
+    #[cfg(any(test, feature = "testing"))]
+    welcome_room: std::sync::Mutex<Option<OwnedRoomId>>,
+    /// How long a member other than the lowest leaf waits before committing.
+    commit_delay_ms: AtomicU64,
     /// How long a partition outlives its epoch's place in the extremity set.
     retire_ms: AtomicU64,
     /// How long a fallback KeyPackage's bundle outlives its successor's
     /// upload.
     key_package_grace_ms: AtomicU64,
+    /// Rooms with a delayed reconcile pending: one at a time per room.
+    delayed: Mutex<BTreeSet<OwnedRoomId>>,
+    /// How many forks in a row we resolved in each room without seeing it
+    /// whole in between: what the wait before the next doubles by.
+    restless: std::sync::Mutex<BTreeMap<OwnedRoomId, u32>>,
 }
 
 impl Default for State {
     fn default() -> Self {
         State {
             mls: Default::default(),
+            reconciling: Default::default(),
             parked: Default::default(),
+            inline_limit: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            welcome_room: Default::default(),
+            commit_delay_ms: AtomicU64::new(10_000),
             retire_ms: AtomicU64::new(RETIRE_MS),
             key_package_grace_ms: AtomicU64::new(KEY_PACKAGE_GRACE_MS),
+            delayed: Default::default(),
+            restless: Default::default(),
         }
     }
 }
 
+pub mod arbiter;
+pub mod blob;
 pub mod keys;
 pub mod member;
 pub mod transport;
@@ -717,6 +887,50 @@ pub(crate) fn verify_identity(
     Some((identity.user_id, identity.device_id))
 }
 
+/// The devices a room's group should hold leaves for, and the members
+/// whose devices we could not see when we looked.
+#[derive(Default)]
+pub(crate) struct Wanted {
+    pub(crate) devices:
+        BTreeMap<(OwnedUserId, OwnedDeviceId), crate::encryption::identities::Device>,
+    /// Joined or invited members with no eligible device known to us: their
+    /// server is unreachable (a partition) or they have no keys yet. Their
+    /// leaves cannot be checked, so they are taken on trust from whoever
+    /// signed the Welcome or commit, and checked once the list arrives
+    /// (the next reconcile removes any that do not bind).
+    pub(crate) unknown: BTreeSet<OwnedUserId>,
+}
+
+impl Wanted {
+    /// The wanted device a leaf is bound to, see [`bound_device`].
+    pub(crate) fn bound(
+        &self,
+        credential: &Credential,
+        signature_key: &[u8],
+    ) -> Option<(OwnedUserId, OwnedDeviceId)> {
+        bound_device(credential, signature_key, &self.devices)
+    }
+
+    /// Bound, or a leaf of a member whose devices we cannot see yet.
+    pub(crate) fn accepts(&self, credential: &Credential, signature_key: &[u8]) -> bool {
+        self.bound(credential, signature_key).is_some()
+            || device_of(credential).is_some_and(|(user, _)| self.unknown.contains(&user))
+    }
+}
+
+/// [`verify_identity`] against the device the credential names among
+/// `wanted`, the room's eligible devices: the leaf is one the room wants
+/// and the device vouched for it.
+pub(crate) fn bound_device(
+    credential: &Credential,
+    signature_key: &[u8],
+    wanted: &BTreeMap<(OwnedUserId, OwnedDeviceId), crate::encryption::identities::Device>,
+) -> Option<(OwnedUserId, OwnedDeviceId)> {
+    let claimed = device_of(credential)?;
+    let ed25519 = wanted.get(&claimed)?.ed25519_key()?;
+    verify_identity(credential, signature_key, &ed25519)
+}
+
 /// How far out of order, and how far ahead, a sender's messages may arrive
 /// within an epoch. OpenMLS's defaults (5 behind, 1000 ahead) suit an
 /// ordered channel; to-device delivery after a federation outage replays
@@ -744,6 +958,16 @@ fn sender_ratchet() -> SenderRatchetConfiguration {
 pub(crate) fn create_config() -> MlsGroupCreateConfig {
     MlsGroupCreateConfig::builder()
         .ciphersuite(CIPHERSUITE)
+        .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .use_ratchet_tree_extension(true)
+        .max_past_epochs(PAST_EPOCHS)
+        .sender_ratchet_configuration(sender_ratchet())
+        .build()
+}
+
+/// The same settings for a group joined from a Welcome.
+pub(crate) fn join_config() -> MlsGroupJoinConfig {
+    MlsGroupJoinConfig::builder()
         .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
         .use_ratchet_tree_extension(true)
         .max_past_epochs(PAST_EPOCHS)
@@ -790,6 +1014,28 @@ impl Photon {
                 return Ok(None);
             };
             mls.at(room_id, &current, resolves, author, "", None, false, |g, p, s| {
+                f(g, p, s).map(|r| (r, false))
+            })
+        })
+        .await
+    }
+
+    /// [`Self::with_group_resolving`] on the group at `epoch`, a held
+    /// extremity that need not be the current one: a resolution is built on
+    /// the canonical branch wherever we stand. The epoch a merge starts is
+    /// named `name` to the arbiter.
+    pub(crate) async fn with_group_at_resolving<R>(
+        &self,
+        room_id: &RoomId,
+        epoch: &DmlsEpoch,
+        resolves: &[DmlsEpoch],
+        author: &UserId,
+        name: &str,
+        event_id: &EventId,
+        f: impl FnOnce(&mut DmlsGroup, &Provider, &SignatureKeyPair) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.with_loaded(|mls| {
+            mls.at(room_id, epoch, resolves, author, name, Some(event_id), false, |g, p, s| {
                 f(g, p, s).map(|r| (r, false))
             })
         })
@@ -1090,6 +1336,57 @@ mod tests {
 
     use super::*;
     use crate::test_utils::logged_in_client;
+
+    #[test]
+    fn test_an_applied_commit_is_remembered_while_its_base_is_held() {
+        let alice = user_id!("@alice:example.org");
+        let mut held = Epochs::new(DmlsEpoch(vec![0]), alice, "g", None);
+        let id = |i: u8, j: u8| EventId::parse(format!("$commit-{i}-{j}")).unwrap();
+        // Two full windows of commits, each base still held as a past epoch.
+        for j in 0..2 {
+            for i in 0..=u8::MAX {
+                let base = held.current.clone();
+                let new = DmlsEpoch(vec![1, j, i]);
+                held.advance(&base, &[], new, alice, "c", Some(&id(i, j)), false);
+                held.note_applied(&id(i, j));
+            }
+        }
+        assert!(held.was_applied(&id(0, 0)));
+    }
+
+    #[test]
+    fn test_winner_is_the_branch_ruled_first_not_the_extremity() {
+        let ep = |b: u8| DmlsEpoch(vec![b]);
+        let alice = user_id!("@alice:example.org");
+        let mut held = Epochs::new(ep(0), alice, "g", None);
+        let adv = |held: &mut Epochs, base: u8, new: u8, name: &str| {
+            let id = OwnedEventId::try_from(format!("${name}:example.org")).unwrap();
+            held.advance(&ep(base), &[], ep(new), alice, name, Some(&id), false);
+        };
+        // Mainline g -> a -> b -> c, ruled 1, 2, 4; a stale fork g -> s ruled
+        // 3.
+        adv(&mut held, 0, 1, "a");
+        adv(&mut held, 1, 2, "b");
+        adv(&mut held, 0, 9, "s");
+        adv(&mut held, 2, 3, "c");
+        for (index, name) in [(1, "a"), (2, "b"), (3, "s"), (4, "c")] {
+            held.rulings.push(Ruled {
+                index,
+                name: format!("r{index}"),
+                canonical: name.to_owned(),
+                prev: None,
+            });
+        }
+        assert_eq!(held.siblings, vec![ep(9)]);
+        assert_eq!(held.winner(), &ep(3));
+        // Without the stale fork's ruling it loses outright.
+        held.rulings.retain(|r| r.canonical != "s");
+        assert_eq!(held.winner(), &ep(3));
+        // A ruled fork beats an unruled mainline.
+        held.rulings.clear();
+        held.rulings.push(Ruled { index: 3, name: "r3".into(), canonical: "s".into(), prev: None });
+        assert_eq!(held.winner(), &ep(9));
+    }
 
     #[async_test]
     async fn test_groups_and_signing_key_survive_a_reload() {

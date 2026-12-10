@@ -156,7 +156,7 @@ pub(crate) struct PhotonState {
     #[cfg(not(feature = "experimental-fermion"))]
     handler: OnceLock<[EventHandlerHandle; 3]>,
     #[cfg(feature = "experimental-fermion")]
-    handler: OnceLock<[EventHandlerHandle; 4]>,
+    handler: OnceLock<[EventHandlerHandle; 5]>,
     /// Event ids we asked a peer for, and which device we asked: we may
     /// accept them from any answer until they arrive.
     wanted: Mutex<HashMap<OwnedRoomId, HashMap<OwnedEventId, OwnedDeviceId>>>,
@@ -362,6 +362,17 @@ impl Client {
                 },
             );
             #[cfg(feature = "experimental-fermion")]
+            let welcomes = self.add_event_handler(
+                |event: ToDeviceEvent<fermion::arbiter::FermionWelcomeContent>,
+                 info: Option<EncryptionInfo>,
+                 raw: RawEvent,
+                 client: Client| async move {
+                    let photon = client.photon();
+                    handled(&client, "welcome", photon.receive_welcome(event, info, claim(&raw)))
+                        .await;
+                },
+            );
+            #[cfg(feature = "experimental-fermion")]
             let mls = self.add_event_handler(
                 |event: ToDeviceEvent<fermion::transport::FermionEncryptedContent>,
                  client: Client| async move {
@@ -370,7 +381,7 @@ impl Client {
                 },
             );
             #[cfg(feature = "experimental-fermion")]
-            return [events, invites, sync, mls];
+            return [events, invites, sync, welcomes, mls];
             #[cfg(not(feature = "experimental-fermion"))]
             [events, invites, sync]
         });
@@ -509,6 +520,20 @@ impl Photon {
         let pdu = self.build_event_as(room_id, sender, event_type, state_key, content).await?;
         let users = self.accept_built(room_id, &pdu).await?;
         Ok((pdu, users))
+    }
+
+    /// The first half of [`Self::author`]: the event, built on the room's
+    /// extremities but not yet accepted, so a caller can still drop it.
+    #[cfg(feature = "experimental-fermion")]
+    pub(crate) async fn build_event(
+        &self,
+        room_id: &RoomId,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: &impl Serialize,
+    ) -> Result<Pdu> {
+        let sender = self.member_id().await?;
+        self.build_event_as(room_id, &sender, event_type, state_key, content).await
     }
 
     async fn build_event_as(
@@ -722,6 +747,9 @@ impl Photon {
                 for user in users {
                     eligible.remove(&user);
                 }
+                drop(eligible);
+                #[cfg(feature = "experimental-fermion")]
+                client.photon().reconcile_all_later();
             }
         });
     }
@@ -1392,6 +1420,8 @@ impl Photon {
             bump_stamp: pdus.iter().map(|p| p.wire.origin_server_ts.0).max(),
         };
         self.inject_update(room_id, update).await?;
+        #[cfg(feature = "experimental-fermion")]
+        self.reconcile_later(room_id);
         Ok(())
     }
 
@@ -1462,6 +1492,8 @@ impl Photon {
             bump_stamp: pdus.iter().map(|p| p.wire.origin_server_ts.0).max(),
         };
         self.inject_update(room_id, update).await?;
+        #[cfg(feature = "experimental-fermion")]
+        self.reconcile_later(room_id);
         Ok(())
     }
 
