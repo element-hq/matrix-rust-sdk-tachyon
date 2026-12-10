@@ -3,7 +3,7 @@
 A proto-MSC for the wire behaviour of photon rooms: Matrix rooms held by
 their clients and carried as encrypted to-device messages. It specifies
 the event format, the transport, invites and repair. It does not specify a
-new group key agreement (events are Megolm-encrypted; a later layer
+new group key agreement (events are Megolm-encrypted; `docs/boson/MSC.md`
 replaces that with MLS) and does not hide who talks to whom from a
 homeserver. How the SDK implements it is in [`DESIGN.md`](DESIGN.md).
 Identifiers are unstable.
@@ -324,7 +324,7 @@ Olm-encrypted and addressed to a single device, whose content is
 
 | kind | body | answer |
 |---|---|---|
-| `heads` | `{"heads": [event ids], "reply": bool}` | `get_missing` for unknown heads; own `heads` (with `reply: true`) if they differ and this wasn't a reply |
+| `heads` | `{"heads": [event ids], "epochs": [{epoch, commit}]?, "reply": bool}` | `get_missing` for unknown heads; own `heads` (with `reply: true`) if they differ and this wasn't a reply. `epochs` is used only by rooms encrypted with MLS (`docs/boson/MSC.md` §3) |
 | `get_missing` | `{"want": [event ids], "have": [event ids], "parked": [event ids]?}` | `events` |
 | `events` | `{"events": [wire events], "more": bool, "continued": bool}` | `get_missing` again, once the last chunk (`continued` absent or false) arrives, if `more` and still incomplete |
 | `get_room` | `"get_room"` | `room` |
@@ -426,7 +426,8 @@ sources of truth, the MLS epochs and the room DAG, and has to reconcile
 them: park messages until the epoch they need exists, resolve forks with
 extra commits, and avoid deadlocks between the two kinds of parking.
 Photon has one source of truth, state resolution over `m.room.member`,
-because Megolm keeps no group state.
+because Megolm keeps no group state. (`docs/boson/` adds MLS under photon
+while keeping membership in room state.)
 
 **Stale views behave the same in both.** A sender that has not yet
 processed a removal keeps encrypting to the removed member: with MLS in
