@@ -103,6 +103,13 @@ impl MatrixMockServer {
         )
     }
 
+    /// From now on `/keys/query` returns device keys only for the user
+    /// making the request; for other users it returns their cross-signing
+    /// keys alone.
+    pub fn serve_devices_to_their_owner_only(&self) {
+        self.keys.lock().unwrap().devices_to_owner_only = true;
+    }
+
     /// Makes the server forget about all the one-time-keys for that device.
     pub fn exhaust_one_time_keys(&self, user_id: OwnedUserId, device_id: OwnedDeviceId) {
         let mut keys = self.keys.lock().unwrap();
@@ -254,7 +261,7 @@ impl MatrixMockServer {
 
         Mock::given(method("POST"))
             .and(path_regex(r"^/_matrix/client/.*/keys/query"))
-            .respond_with(mock_keys_query(keys.clone()))
+            .respond_with(mock_keys_query(keys.clone(), token_map.clone()))
             .mount(&self.server)
             .await;
 
@@ -652,7 +659,10 @@ impl MatrixMockServer {
 /// actual homeserver.
 ///
 /// Supports filtering by user id, or no filters at all.
-fn mock_keys_query(keys: Arc<Mutex<Keys>>) -> impl Fn(&Request) -> ResponseTemplate {
+fn mock_keys_query(
+    keys: Arc<Mutex<Keys>>,
+    token_to_user_id_map: Arc<Mutex<BTreeMap<String, OwnedUserId>>>,
+) -> impl Fn(&Request) -> ResponseTemplate {
     move |req| {
         #[derive(Debug, serde::Deserialize)]
         struct Parameters {
@@ -676,6 +686,15 @@ fn mock_keys_query(keys: Arc<Mutex<Keys>>) -> impl Fn(&Request) -> ResponseTempl
                     false
                 }
             })
+        }
+
+        if keys.devices_to_owner_only {
+            let asker = req
+                .headers
+                .get(http::header::AUTHORIZATION)
+                .and_then(|token| token.to_str().ok())
+                .and_then(|token| token_to_user_id_map.lock().unwrap().get(token).cloned());
+            device_keys.retain(|user, _| Some(user) == asker.as_ref());
         }
 
         // Return cross-signing keys only for the users asked about, as a
