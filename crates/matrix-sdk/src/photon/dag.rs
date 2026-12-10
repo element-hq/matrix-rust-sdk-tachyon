@@ -922,3 +922,470 @@ impl RoomDag {
         self.state_after.get(id).cloned()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ruma::{MilliSecondsSinceUnixEpoch, OwnedUserId, UInt, user_id};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const ALICE: &str = "@alice:example.org";
+    const BOB: &str = "@bob:example.org";
+
+    /// Replays a client's room exported with `Photon::export_room`
+    /// (`PHOTON_REPLAY=<file>`) into an in-memory DAG and prints where the
+    /// state it resolves to differs from what the client had.
+    #[test]
+    #[ignore = "debugging aid: needs PHOTON_REPLAY"]
+    fn replay_export() {
+        let path = std::env::var("PHOTON_REPLAY").expect("PHOTON_REPLAY=<export.json>");
+        let export: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let wires: Vec<PduWire> = serde_json::from_value(export["events"].clone()).unwrap();
+        let count = wires.len();
+        let (mut dag, leftovers) = RoomDag::from_wires(wires).unwrap();
+        println!("{count} events, {} left over", leftovers.len());
+        let theirs: StateMap =
+            serde_json::from_value::<Vec<(String, String, OwnedEventId)>>(export["state"].clone())
+                .unwrap()
+                .into_iter()
+                .map(|(t, k, id)| ((t, k), id))
+                .collect();
+        let ours = dag.current_state().unwrap();
+        let slots: BTreeSet<&Slot> = theirs.keys().chain(ours.keys()).collect();
+        let describe = |id: Option<&OwnedEventId>| match id.and_then(|id| dag.nodes.get(id)) {
+            Some(node) => format!(
+                "{} {} by {} (rejected={} soft_failed={}) {}",
+                node.pdu.event_id,
+                node.pdu.wire.event_type,
+                node.pdu.wire.sender,
+                node.pdu.rejected,
+                node.pdu.soft_failed,
+                node.pdu.wire.content.get(),
+            ),
+            None => format!("{id:?}"),
+        };
+        let mut differ = 0;
+        for slot in slots {
+            if theirs.get(slot) != ours.get(slot) {
+                differ += 1;
+                println!(
+                    "{slot:?}\n  client: {}\n  replay: {}",
+                    describe(theirs.get(slot)),
+                    describe(ours.get(slot))
+                );
+            }
+        }
+        println!("{differ} slots differ; state extremities {:?}", dag.state_extremities());
+        // PHOTON_SHOW=<id>,<id>: each event's verdict and the PL and
+        // memberships its state after holds.
+        for id in
+            std::env::var("PHOTON_SHOW").unwrap_or_default().split(',').filter(|s| !s.is_empty())
+        {
+            let id = OwnedEventId::try_from(id).unwrap();
+            println!("{}", describe(Some(&id)));
+            let Some(after) = dag.state_after_of(&id) else { continue };
+            for ((t, k), v) in after.iter() {
+                if t == "m.room.power_levels" || t == "m.room.member" {
+                    println!("    after {t} {k}: {}", describe(Some(v)));
+                }
+            }
+        }
+    }
+
+    /// In a room made by a member key, an event is its sender's only by
+    /// their signature: whoever relays it, and whatever it claims.
+    #[test]
+    fn only_its_senders_signature_makes_an_event_theirs() {
+        use crate::photon::identity::{Signer, tests::signer};
+        let (alice, a) = signer(1);
+        let (_, m) = signer(2);
+        let raw = |v: Value| serde_json::value::to_raw_value(&v).unwrap();
+        let create = PduWire {
+            content: a.delegate(&raw(json!({"room_version": "12"}))).unwrap(),
+            sender: alice.clone(),
+            ..create().wire
+        };
+        assert!(matches!(
+            RoomDag::new(create.clone().sealed(None).unwrap()),
+            Err(DagError::Unsigned(_))
+        ));
+        let mut dag = RoomDag::new(create.sealed(Some(&a)).unwrap()).unwrap();
+        let by = |dag: &RoomDag, sender: &UserId, signer: Option<&Signer>, t: &str, c: Value| {
+            let own = t == "m.room.member";
+            let wire = PduWire {
+                content: if own { a.delegate(&raw(c)).unwrap() } else { raw(c) },
+                state_key: Some(if own { sender.to_string() } else { String::new() }),
+                ..ev(dag, sender.as_str(), t, None, json!({}), 1).wire
+            };
+            wire.sealed(signer).unwrap()
+        };
+        let join = by(&dag, &alice, Some(&a), "m.room.member", json!({"membership": "join"}));
+        assert_eq!(dag.accept(join).unwrap(), Verdict::Accepted);
+
+        // Mallory relays a rename "from Alice": unsigned, then signed by
+        // her own key. Neither is kept, so the real event (the same id)
+        // still gets in.
+        let name = json!({"name": "mine"});
+        let unsigned = by(&dag, &alice, None, "m.room.name", name.clone());
+        let forged = by(&dag, &alice, Some(&m), "m.room.name", name.clone());
+        let real = by(&dag, &alice, Some(&a), "m.room.name", name);
+        assert_eq!(unsigned.event_id, real.event_id);
+        assert!(matches!(dag.accept(unsigned), Err(DagError::Unsigned(_))));
+        assert!(matches!(dag.accept(forged), Err(DagError::Unsigned(_))));
+        assert!(!dag.contains(&real.event_id).unwrap());
+        assert_eq!(dag.accept(real).unwrap(), Verdict::Accepted);
+
+        // Nor can she write Alice a member event, or bring in an mxid.
+        let leave = by(&dag, &alice, Some(&m), "m.room.member", json!({"membership": "leave"}));
+        assert!(matches!(dag.accept(leave), Err(DagError::Unsigned(_))));
+        let bob = user_id!("@bob:example.org");
+        let stray = by(&dag, bob, None, "m.room.topic", json!({"topic": "hi"}));
+        assert!(matches!(dag.accept(stray), Err(DagError::Unsigned(_))));
+    }
+
+    fn ts(n: u64) -> MilliSecondsSinceUnixEpoch {
+        MilliSecondsSinceUnixEpoch(UInt::new(1_700_000_000_000 + n).unwrap())
+    }
+
+    fn create() -> Pdu {
+        Pdu::from_wire(PduWire {
+            event_type: "m.room.create".into(),
+            content: serde_json::value::to_raw_value(&json!({"room_version": "12"})).unwrap(),
+            state_key: Some(String::new()),
+            sender: user_id!("@alice:example.org").to_owned(),
+            origin_server_ts: ts(0),
+            room_id: None,
+            prev_events: vec![],
+            prev_state_events: vec![],
+            hashes: None,
+            signatures: None,
+        })
+        .unwrap()
+    }
+
+    /// Build an event on the DAG's current extremities.
+    fn ev(
+        dag: &RoomDag,
+        sender: &str,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: Value,
+        n: u64,
+    ) -> Pdu {
+        Pdu::from_wire(PduWire {
+            event_type: event_type.into(),
+            content: serde_json::value::to_raw_value(&content).unwrap(),
+            state_key: state_key.map(ToOwned::to_owned),
+            sender: OwnedUserId::try_from(sender).unwrap(),
+            origin_server_ts: ts(n),
+            room_id: Some(dag.room_id().to_owned()),
+            prev_events: dag.event_extremities(),
+            prev_state_events: dag.state_extremities(),
+            hashes: None,
+            signatures: None,
+        })
+        .unwrap()
+    }
+
+    fn send(
+        dag: &mut RoomDag,
+        sender: &str,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: Value,
+        n: u64,
+    ) -> (Pdu, Verdict) {
+        let pdu = ev(dag, sender, event_type, state_key, content, n);
+        let verdict = dag.accept(pdu.clone()).unwrap();
+        (pdu, verdict)
+    }
+
+    fn member(m: &str) -> Value {
+        json!({"membership": m})
+    }
+
+    /// create -> alice joins -> power levels -> join rules -> name
+    fn genesis() -> RoomDag {
+        let mut dag = RoomDag::new(create()).unwrap();
+        assert_eq!(
+            send(&mut dag, ALICE, "m.room.member", Some(ALICE), member("join"), 1).1,
+            Verdict::Accepted
+        );
+        assert_eq!(
+            send(&mut dag, ALICE, "m.room.power_levels", Some(""), json!({"invite": 50}), 2).1,
+            Verdict::Accepted
+        );
+        assert_eq!(
+            send(&mut dag, ALICE, "m.room.join_rules", Some(""), json!({"join_rule": "invite"}), 3)
+                .1,
+            Verdict::Accepted
+        );
+        assert_eq!(
+            send(&mut dag, ALICE, "m.room.name", Some(""), json!({"name": "photon"}), 4).1,
+            Verdict::Accepted
+        );
+        dag
+    }
+
+    fn state_ids(dag: &mut RoomDag) -> Vec<(String, String)> {
+        let mut keys: Vec<_> =
+            dag.current_state().unwrap().keys().map(|(t, k)| (t.to_string(), k.clone())).collect();
+        keys.sort();
+        keys
+    }
+
+    /// `cargo test --release ... bench_concurrent_senders -- --ignored
+    /// --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_concurrent_senders() {
+        use std::time::{Duration, Instant};
+        let users: Vec<String> = (0..20).map(|i| format!("@u{i}:example.org")).collect();
+        let mut main = genesis();
+        let mut n = 10;
+        for u in &users {
+            send(&mut main, ALICE, "m.room.member", Some(u), member("invite"), n);
+            send(&mut main, u, "m.room.member", Some(u), member("join"), n + 1);
+            n += 2;
+        }
+        // Each user authors on its own, periodically refreshed, copy.
+        let mut views: Vec<RoomDag> = users.iter().map(|_| main.clone()).collect();
+        let mut authored = Vec::new();
+        let mut seed = 1u64;
+        let mut rnd = |m: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % m
+        };
+        for _ in 0..1000 {
+            let i = rnd(20) as usize;
+            if rnd(10) == 0 {
+                let missing: Vec<Pdu> = authored
+                    .iter()
+                    .filter(|p: &&Pdu| !views[i].contains(&p.event_id).unwrap())
+                    .cloned()
+                    .collect();
+                views[i].accept_all(missing).unwrap();
+            }
+            n += 1;
+            let (pdu, _) = if rnd(10) == 0 {
+                send(&mut views[i], &users[i], "m.room.topic", Some(""), json!({"topic": n}), n)
+            } else {
+                send(&mut views[i], &users[i], "m.room.message", None, json!({"body": n}), n)
+            };
+            authored.push(pdu);
+        }
+        let mut fresh = main.clone();
+        let (mut accept, mut state, mut linear) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        for pdu in authored {
+            let t = Instant::now();
+            fresh.accept_all(vec![pdu]).unwrap();
+            accept += t.elapsed();
+            let t = Instant::now();
+            fresh.current_state().unwrap();
+            state += t.elapsed();
+            let t = Instant::now();
+            fresh.linearize().unwrap();
+            linear += t.elapsed();
+        }
+        let t = Instant::now();
+        let bytes = serde_json::to_vec(&fresh.to_wires()).unwrap();
+        println!(
+            "1000 events: accept {accept:?}, current_state {state:?}, linearize {linear:?}; \
+             one persist: {} KiB in {:?}",
+            bytes.len() / 1024,
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn genesis_and_messages() {
+        let mut dag = genesis();
+        assert_eq!(
+            state_ids(&mut dag),
+            vec![
+                ("m.room.create".to_owned(), String::new()),
+                ("m.room.join_rules".to_owned(), String::new()),
+                ("m.room.member".to_owned(), ALICE.to_owned()),
+                ("m.room.name".to_owned(), String::new()),
+                ("m.room.power_levels".to_owned(), String::new()),
+            ]
+        );
+        let (msg, verdict) = send(
+            &mut dag,
+            ALICE,
+            "m.room.message",
+            None,
+            json!({"body": "hi", "msgtype": "m.text"}),
+            4,
+        );
+        assert_eq!(verdict, Verdict::Accepted);
+        assert_eq!(dag.event_extremities(), vec![msg.event_id.clone()]);
+        assert_eq!(dag.state_extremities().len(), 1, "a message is not a state extremity");
+        assert_eq!(dag.accept(msg).unwrap(), Verdict::Duplicate);
+        assert_eq!(dag.linearize().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn outsiders_are_rejected_until_invited() {
+        let mut dag = genesis();
+        let (_, v) = send(&mut dag, BOB, "m.room.message", None, json!({"body": "hi"}), 4);
+        assert!(matches!(v, Verdict::Rejected(_)), "{v:?}");
+        let (_, v) = send(&mut dag, BOB, "m.room.member", Some(BOB), member("join"), 5);
+        assert!(matches!(v, Verdict::Rejected(_)), "no invite: {v:?}");
+
+        assert_eq!(
+            send(&mut dag, ALICE, "m.room.member", Some(BOB), member("invite"), 6).1,
+            Verdict::Accepted
+        );
+        assert_eq!(
+            send(&mut dag, BOB, "m.room.member", Some(BOB), member("join"), 7).1,
+            Verdict::Accepted
+        );
+        assert_eq!(
+            send(&mut dag, BOB, "m.room.message", None, json!({"body": "hi"}), 8).1,
+            Verdict::Accepted
+        );
+        // Bob (PL 0) may not invite (needs 50).
+        let (_, v) =
+            send(&mut dag, BOB, "m.room.member", Some("@carol:example.org"), member("invite"), 9);
+        assert!(matches!(v, Verdict::Rejected(_)), "{v:?}");
+    }
+
+    #[test]
+    fn kicked_user_is_soft_failed_on_old_heads() {
+        let mut dag = genesis();
+        send(&mut dag, ALICE, "m.room.member", Some(BOB), member("invite"), 4);
+        send(&mut dag, BOB, "m.room.member", Some(BOB), member("join"), 5);
+        // Bob's message built before he sees the kick...
+        let stale = ev(&dag, BOB, "m.room.message", None, json!({"body": "late"}), 7);
+        assert_eq!(
+            send(&mut dag, ALICE, "m.room.member", Some(BOB), member("leave"), 6).1,
+            Verdict::Accepted
+        );
+        assert!(matches!(dag.accept(stale).unwrap(), Verdict::SoftFailed(_)));
+        // ...and one built after it.
+        let (_, v) = send(&mut dag, BOB, "m.room.message", None, json!({"body": "late"}), 8);
+        assert!(matches!(v, Verdict::Rejected(_)));
+        assert_eq!(dag.linearize().unwrap().len(), 8, "neither shows in the timeline");
+        // Both persist, so a reload can still place events that cite them.
+        let (reloaded, leftovers) = RoomDag::from_wires(dag.to_wires()).unwrap();
+        assert!(leftovers.is_empty());
+        assert_eq!(reloaded.to_wires().len(), 10);
+        assert_eq!(reloaded.linearize().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn missing_parents_park_then_accept() {
+        let mut dag = genesis();
+        let mut fork = dag.clone();
+        let (a, _) = send(&mut fork, ALICE, "m.room.message", None, json!({"body": "a"}), 4);
+        let (b, _) = send(&mut fork, ALICE, "m.room.topic", Some(""), json!({"topic": "t"}), 5);
+        assert!(
+            matches!(dag.accept(b.clone()), Err(DagError::MissingParents(ids)) if ids == vec![a.event_id.clone()])
+        );
+        assert!(dag.accept_all(vec![b, a]).unwrap().is_empty());
+        assert_eq!(dag.linearize().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn gaps_are_tolerated() {
+        let mut dag = genesis();
+        let mut behind = dag.clone();
+        send(&mut dag, ALICE, "m.room.message", None, json!({"body": "a"}), 4);
+        let (b, _) = send(&mut dag, ALICE, "m.room.message", None, json!({"body": "b"}), 5);
+
+        // Without `a`, `b` only goes in with gaps allowed.
+        assert_eq!(behind.accept_all(vec![b.clone()]).unwrap().len(), 1);
+        assert!(behind.accept_all_with_gaps(vec![b.clone()]).unwrap().is_empty());
+        // The old head stays an extremity until the next event merges it.
+        assert!(behind.event_extremities().contains(&b.event_id));
+    }
+
+    #[test]
+    fn concurrent_forks_converge_regardless_of_order() {
+        let mut base = genesis();
+        send(&mut base, ALICE, "m.room.member", Some(BOB), member("invite"), 4);
+        send(&mut base, BOB, "m.room.member", Some(BOB), member("join"), 5);
+        send(
+            &mut base,
+            ALICE,
+            "m.room.power_levels",
+            Some(""),
+            json!({"users": {BOB: 50}, "invite": 50}),
+            6,
+        );
+
+        // Alice and Bob each set the topic and send a message without
+        // seeing each other's events.
+        let (a_topic, _) =
+            send(&mut base.clone(), ALICE, "m.room.topic", Some(""), json!({"topic": "alice"}), 10);
+        let (a_msg, _) = {
+            let mut d = base.clone();
+            d.accept(a_topic.clone()).unwrap();
+            send(&mut d, ALICE, "m.room.message", None, json!({"body": "a"}), 11)
+        };
+        let (b_topic, _) =
+            send(&mut base.clone(), BOB, "m.room.topic", Some(""), json!({"topic": "bob"}), 10);
+        let (b_msg, _) = {
+            let mut d = base.clone();
+            d.accept(b_topic.clone()).unwrap();
+            send(&mut d, BOB, "m.room.message", None, json!({"body": "b"}), 11)
+        };
+
+        let mut one = base.clone();
+        for e in [&a_topic, &a_msg, &b_topic, &b_msg] {
+            assert_eq!(one.accept(e.clone()).unwrap(), Verdict::Accepted);
+        }
+        let mut two = base.clone();
+        for e in [&b_msg, &b_topic, &a_msg, &a_topic] {
+            let _ = two.accept(e.clone());
+        }
+        two.accept_all(vec![b_msg, a_msg]).unwrap();
+
+        assert_eq!(*one.current_state().unwrap(), *two.current_state().unwrap());
+        let topic =
+            one.current_state().unwrap()[&("m.room.topic".to_owned(), String::new())].clone();
+        assert_eq!(topic, a_topic.event_id, "alice (creator, infinite PL) wins the topic conflict");
+        let ids = |d: &RoomDag| {
+            d.linearize().unwrap().iter().map(|p| p.event_id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&one), ids(&two));
+        assert_eq!(one.state_extremities().len(), 2);
+
+        // A merge event by alice heals the fork.
+        let (_, v) = send(&mut one, ALICE, "m.room.message", None, json!({"body": "merge"}), 12);
+        assert_eq!(v, Verdict::Accepted);
+        assert_eq!(one.event_extremities().len(), 1);
+        assert_eq!(one.state_extremities().len(), 2, "messages don't merge the state DAG");
+        send(&mut one, ALICE, "m.room.topic", Some(""), json!({"topic": "final"}), 13);
+        assert_eq!(one.state_extremities().len(), 1);
+    }
+
+    #[test]
+    fn snapshot_roundtrip_rederives_verdicts() {
+        let mut dag = genesis();
+        send(&mut dag, BOB, "m.room.message", None, json!({"body": "spam"}), 4); // rejected
+        send(&mut dag, ALICE, "m.room.message", None, json!({"body": "hi"}), 5);
+        let wires = dag.to_wires();
+        assert_eq!(wires.len(), 7, "rejected events persist: later events may cite them");
+        let (mut again, leftovers) =
+            RoomDag::from_wires(wires.into_iter().rev().collect()).unwrap();
+        assert!(leftovers.is_empty());
+        assert_eq!(*again.current_state().unwrap(), *dag.current_state().unwrap());
+        assert_eq!(again.event_extremities(), dag.event_extremities());
+    }
+
+    #[test]
+    fn wrong_room_and_second_create() {
+        let mut dag = genesis();
+        let mut other = RoomDag::new(
+            Pdu::from_wire(PduWire { origin_server_ts: ts(99), ..create().wire }).unwrap(),
+        )
+        .unwrap();
+        let foreign = ev(&other, ALICE, "m.room.member", Some(ALICE), member("join"), 1);
+        assert!(matches!(dag.accept(foreign.clone()), Err(DagError::WrongRoom(..))));
+        assert_eq!(other.accept(foreign).unwrap(), Verdict::Accepted);
+        assert!(matches!(dag.accept(create()).unwrap(), Verdict::Duplicate));
+    }
+}
