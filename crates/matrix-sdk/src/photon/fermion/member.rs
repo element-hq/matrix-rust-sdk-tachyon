@@ -292,6 +292,13 @@ impl Photon {
                 return Ok(());
             }
         };
+        let ruling = content.ruling.as_ref();
+        // Its ruling first, so the fork it may open is weighed with it.
+        if let Some(ruling) = ruling
+            && let Err(error) = self.on_ruling(room_id, ruling).await
+        {
+            warn!(%room_id, ?error, "fermion: reading a commit's ruling failed");
+        }
         let base = DmlsEpoch(content.base.into_inner());
         let resolves: Vec<DmlsEpoch> =
             content.resolves.into_iter().map(|e| DmlsEpoch(e.into_inner())).collect();
@@ -451,7 +458,9 @@ impl Photon {
         Ok(())
     }
 
-    /// Follow commits among newly accepted events.
+    /// Follow commits among newly accepted events, and keep the rulings
+    /// they carry (applying a commit keeps its own; this catches the ruling
+    /// on a commit we cannot apply).
     pub(crate) async fn on_accepted(&self, room_id: &RoomId, pdus: &[Pdu]) {
         let commits: Vec<_> = pdus.iter().filter(|p| p.wire.event_type == COMMIT_TYPE).collect();
         if commits.is_empty() {
@@ -459,6 +468,21 @@ impl Photon {
         }
         if let Err(error) = self.catch_up(room_id).await {
             warn!(%room_id, ?error, "fermion: following commits failed");
+        }
+        for pdu in commits {
+            let Ok(content) = serde_json::from_str::<CommitContent>(pdu.wire.content.get()) else {
+                continue;
+            };
+            match &content.ruling {
+                Some(ruling) => {
+                    if let Err(error) = self.on_ruling(room_id, ruling).await {
+                        warn!(%room_id, ?error, "fermion: reading a commit's ruling failed");
+                    }
+                }
+                // Unruled: its author was cut off, or the arbiter would
+                // not. Report it ourselves (`docs/boson/MSC.md` §5.1).
+                None => self.rule_unruled(room_id, &content).await,
+            }
         }
     }
 
