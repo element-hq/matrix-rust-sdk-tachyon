@@ -30,6 +30,8 @@ use wiremock::{Request, matchers::path_regex};
 mod account;
 #[cfg(feature = "unstable-msc4426")]
 mod automatic_call_status;
+#[cfg(feature = "experimental-axion")]
+mod axion;
 mod client;
 mod edit_validation;
 #[cfg(feature = "e2e-encryption")]

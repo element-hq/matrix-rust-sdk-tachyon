@@ -1,0 +1,411 @@
+//! Axion (`docs/axion/DESIGN.md`): hadron rooms in which the homeserver
+//! holds nothing that links a user to a room. Room traffic goes to
+//! anonymous mailboxes, saved rooms to anonymous lockers, and both are paid
+//! for with blind-signed tokens.
+//!
+//! The homeserver is mocked by [`mount`], which implements the axion
+//! endpoints without most of the checks a real server makes. It records
+//! which requests carried an access token, so that tests can assert the
+//! property the client is responsible for: only the request for tokens
+//! identifies the user.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+
+use matrix_sdk::test_utils::mocks::MatrixMockServer;
+use matrix_sdk_test::async_test;
+use num_bigint::BigUint;
+use serde_json::{Value, json};
+use wiremock::{Mock, Request, ResponseTemplate, matchers::path_regex};
+
+use crate::{
+    fermion::{group, relay},
+    hadron::{bodies, set_up, settle},
+    hadron_shared::{Queue, say, shared_pair},
+};
+
+/// The primes of the mock server's RSA key for blind-signing tokens, in
+/// hex.
+const P: &[u8] = b"c02d78aad7f9cc82fe1954dcf2d66662b79866d65179f129e11962ed41004494942802ff7f6b431c922aa37008354ba026b5a6afe746e3c118aa273e73f4460e82d4c4fe6c437def7649a5b8ad28e1818d0beabec3072daab2797197b539545d67c4725dc3df0e7d224533d5c273295efd295add732b1b3a5da23c82dba2078d";
+const Q: &[u8] = b"c3f3064ec393de266c621864774f5ded9975fc03d3845636893f0ebea964c4f213833e47a15eabe8b08c37550d83ea648dc132ccabafed5d167c6beaedc279096817179e80500f303177dbb7cdddf1a9f32b534d986da3c8341017d27da786728856b268e2fae4edd6f2bb1c07e41df8086190055e0bd5bc33cd2cb879a6e1d7";
+
+/// The token period the mock server reports: the current week.
+fn week() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+        / (7 * 86400)
+}
+
+/// The state of the mock axion server.
+#[derive(Default)]
+struct Mailboxes {
+    /// The entries of each mailbox, by mailbox id.
+    pub boxes: BTreeMap<String, Vec<String>>,
+    /// The value of each locker, by locker id.
+    pub lockers: BTreeMap<String, String>,
+    /// The push handle registered for each (mailbox, slot).
+    pub wakes: BTreeMap<(String, String), String>,
+    /// The mailboxes written to by a send that asked for them to be woken.
+    pub woken: Vec<String>,
+    /// The files uploaded, each paid for with a token.
+    pub files: Vec<Vec<u8>>,
+    /// The mailboxes that were named to authorise a file download.
+    pub vouched: Vec<String>,
+    /// The nonces of the tokens spent so far.
+    pub spent: BTreeSet<String>,
+    /// How many tokens were issued.
+    pub issued: usize,
+    /// The mailboxes deleted at their owner's request.
+    pub deleted: Vec<String>,
+    /// Refuse to serve the token key, as a server without mailboxes does.
+    pub refuse_key: bool,
+    /// The operations that were requested with an access token.
+    pub named: Vec<String>,
+    /// Every operation requested.
+    pub asked: Vec<String>,
+}
+
+fn unbase64(value: &Value) -> Vec<u8> {
+    serde_json::from_value::<ruma::serde::Base64>(value.clone()).unwrap().into_inner()
+}
+
+fn base64(bytes: Vec<u8>) -> Value {
+    serde_json::to_value(ruma::serde::Base64::<ruma::serde::base64::Standard>::new(bytes)).unwrap()
+}
+
+/// Mount the axion endpoints on `server`: tokens, mailboxes, lockers and
+/// media, plus anonymous invites, which are queued in `queue`. The crypto
+/// mocks already answer axion's anonymous key queries and claims.
+async fn mount(
+    server: &MatrixMockServer,
+    queue: &Arc<Mutex<matrix_sdk::test_utils::mocks::encryption::PendingToDeviceMessages>>,
+) -> Arc<Mutex<Mailboxes>> {
+    server.capture_axion_invites(queue.clone()).await;
+    let state: Arc<Mutex<Mailboxes>> = Default::default();
+    let (p, q) = (BigUint::parse_bytes(P, 16).unwrap(), BigUint::parse_bytes(Q, 16).unwrap());
+    let n = &p * &q;
+    let e = BigUint::from(65537u32);
+    let one = BigUint::from(1u8);
+    let d = e.modinv(&((&p - &one) * (&q - &one))).unwrap();
+    let held = state.clone();
+    Mock::given(path_regex("/org.matrix.experimental.axion.v1/(tokens|tokens_key|mailboxes_[a-z]+|lockers_[a-z]+|media(/[^/]+/[^/]+)?)$"))
+        .respond_with(move |request: &Request| {
+            let authorization =
+                request.headers.get("authorization").and_then(|value| value.to_str().ok());
+            // For media the request body is the file itself, and the
+            // parameters other endpoints take in the body are in the
+            // `Authorization` header.
+            let media = request.url.path().contains("axion.v1/media");
+            let what = match (media, request.method.as_str()) {
+                (true, "POST") => "media_put",
+                (true, _) => "media_get",
+                _ => request.url.path().rsplit('/').next().unwrap(),
+            }
+            .to_owned();
+            let body: Value = match media {
+                true => authorization
+                    .and_then(|value| value.strip_prefix("Axion "))
+                    .map(|auth| serde_json::from_slice(&unbase64(&json!(auth))).unwrap())
+                    .unwrap_or_default(),
+                false => serde_json::from_slice(&request.body).unwrap(),
+            };
+            let media_id = request.url.path().rsplit('/').next().unwrap().to_owned();
+            let mut state = held.lock().unwrap();
+            state.asked.push(what.clone());
+            if authorization.is_some_and(|value| value.starts_with("Bearer ")) {
+                state.named.push(what.clone());
+            }
+            // Spend the token in the request, if it has one that we signed
+            // and that has not been spent before.
+            let spend = |state: &mut Mailboxes| {
+                let token = &body["token"];
+                if token.is_null() {
+                    return false;
+                }
+                let signature = BigUint::from_bytes_be(&unbase64(&token["signature"]));
+                // Raised to the public exponent, a signature made with
+                // our key ends in the PSS trailer byte.
+                let ours = signature.modpow(&e, &n).to_bytes_be().last() == Some(&0xbc);
+                ours && state.spent.insert(token["nonce"].as_str().unwrap().to_owned())
+            };
+            let answer = match what.as_str() {
+                "tokens_key" if state.refuse_key => {
+                    return ResponseTemplate::new(403).set_body_json(json!({"errcode": "M_FORBIDDEN", "error": "no"}));
+                }
+                "mailboxes_delete" => {
+                    assert!(body["signature"].is_string());
+                    let id = body["mailbox_id"].as_str().unwrap().to_owned();
+                    state.boxes.remove(&id);
+                    state.deleted.push(id);
+                    json!({})
+                }
+                "tokens_key" => json!({
+                    "period": week(),
+                    "n": base64(n.to_bytes_be()),
+                    "e": base64(e.to_bytes_be()),
+                }),
+                "tokens" => {
+                    let signed: Vec<Value> = body["blinded"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|b| base64(BigUint::from_bytes_be(&unbase64(b)).modpow(&d, &n).to_bytes_be()))
+                        .collect();
+                    state.issued += signed.len();
+                    json!({ "period": week(), "signed": signed })
+                }
+                "mailboxes_create" => {
+                    if !spend(&mut state) {
+                        return ResponseTemplate::new(401).set_body_json(json!({"errcode": "M_UNKNOWN_TOKEN", "error": "token"}));
+                    }
+                    let id = format!("box{}", state.asked.len());
+                    state.boxes.insert(id.clone(), Vec::new());
+                    json!({ "mailbox_id": id, "server": "example.org" })
+                }
+                "mailboxes_renew" | "lockers_renew" => {
+                    assert!(body["signature"].is_string(), "a lease renewed by a token alone");
+                    if !spend(&mut state) {
+                        return ResponseTemplate::new(401).set_body_json(json!({"errcode": "M_UNKNOWN_TOKEN", "error": "token"}));
+                    }
+                    json!({})
+                }
+                "mailboxes_wake" => {
+                    let id = body["mailbox_id"].as_str().unwrap().to_owned();
+                    assert!(state.boxes.contains_key(&id));
+                    let slot = (id, body["slot"].as_str().unwrap().to_owned());
+                    match body["handle"].as_str() {
+                        Some(handle) => state.wakes.insert(slot, handle.to_owned()),
+                        None => state.wakes.remove(&slot),
+                    };
+                    json!({})
+                }
+                "mailboxes_send" => {
+                    assert!(state.boxes.contains_key(body["from"].as_str().unwrap()));
+                    if body["wake"] == true {
+                        for pair in body["mailboxes"].as_array().unwrap() {
+                            state.woken.push(pair[0].as_str().unwrap().to_owned());
+                        }
+                    }
+                    for pair in body["mailboxes"].as_array().unwrap() {
+                        if let Some(entries) = state.boxes.get_mut(pair[0].as_str().unwrap()) {
+                            entries.push(body["content"].as_str().unwrap().to_owned());
+                        }
+                    }
+                    json!({})
+                }
+                "mailboxes_fetch" => {
+                    let mut entries = serde_json::Map::new();
+                    let mut at = serde_json::Map::new();
+                    let mut gone = Vec::new();
+                    for wanted in body["mailboxes"].as_array().unwrap() {
+                        let id = wanted["mailbox_id"].as_str().unwrap();
+                        let Some(held) = state.boxes.get(id) else {
+                            gone.push(id.to_owned());
+                            continue;
+                        };
+                        let Some(after) = wanted["after"].as_u64() else {
+                            at.insert(id.to_owned(), held.len().into());
+                            continue;
+                        };
+                        let new: Vec<Value> = held
+                            .iter()
+                            .enumerate()
+                            .skip(after as usize)
+                            .map(|(i, entry)| json!([i + 1, entry]))
+                            .collect();
+                        if !new.is_empty() {
+                            entries.insert(id.to_owned(), new.into());
+                        }
+                    }
+                    json!({ "entries": entries, "gone": gone, "at": at })
+                }
+                "lockers_put" => {
+                    let id = body["locker_id"].as_str().unwrap().to_owned();
+                    if !state.lockers.contains_key(&id) && !spend(&mut state) {
+                        return ResponseTemplate::new(401).set_body_json(json!({"errcode": "M_UNKNOWN_TOKEN", "error": "token"}));
+                    }
+                    state.lockers.insert(id, body["value"].as_str().unwrap().to_owned());
+                    json!({})
+                }
+                "media_get" if body["from"].is_string() => {
+                    assert!(state.boxes.contains_key(body["from"].as_str().unwrap()));
+                    state.vouched.push(body["from"].as_str().unwrap().to_owned());
+                    let index: usize = media_id.parse().unwrap();
+                    return ResponseTemplate::new(200).set_body_bytes(state.files[index].clone());
+                }
+                "media_put" | "media_get" => {
+                    if !spend(&mut state) {
+                        return ResponseTemplate::new(401).set_body_json(json!({"errcode": "M_UNKNOWN_TOKEN", "error": "token"}));
+                    }
+                    match what.as_str() {
+                        "media_put" => {
+                            state.files.push(request.body.clone());
+                            json!({ "content_uri": format!("mxc://example.org/{}", state.files.len() - 1) })
+                        }
+                        _ => {
+                            let index: usize = media_id.parse().unwrap();
+                            return ResponseTemplate::new(200).set_body_bytes(state.files[index].clone());
+                        }
+                    }
+                }
+                "lockers_get" => {
+                    let found: serde_json::Map<String, Value> = body["locker_ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|id| {
+                            let id = id.as_str().unwrap();
+                            Some((id.to_owned(), state.lockers.get(id)?.clone().into()))
+                        })
+                        .collect();
+                    json!({ "lockers": found })
+                }
+                _ => return ResponseTemplate::new(404).set_body_json(json!({"errcode": "M_UNRECOGNIZED", "error": "no"})),
+            };
+            ResponseTemplate::new(200).set_body_json(answer)
+        })
+        .mount(server.server())
+        .await;
+    state
+}
+
+/// How many queued to-device events are not Olm-encrypted. Room traffic
+/// sent to users rather than to mailboxes would show up here.
+fn in_the_clear(queue: &Queue) -> usize {
+    let sent = queue.lock().unwrap();
+    sent.values()
+        .flat_map(|devices| devices.values())
+        .flatten()
+        .filter(|event| event.get_field::<String>("type").unwrap().unwrap() != "m.room.encrypted")
+        .count()
+}
+
+/// How many events are queued for `user` from an identified sender, that
+/// is, not delivered through the anonymous invite endpoint.
+fn by_name(queue: &Queue, user: &matrix_sdk::Client) -> usize {
+    let sent = queue.lock().unwrap();
+    sent.get(user.user_id().unwrap())
+        .into_iter()
+        .flat_map(|devices| devices.values())
+        .flatten()
+        .filter(|event| {
+            !event.get_field::<String>("sender").unwrap().unwrap().starts_with("@_axion:")
+        })
+        .count()
+}
+
+/// An invited user, whose leaf is in the tree from the invite on, receives
+/// what the room does before they accept (here another user is invited and
+/// kicked), through the mailbox their KeyPackage named. They are therefore
+/// up to date when they join.
+#[async_test]
+async fn test_an_invitee_follows_what_the_room_does_while_invited() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let _rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    set_up(&carl).await;
+    carl.photon().set_shared_leaf_for_testing();
+    carl.photon().make_succession_key().await.unwrap();
+    carl.photon().top_up_key_packages().await.unwrap();
+    let all = [&alice, &bob, &carl];
+    for client in all {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    let room = alice.get_room(&room_id).unwrap();
+    room.invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &carl).await;
+    // While carl is invited, bob is invited and kicked. That reaches carl
+    // through the mailbox his KeyPackage was published with, which alice's
+    // invite names: nothing is addressed to him as a user.
+    room.invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    assert_eq!(by_name(&queue, &carl), 0);
+    settle(&server, &queue, &all).await;
+    room.kick_user(bob.user_id().unwrap(), None).await.unwrap();
+    assert_eq!(by_name(&queue, &carl), 0);
+    settle(&server, &queue, &all).await;
+    say(&alice, &room_id, "after bob").await;
+    assert_eq!(by_name(&queue, &carl), 0);
+    settle(&server, &queue, &all).await;
+    let invited_with = carl.photon().mailbox_for_testing(&room_id).await.unwrap();
+    carl.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &carl]).await;
+    assert_eq!(group(&carl, &room_id).await, group(&alice, &room_id).await);
+    assert_eq!(bodies(&carl, &room_id).await, ["after bob"]);
+    assert_eq!(carl.photon().refusals_for_testing(), 0);
+    // Once joined, his member event names a new mailbox.
+    assert_ne!(carl.photon().mailbox_for_testing(&room_id).await, Some(invited_with));
+    say(&carl, &room_id, "from carl").await;
+    settle(&server, &queue, &[&alice, &carl]).await;
+    assert_eq!(bodies(&alice, &room_id).await, ["after bob", "from carl"]);
+}
+
+/// When a user's leaf moves to a new key, their member event names a new
+/// mailbox, and the old mailbox (which the old key can read) is deleted
+/// once the old key is. Separately, a server that offered mailboxes and
+/// then claims to have none is not believed, so it cannot make a client
+/// fall back to addressing users.
+#[async_test]
+async fn test_a_mailbox_the_leaf_left_is_deleted_and_a_server_cannot_turn_mailboxes_off() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let his = bob.photon().mailbox_for_testing(&room_id).await.unwrap();
+
+    // The server now refuses to serve its token key, as one without
+    // mailboxes would. The client remembers that it had them.
+    rig.lock().unwrap().refuse_key = true;
+    bob.photon().forget_mailboxes_known_for_testing();
+    assert!(bob.photon().has_mailboxes_for_testing().await);
+    rig.lock().unwrap().refuse_key = false;
+
+    bob.photon().rekey_leaves_for_testing().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.photon().reconcile_now_for_testing(&room_id).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let new = bob.photon().mailbox_for_testing(&room_id).await.unwrap();
+    assert_ne!(new.id, his.id);
+    // The old mailbox is kept for as long as the old key is.
+    bob.photon().fetch_mailboxes_for_testing().await.unwrap();
+    assert!(rig.lock().unwrap().deleted.is_empty());
+    bob.photon().set_leaf_key_ages_ms(u64::MAX, 0);
+    bob.photon().fetch_mailboxes_for_testing().await.unwrap();
+    assert!(rig.lock().unwrap().deleted.contains(&his.id));
+    assert!(!rig.lock().unwrap().deleted.contains(&new.id));
+    say(&alice, &room_id, "to the new one").await;
+    assert_eq!(in_the_clear(&queue), 0);
+    settle(&server, &queue, &[&alice, &bob]).await;
+    assert_eq!(bodies(&bob, &room_id).await, ["to the new one"]);
+}
+
+/// The mailbox a KeyPackage names for its owner is signed by the package's
+/// leaf. If the server substitutes a mailbox of its own, the inviter
+/// refuses to use the package.
+#[async_test]
+async fn test_a_mailbox_a_server_put_on_a_key_package_is_not_taken() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let _rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    let theirs =
+        json!({ "id": "theirs", "server": "evil.example", "key": "AAAA", "nonce": "AAAA" });
+    server.serve_key_packages_with("io.element.axion.mailbox", theirs);
+    let invited = alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await;
+    assert!(invited.is_err(), "invited by a package whose mailbox its leaf did not sign");
+}
