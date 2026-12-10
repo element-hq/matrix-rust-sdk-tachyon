@@ -280,6 +280,26 @@ async fn test_sync_service_offline_mode() {
 }
 
 #[async_test]
+async fn test_sync_service_offline_mode_rejected_token() {
+    let mock_server = MatrixMockServer::new().await;
+    let client = mock_server.client_builder().build().await;
+
+    let sync_service = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+    let mut states = sync_service.state();
+
+    mock_server.mock_sliding_sync().error_unrecognized().expect(1..).mount().await;
+    mock_server.mock_versions().error_unknown_token(false).mount().await;
+
+    sync_service.start().await;
+    assert_next_matches!(states, State::Running);
+    assert_next_matches_with_timeout!(states, 2000, State::Offline);
+
+    // A rejected token is not a connectivity problem: offline mode gives up
+    // instead of probing forever.
+    assert_next_matches_with_timeout!(states, 2000, State::Error(_));
+}
+
+#[async_test]
 async fn test_sync_service_offline_mode_stopping() {
     let mock_server = MatrixMockServer::new().await;
     let client = mock_server.client_builder().build().await;
