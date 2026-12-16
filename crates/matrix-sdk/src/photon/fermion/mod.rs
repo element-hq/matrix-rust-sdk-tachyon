@@ -517,6 +517,16 @@ impl Epochs {
             || self.is_tainted(epoch)
     }
 
+    /// Whether `epoch` is one we do not hold and know the room to have
+    /// left: we knew it and retired it, or we know of an epoch whose
+    /// commit was built on it. (As far back as `started` and `parents`
+    /// go.)
+    pub(crate) fn left(&self, epoch: &DmlsEpoch) -> bool {
+        !self.holds(epoch)
+            && (self.started.iter().any(|(e, _, _)| e == epoch)
+                || self.parents.iter().any(|(_, parent)| parent == epoch))
+    }
+
     pub(crate) fn all(&self) -> impl Iterator<Item = &DmlsEpoch> {
         std::iter::once(&self.current)
             .chain(&self.siblings)
@@ -907,7 +917,21 @@ impl Mls {
     /// the extremities like a commit's would, resolving what its commit
     /// says it resolves (the commit itself we cannot apply, its base being
     /// one we never held), and the fork rule picks the branch like any
-    /// other. Whether the epoch was already held.
+    /// other. Whether the epoch was already held, or is one the room has
+    /// left behind: the Welcome is then dropped.
+    ///
+    /// A Welcome can come late or twice (whoever carries it can hold it
+    /// back, and a fallback KeyPackage or a sibling's copy of a one-time
+    /// one still opens it). Taken then, its epoch would be an extremity
+    /// again and our next commit might be built on it, undoing what the
+    /// room did since: a leaf moved off a key would be back under it. So
+    /// it is not taken if we know the room to have left the epoch
+    /// ([`Epochs::left`]), or if our group is further on than the
+    /// Welcome's (a second add of us on a
+    /// fork is made on the epoch the first was, or a later one).
+    // Shortcut: a Welcome onto a fork that started before our branch
+    // moved on is dropped too. If that fork wins we are left behind and
+    // come back by a ticket (`docs/hadron/DESIGN.md` §5).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn track_sibling(
         &mut self,
@@ -923,6 +947,11 @@ impl Mls {
         let epoch = group.derive_epoch_id(self.provider.crypto()).map_err(mls_err)?;
         let held = self.epochs.get_mut(room_id).expect("held");
         if held.holds(&epoch) {
+            return Ok(true);
+        }
+        let behind = self.groups.get(room_id).is_some_and(|ours| ours.epoch() > group.epoch());
+        if held.left(&epoch) || behind {
+            let _ = self.provider.storage.storage_provider_for_epoch(epoch).delete_epoch_data();
             return Ok(true);
         }
         compact(&self.provider, &mut group, &epoch)?;
@@ -1890,6 +1919,11 @@ pub(crate) struct Wanted {
     /// by (its identity): no other leaf of theirs is wanted than one it
     /// may give way to.
     pub(crate) invited: BTreeMap<OwnedUserId, Vec<u8>>,
+    /// Where leaves are shared: the leaves the member events of our
+    /// state now name, by user (`identity::named_leaves_in`). What a tree
+    /// we take whole is judged by ([`Self::accepts_in_tree`]); a commit
+    /// is judged by the state where it sits instead.
+    pub(crate) named: BTreeMap<OwnedUserId, Vec<String>>,
 }
 
 impl Wanted {
@@ -1976,6 +2010,18 @@ impl Wanted {
                 .masters
                 .as_ref()
                 .is_some_and(|masters| self.chained(masters, credential, signature_key).is_some())
+    }
+}
+
+impl Wanted {
+    /// [`Self::accepts`], for a leaf of a tree we take whole (a ticket's,
+    /// a Welcome's, a sibling's): it must also follow the leaf our state
+    /// names for its user, as a leaf a commit adds must
+    /// ([`Self::follows_named_leaf`]). Else a line under the user's master
+    /// key that their devices never made, or a key their leaf moved on
+    /// from, would stand in the tree.
+    pub(crate) fn accepts_in_tree(&self, credential: &Credential, signature_key: &[u8]) -> bool {
+        self.accepts(credential, signature_key) && self.follows_named_leaf(&self.named, credential)
     }
 }
 

@@ -1663,7 +1663,7 @@ impl Photon {
                             })
                             && group
                                 .members()
-                                .all(|m| wanted.accepts(&m.credential, &m.signature_key))
+                                .all(|m| wanted.accepts_in_tree(&m.credential, &m.signature_key))
                     });
                 let Some(group) = group else {
                     let _ = storage.delete_epoch_data();

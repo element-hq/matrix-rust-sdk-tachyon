@@ -714,6 +714,15 @@ impl Photon {
         let signed_only = self.is_device_group(room_id).await
             && !self.state().fermion.unvetted.load(Ordering::Relaxed);
         let mut wanted = Wanted { masters: shared.then(BTreeMap::new), ..Default::default() };
+        if shared {
+            wanted.named = self
+                .with_dag(room_id, |dag| {
+                    let state = dag.current_state()?;
+                    crate::photon::identity::named_leaves_in(dag, &state)
+                })
+                .await?
+                .unwrap_or_default();
+        }
         for user in users.iter().filter(|user| shared && !joined.contains(*user)) {
             let member = self.member_in(room_id, user).await?;
             let named = self

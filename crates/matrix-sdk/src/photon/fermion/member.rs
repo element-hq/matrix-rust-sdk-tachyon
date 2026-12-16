@@ -199,7 +199,7 @@ impl Photon {
                     debug!(%room_id, "fermion: dropping a welcome: another group");
                     return Ok(None);
                 }
-                if !staged.members().all(|m| wanted.accepts(&m.credential, &m.signature_key)) {
+                if !staged.members().all(|m| wanted.accepts_in_tree(&m.credential, &m.signature_key)) {
                     debug!(%room_id, "fermion: dropping a welcome: a leaf the room does not want");
                     unwanted = true;
                     return Ok(None);
@@ -240,7 +240,7 @@ impl Photon {
                         &commit.event_id,
                         &me,
                     )? {
-                        debug!(%room_id, "fermion: dropping a welcome: an epoch we hold");
+                        debug!(%room_id, "fermion: dropping a welcome: an epoch we hold or left");
                         return Ok(None);
                     }
                 } else {

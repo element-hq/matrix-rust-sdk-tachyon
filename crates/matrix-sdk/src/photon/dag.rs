@@ -1784,6 +1784,19 @@ mod tests {
         let stranger = leaf_signer(3, 1).1.delegation().leaf.clone().unwrap();
         assert!(wanted.follows_named_leaf(&named(&[stranger.clone()]), &credential(&leaf(0))));
         assert!(!wanted.follows_named_leaf(&named(&[stranger, leaf(1)]), &credential(&leaf(0))));
+
+        // A leaf in a tree taken whole is asked the same, by the leaves
+        // our state names.
+        let key = |leaf: &str| {
+            serde_json::from_str::<crate::photon::fermion::Identity>(leaf).unwrap().key
+        };
+        let wanted = Wanted { named: named(&[leaf(1)]), ..wanted };
+        assert!(wanted.accepts_in_tree(&credential(&leaf(1)), key(&leaf(1)).as_bytes()));
+        assert!(wanted.accepts(&credential(&leaf(0)), key(&leaf(0)).as_bytes()));
+        assert!(
+            !wanted.accepts_in_tree(&credential(&leaf(0)), key(&leaf(0)).as_bytes()),
+            "the leaf they left, in a tree"
+        );
     }
 
     fn ts(n: u64) -> MilliSecondsSinceUnixEpoch {

@@ -1695,3 +1695,136 @@ async fn test_a_master_key_the_homeserver_swaps_does_not_unseat_a_leaf() {
     assert_eq!(group(&alice, &room_id).await, before);
     assert_eq!(leaf_key(&alice, &room_id, &bob).await, key);
 }
+
+/// Bob's second device gets a room from his first while the Welcome that
+/// was sent to it is held back (by the server, say), and the room moves
+/// on. With `moved`, the Welcome's sender changes her leaf's key
+/// meanwhile; with `third`, carl (in the room before bob) changes his.
+/// Then the Welcome arrives. Returns the second device's extremities
+/// before and after, whether its next commit was built on the Welcome's
+/// epoch, and whether carl's leaf ended under the key he left (as any of
+/// the others has it).
+async fn late_welcome(moved: bool, third: bool) -> (usize, usize, bool, bool) {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().set_shared_leaf_for_testing();
+        client.photon().make_succession_key().await.unwrap();
+    }
+    bob.photon().save_snapshots().await.unwrap();
+    let bob2 = second_device(&server, &bob, vec![&alice]).await;
+    assert_eq!(bob2.photon().restore_rooms().await.unwrap(), 1);
+    settle(&server, &queue, &[&alice, &bob, &bob2]).await;
+    for client in [&alice, &bob, &bob2] {
+        client.photon().top_up_key_packages().await.unwrap();
+    }
+    settle(&server, &queue, &[&alice, &bob, &bob2]).await;
+
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    if third {
+        set_up(&carl).await;
+        carl.photon().set_shared_leaf_for_testing();
+        carl.photon().make_succession_key().await.unwrap();
+        carl.photon().top_up_key_packages().await.unwrap();
+        alice.get_room(&room_id).unwrap().invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+        relay(&server, &queue, &carl).await;
+        carl.get_room(&room_id).unwrap().join().await.unwrap();
+        settle(&server, &queue, &[&alice, &carl]).await;
+    }
+    let others: Vec<&Client> = if third { vec![&alice, &bob, &carl] } else { vec![&alice, &bob] };
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    let late = queue
+        .lock()
+        .unwrap()
+        .get_mut(bob2.user_id().unwrap())
+        .and_then(|devices| devices.remove(bob2.device_id().unwrap()))
+        .unwrap_or_default();
+    assert!(!late.is_empty());
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &others).await;
+    say(&bob, &room_id, "one").await;
+    settle(&server, &queue, &others).await;
+    if moved {
+        alice.photon().rekey_leaves_for_testing().await.unwrap();
+        settle(&server, &queue, &others).await;
+    }
+    let left = if third { leaf_key(&alice, &room_id, &carl).await } else { Vec::new() };
+    if third {
+        carl.photon().rekey_leaves_for_testing().await.unwrap();
+        settle(&server, &queue, &others).await;
+        say(&carl, &room_id, "moved").await;
+        settle(&server, &queue, &others).await;
+        assert_ne!(leaf_key(&alice, &room_id, &carl).await, left);
+    }
+    say(&alice, &room_id, "two").await;
+    settle(&server, &queue, &others).await;
+    // The second device gets the room from the first.
+    bob.photon().save_snapshots().await.unwrap();
+    bob2.photon().restore_rooms().await.unwrap();
+    let mut all = others.clone();
+    all.push(&bob2);
+    settle(&server, &queue, &all).await;
+    assert!(in_group(&bob2, &room_id).await);
+    let before = bob2.photon().extremities_for_testing(&room_id).await;
+
+    queue
+        .lock()
+        .unwrap()
+        .entry(bob2.user_id().unwrap().to_owned())
+        .or_default()
+        .entry(bob2.device_id().unwrap().to_owned())
+        .or_default()
+        .extend(late);
+    relay(&server, &queue, &bob2).await;
+    let after = bob2.photon().extremities_for_testing(&room_id).await;
+    assert_eq!(after[0], before[0]);
+    settle(&server, &queue, &all).await;
+    let base = crate::fermion::resolution_base(&bob2, &room_id).await;
+    let mut back = false;
+    for client in &all {
+        println!(
+            "{}: {:?} extremities {}",
+            client.device_id().unwrap(),
+            group(client, &room_id).await,
+            client.photon().extremities_for_testing(&room_id).await.len()
+        );
+        if third && !std::ptr::eq(*client, &carl) {
+            let now = leaf_key(client, &room_id, &carl).await;
+            println!("  has carl's leaf under the key he left: {}", now == left);
+            back |= now == left;
+        }
+    }
+    (before.len(), after.len(), after.get(1) == Some(&base), back)
+}
+
+/// A Welcome that arrives after its device got into the room another
+/// way, and after the room moved on, is dropped: its epoch is behind the
+/// one the device is at. Taken, it would be a branch of a fork again and
+/// the device's next commit could be built on it
+/// (`epochs_model::a_replayed_welcome_brings_back_an_epoch_left_behind`).
+#[async_test]
+async fn test_a_late_welcome_is_dropped() {
+    let (before, after, on_it, _) = late_welcome(false, false).await;
+    assert_eq!((before, after, on_it), (1, 1, false));
+}
+
+/// So it does not undo what the room did since. Carl's leaf moved to a
+/// new key after the Welcome was made: nobody ends with it under the key
+/// he left (as they did when the Welcome was taken, each following the
+/// commit built on its epoch).
+#[async_test]
+async fn test_a_late_welcome_does_not_undo_a_leaf_key_move() {
+    let (before, after, _, back) = late_welcome(false, true).await;
+    assert_eq!((before, after, back), (1, 1, false));
+}
+
+/// Nor is one taken whose sender has changed her leaf's key since: what
+/// she sealed with the key she left is dropped before it is opened (S4).
+#[async_test]
+async fn test_a_late_welcome_from_a_key_its_sender_left_is_dropped() {
+    let (before, after, ..) = late_welcome(true, false).await;
+    assert_eq!((before, after), (1, 1));
+}
