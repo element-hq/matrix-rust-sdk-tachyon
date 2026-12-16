@@ -175,7 +175,7 @@ pub(crate) struct PhotonState {
     #[cfg(not(feature = "experimental-fermion"))]
     handler: OnceLock<[EventHandlerHandle; 3]>,
     #[cfg(feature = "experimental-fermion")]
-    handler: OnceLock<[EventHandlerHandle; 6]>,
+    handler: OnceLock<[EventHandlerHandle; 7]>,
     /// Event ids we asked a peer for, and which device we asked: we may
     /// accept them from any answer until they arrive.
     wanted: Mutex<HashMap<OwnedRoomId, HashMap<OwnedEventId, OwnedDeviceId>>>,
@@ -414,6 +414,13 @@ impl Client {
                     handled(&client, "sealed", photon.receive_sealed(event)).await;
                 },
             );
+            #[cfg(feature = "experimental-fermion")]
+            let moved = self.add_event_handler(
+                |event: ToDeviceEvent<fermion::inbox::MovedContent>, client: Client| async move {
+                    let photon = client.photon();
+                    handled(&client, "moved", photon.receive_moved(event)).await;
+                },
+            );
             // Resume reading the mailboxes a previous session left open.
             #[cfg(feature = "experimental-fermion")]
             {
@@ -425,7 +432,7 @@ impl Client {
                 });
             }
             #[cfg(feature = "experimental-fermion")]
-            return [events, invites, sync, welcomes, mls, sealed];
+            return [events, invites, sync, welcomes, mls, sealed, moved];
             #[cfg(not(feature = "experimental-fermion"))]
             [events, invites, sync]
         });

@@ -853,6 +853,176 @@ async fn test_a_device_nobody_answers_replaces_the_leaf_and_hands_it_back_once_v
     }
 }
 
+/// Both members of a room lose their devices and log in with their recovery
+/// keys, each with no device of their own to ask. Each replaces their leaf,
+/// under a key the other has never heard of, and they still end up in one
+/// group, reading each other.
+#[async_test]
+async fn test_two_users_who_both_replace_their_leaves_find_each_other() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let mut both = vec![leaf(&alice), leaf(&bob)];
+    both.sort();
+    let alices = alice.photon().make_succession_key().await.unwrap();
+    agree(&server, &queue, &[&alice, &bob], &room_id).await;
+    let bobs = bob.photon().make_succession_key().await.unwrap();
+    agree(&server, &queue, &[&alice, &bob], &room_id).await;
+    alice.photon().save_snapshots().await.unwrap();
+    bob.photon().save_snapshots().await.unwrap();
+
+    // Their first devices are never heard from again.
+    let alice2 = signed_device(&server, &alice, vec![&bob], "A2").await;
+    let bob2 = signed_device(&server, &bob, vec![&alice, &alice2], "B2").await;
+    for (new, old, secret) in [(&alice2, &alice, &alices), (&bob2, &bob, &bobs)] {
+        let line = old.photon().line_for_testing().await;
+        new.photon().unlock_succession_key(secret, line.as_deref());
+        new.photon().restore_rooms().await.unwrap();
+    }
+    let new = [&alice2, &bob2];
+    settle(&server, &queue, &new).await;
+    say(&alice2, &room_id, "anyone there?").await;
+    say(&bob2, &room_id, "me").await;
+    for _ in 0..3 {
+        for client in new {
+            client.photon().resync().await.unwrap();
+        }
+        settle(&server, &queue, &new).await;
+    }
+    let (_, leaves) = agree(&server, &queue, &new, &room_id).await;
+    assert_eq!(leaves, both);
+    // One group, not two of the same shape.
+    let current = |drawn: serde_json::Value| drawn["epochs"]["current"].clone();
+    assert_eq!(
+        current(alice2.photon().export_mls(&room_id).await.unwrap().unwrap()),
+        current(bob2.photon().export_mls(&room_id).await.unwrap().unwrap()),
+    );
+    for client in new {
+        let seen = bodies(client, &room_id).await;
+        for text in ["anyone there?", "me"] {
+            assert!(seen.iter().any(|body| body == text), "{text} missing: {seen:?}");
+        }
+    }
+}
+
+/// Three users all lose their devices, each with a copy of the room saved
+/// at another time: alice's from before anyone joined, bob's from before
+/// carl did. They end up in one group.
+#[async_test]
+async fn test_three_users_who_recover_from_copies_of_different_ages_end_up_in_one_group() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = crate::hadron::pair_without_recovery(&server, &queue).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    crate::hadron::set_up_without_recovery(&carl).await;
+    // Each sets recovery up once: its succession key is the one its new
+    // device will hold.
+    let mut secrets = Vec::new();
+    for client in [&alice, &bob, &carl] {
+        secrets.push(client.photon().make_succession_key().await.unwrap());
+        client.photon().top_up_key_packages().await.unwrap();
+    }
+    let [alices, bobs, carls] = &secrets[..] else { unreachable!() };
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    settle(&server, &queue, &[&alice]).await;
+    alice.photon().save_snapshots().await.unwrap();
+    let room = alice.get_room(&room_id).unwrap();
+    room.invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    agree(&server, &queue, &[&alice, &bob], &room_id).await;
+    bob.photon().save_snapshots().await.unwrap();
+    room.invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &carl).await;
+    carl.get_room(&room_id).unwrap().join().await.unwrap();
+    let (_, all) = agree(&server, &queue, &[&alice, &bob, &carl], &room_id).await;
+    assert_eq!(all.len(), 3);
+    carl.photon().save_snapshots().await.unwrap();
+
+    let alice2 = signed_device(&server, &alice, vec![&bob, &carl], "A2").await;
+    let bob2 = signed_device(&server, &bob, vec![&alice, &alice2, &carl], "B2").await;
+    let carl2 = signed_device(&server, &carl, vec![&alice, &alice2, &bob, &bob2], "C2").await;
+    for (new, old, secret) in
+        [(&alice2, &alice, alices), (&bob2, &bob, bobs), (&carl2, &carl, carls)]
+    {
+        let line = old.photon().line_for_testing().await;
+        new.photon().unlock_succession_key(secret, line.as_deref());
+        new.photon().restore_rooms().await.unwrap();
+    }
+    let new = [&alice2, &bob2, &carl2];
+    settle(&server, &queue, &new).await;
+    for _ in 0..6 {
+        for client in new {
+            client.photon().resync().await.unwrap();
+        }
+        settle(&server, &queue, &new).await;
+    }
+    let (_, leaves) = agree(&server, &queue, &new, &room_id).await;
+    assert_eq!(leaves, all);
+    let mut current = Vec::new();
+    for client in new {
+        let drawn = client.photon().export_mls(&room_id).await.unwrap().unwrap();
+        current.push(drawn["epochs"]["current"].clone());
+    }
+    assert!(current.iter().all(|epoch| *epoch == current[0]), "{current:?}");
+}
+
+/// Alice loses her device just after bob joined, before it saved the room
+/// again, and logs in with her recovery key: the room she takes up has
+/// nobody but her in it. Bob, whom her new device has never heard of,
+/// brings it up to date.
+#[async_test]
+async fn test_a_room_saved_before_a_member_joined_is_caught_up() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    let secret = alice.photon().make_succession_key().await.unwrap();
+    settle(&server, &queue, &[&alice]).await;
+    alice.photon().save_snapshots().await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    let (_, both) = agree(&server, &queue, &[&alice, &bob], &room_id).await;
+    assert_eq!(both.len(), 2);
+
+    let alice2 = signed_device(&server, &alice, vec![&bob], "A2").await;
+    let line = alice.photon().line_for_testing().await;
+    alice2.photon().unlock_succession_key(&secret, line.as_deref());
+    alice2.photon().restore_rooms().await.unwrap();
+    // Her first device had not saved the room since bob joined.
+    assert_eq!(group(&alice2, &room_id).await.1.len(), 1);
+    let now = [&alice2, &bob];
+    settle(&server, &queue, &now).await;
+    say(&bob, &room_id, "where did you go?").await;
+    for _ in 0..3 {
+        for client in now {
+            client.photon().resync().await.unwrap();
+        }
+        settle(&server, &queue, &now).await;
+    }
+    let (_, leaves) = agree(&server, &queue, &now, &room_id).await;
+    assert_eq!(leaves, both);
+    let current = |drawn: serde_json::Value| drawn["epochs"]["current"].clone();
+    assert_eq!(
+        current(alice2.photon().export_mls(&room_id).await.unwrap().unwrap()),
+        current(bob.photon().export_mls(&room_id).await.unwrap().unwrap()),
+    );
+    say(&alice2, &room_id, "new phone").await;
+    settle(&server, &queue, &now).await;
+    for client in now {
+        let seen = bodies(client, &room_id).await;
+        for text in ["where did you go?", "new phone"] {
+            assert!(seen.iter().any(|body| body == text), "{text} missing: {seen:?}");
+        }
+    }
+}
+
 /// A user's saved rooms can be opened with the leaf's key, which a device is
 /// given in the device group, or with a key wrapped to the succession key,
 /// provided a leaf of the user signed that wrapping.

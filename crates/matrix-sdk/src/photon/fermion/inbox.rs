@@ -75,6 +75,12 @@ pub(crate) const INBOX: &str = "io.element.hadron.inbox";
 /// HPKE's `info` for a sealed message.
 const LABEL: &[u8] = b"io.element.hadron.sealed";
 
+/// What prefixes the bytes a [`MovedContent`] signs.
+const MOVED_LABEL: &[u8] = b"io.element.hadron.moved";
+
+/// How long before a user is told again that a key of ours has moved.
+const MOVED_AGAIN_MS: u64 = 10 * 1000;
+
 /// HPKE's `info` for a message sealed between a user's own devices.
 const DEVICES_LABEL: &[u8] = b"io.element.hadron.sealed.devices";
 
@@ -101,6 +107,31 @@ pub struct SealedContent {
     pub kem: Base64,
     /// The deflated [`Envelope`], encrypted.
     pub ciphertext: Base64,
+}
+
+/// What a device answers when it is sent something sealed to an inbox key
+/// its user's leaf was replaced away from (a recovery with no device of
+/// theirs to ask): the key to seal to instead. The event that says so in
+/// the room may not have reached the sender, who may itself be reachable
+/// only by a key we have not heard of, so this goes unsealed. It moves no
+/// state: the receiver only seals to `inbox` while the user's member event
+/// still names `from`.
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
+#[ruma_event(type = "io.element.hadron.moved", kind = ToDevice)]
+pub struct MovedContent {
+    /// The inbox key the receiver sealed to.
+    pub from: Base64,
+    /// The inbox key to seal to instead.
+    pub inbox: Base64,
+    /// The sender's shared leaf identity, as in a sealed message.
+    pub identity: Base64,
+    /// That identity's key's signature over [`moved_message`].
+    pub signature: Base64,
+}
+
+/// What a [`MovedContent`] signs: who it is for and the two keys.
+fn moved_message(to: &UserId, from: &[u8], inbox: &[u8]) -> Vec<u8> {
+    [MOVED_LABEL, to.as_bytes(), &[0], from, inbox].concat()
 }
 
 /// The plaintext of a [`SealedContent`] from a user's shared leaf.
@@ -302,7 +333,175 @@ impl Photon {
         if !self.shared_in(room_id).await {
             return Ok(None);
         }
-        self.inbox_said(room_id, user).await
+        let said = self.inbox_said(room_id, user).await?;
+        // They told us the key the room names has moved, and the room has
+        // yet to say so.
+        let key = (room_id.to_owned(), user.to_owned());
+        let mut moved = self.state().fermion.moved.lock().unwrap();
+        match moved.get(&key) {
+            Some((from, inbox)) if said.as_ref() == Some(from) => return Ok(Some(inbox.clone())),
+            Some(_) => drop(moved.remove(&key)),
+            None => {}
+        }
+        Ok(said)
+    }
+
+    /// We were sent something sealed to `to`, which we cannot open. If it
+    /// is an inbox key an earlier member event of ours named, in a room
+    /// where our leaf is now under another key, tell the sender ours.
+    async fn say_moved(&self, asker: &UserId, to: &[u8]) -> Result<()> {
+        let member = self.member_id().await?;
+        for room in self.client.joined_rooms().into_iter().filter(|r| r.is_photon()) {
+            let room_id = room.room_id();
+            if !self.shared_in(room_id).await || !self.in_group(room_id).await? {
+                continue;
+            }
+            let Some(ours) = self.inbox_key(Some(room_id)).await? else { continue };
+            if ours == to {
+                continue;
+            }
+            let said = self
+                .with_dag(room_id, |dag| {
+                    Ok(dag.all_events()?.into_iter().any(|pdu| {
+                        #[derive(Deserialize)]
+                        struct Content {
+                            #[serde(rename = "io.element.hadron.inbox")]
+                            inbox: Base64,
+                        }
+                        pdu.wire.event_type == "m.room.member"
+                            && pdu.wire.sender.as_str() == member.as_str()
+                            && pdu.wire.state_key.as_deref() == Some(member.as_str())
+                            && serde_json::from_str::<Content>(pdu.wire.content.get())
+                                .is_ok_and(|content| content.inbox.as_bytes() == to)
+                    }))
+                })
+                .await?;
+            if said != Some(true) {
+                continue;
+            }
+            {
+                let mut told = self.state().fermion.moved_said.lock().unwrap();
+                let last = told.entry((asker.to_owned(), to.to_vec())).or_default();
+                if now_ms() < *last + MOVED_AGAIN_MS {
+                    return Ok(());
+                }
+                *last = now_ms();
+            }
+            let message = moved_message(asker, to, &ours);
+            let (identity, signature) = self
+                .with_loaded(|mls| {
+                    let (key, identity) = mls.leaf_key_with_identity(mls.groups.get(room_id));
+                    let signature = key.sign(&message).map_err(|e| mls_err(format!("{e:?}")))?;
+                    // Without its slots: this goes unsealed, and which of
+                    // our devices send in a room is nobody else's to know.
+                    let mut identity: Identity =
+                        serde_json::from_slice(identity).map_err(mls_err)?;
+                    identity.slots.clear();
+                    Ok((serde_json::to_vec(&identity).map_err(mls_err)?, signature))
+                })
+                .await?;
+            let content = MovedContent {
+                from: Base64::new(to.to_vec()),
+                inbox: Base64::new(ours),
+                identity: Base64::new(identity),
+                signature: Base64::new(signature),
+            };
+            debug!(%room_id, %asker, "hadron: sealed to a key our leaf was replaced away from; saying ours");
+            let all = [(asker.to_owned(), OwnedDeviceId::from(SHARED))].into();
+            return self.send_plain(all, MovedContent::TYPE, &content).await;
+        }
+        Ok(())
+    }
+
+    /// A user says the inbox key we sealed to has moved. Where a room's
+    /// state names that key for them, and the leaf we know them by there
+    /// gives way to the one that signed this, seal to the new key until
+    /// the room names another, and tell them where we are (which is what
+    /// they could not read).
+    pub(crate) async fn receive_moved(
+        &self,
+        event: ToDeviceEvent<MovedContent>,
+    ) -> Result<Ingested> {
+        let sender = &event.sender;
+        let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
+        let MovedContent { from, inbox, identity, signature } = event.content;
+        let Ok(parsed) = serde_json::from_slice::<Identity>(identity.as_bytes()) else {
+            return Ok(Ingested::Dropped("no identity".into()));
+        };
+        if parsed.user_id != *sender || sender == me {
+            return Ok(Ingested::Dropped("not the sender's identity".into()));
+        }
+        let credential: openmls::prelude::Credential =
+            BasicCredential::new(identity.as_bytes().to_vec()).into();
+        let message = moved_message(me, from.as_bytes(), inbox.as_bytes());
+        let signed = self
+            .with_loaded(|mls| {
+                Ok(mls
+                    .provider
+                    .crypto()
+                    .verify_signature(
+                        CIPHERSUITE.signature_algorithm(),
+                        &message,
+                        parsed.key.as_bytes(),
+                        signature.as_bytes(),
+                    )
+                    .is_ok())
+            })
+            .await?;
+        if !signed {
+            return Ok(Ingested::Dropped("not signed by the sender's key".into()));
+        }
+        let mut taken = false;
+        for room in self.client.joined_rooms().into_iter().filter(|r| r.is_photon()) {
+            let room_id = room.room_id();
+            if !self.shared_in(room_id).await
+                || self.inbox_said(room_id, sender).await?.as_deref() != Some(from.as_bytes())
+            {
+                continue;
+            }
+            let Some(master) = self.master_in(room_id, sender).await? else { continue };
+            if verify_shared(&credential, parsed.key.as_bytes(), &master).is_none() {
+                continue;
+            }
+            // As for a sealed message: held to the leaf the room's group
+            // has for them, else to the one we know them by.
+            let follows = self
+                .with_group(room_id, |group, _, _| {
+                    Ok(group.members().any(|member| {
+                        super::device_of(&member.credential)
+                            .is_some_and(|(user, device)| user == *sender && device == SHARED)
+                            && super::succeeds(&member.credential, &credential)
+                    }))
+                })
+                .await?;
+            let follows = match follows {
+                Some(follows) => follows,
+                None => {
+                    let member = self.member_in(room_id, sender).await?;
+                    self.known_leaf(&member, sender).await?.is_some_and(|known| {
+                        let known = BasicCredential::new(known.into_bytes()).into();
+                        super::succeeds(&known, &credential)
+                    })
+                }
+            };
+            if !follows {
+                continue;
+            }
+            let key = (room_id.to_owned(), sender.clone());
+            let moved = (from.as_bytes().to_vec(), inbox.as_bytes().to_vec());
+            if self.state().fermion.moved.lock().unwrap().insert(key, moved.clone()) == Some(moved)
+            {
+                continue;
+            }
+            debug!(%room_id, %sender, "hadron: a member's inbox key moved; sealing to the new one");
+            taken = true;
+            self.say_heads_to(room_id, sender).await?;
+        }
+        Ok(if taken {
+            Ingested::Accepted
+        } else {
+            Ingested::Dropped("names no key we seal to".into())
+        })
     }
 
     /// The inbox keys to seal to so that every device of `user` can read:
@@ -786,6 +985,9 @@ impl Photon {
             })
             .await?;
         let Some(plain) = plain else {
+            if let Some(from) = from.filter(|from| *from != me) {
+                self.say_moved(from, to.as_bytes()).await?;
+            }
             return Ok(Ingested::Dropped("sealed to a key we do not hold".into()));
         };
         let envelope: Envelope =

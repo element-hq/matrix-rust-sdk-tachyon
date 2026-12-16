@@ -286,6 +286,16 @@ impl Photon {
             return Ok(Ingested::Accepted);
         };
         if !self.is_member(room_id, sender).await? {
+            // Hadron: we may be the one behind. A device that took the
+            // room up from a copy saved before they joined, with no
+            // device of ours to ask, knows nothing of them. What they
+            // name is fetched and judged like any event; they are told
+            // nothing else until the room says they are a member.
+            #[cfg(feature = "experimental-fermion")]
+            if !unknown.is_empty() && self.hadron(room_id).await {
+                self.request_missing(room_id, device, unknown).await?;
+                return Ok(Ingested::Accepted);
+            }
             return Ok(Ingested::Dropped("not a member".into()));
         }
         // Heads exchanges are also the safety net for repair that stalled
@@ -301,12 +311,13 @@ impl Photon {
         let unheld = self.epochs_unheld(room_id, &epochs).await;
         for head in &unheld {
             match &head.commit {
+                // (Already wanted: one of their heads, which we lack.)
+                Some(id) if want.contains(id) => {}
                 Some(id)
-                    if !want.contains(id)
-                        && self
-                            .unknown(room_id, std::slice::from_ref(id))
-                            .await?
-                            .is_some_and(|u| !u.is_empty()) =>
+                    if self
+                        .unknown(room_id, std::slice::from_ref(id))
+                        .await?
+                        .is_some_and(|u| !u.is_empty()) =>
                 {
                     want.push(id.clone())
                 }
@@ -760,6 +771,20 @@ impl Photon {
     /// Send a repair message to every one of `users`: sealed to those the
     /// room gives an inbox key (hadron, one leaf per user), Olm-encrypted
     /// to each device of the rest.
+    /// Tell `user` our extremities of the room, as [`Self::resync`] tells
+    /// every member.
+    #[cfg(feature = "experimental-fermion")]
+    pub(crate) async fn say_heads_to(&self, room_id: &RoomId, user: &UserId) -> Result<()> {
+        let Some(heads) = self.with_dag(room_id, |dag| Ok(heads(dag))).await? else {
+            return Ok(());
+        };
+        let content = PhotonSyncContent {
+            room_id: room_id.to_owned(),
+            body: SyncBody::Heads { heads, epochs: self.epoch_heads(room_id).await, reply: false },
+        };
+        self.send_sync_to_users(&[user.to_owned()], &content).await
+    }
+
     pub(crate) async fn send_sync_to_users(
         &self,
         users: &[OwnedUserId],

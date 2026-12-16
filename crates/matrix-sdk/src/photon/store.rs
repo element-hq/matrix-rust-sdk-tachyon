@@ -241,7 +241,7 @@ impl Photon {
     /// cut the walk short.
     ///
     /// If `reader` is given, only events that user is entitled to read are
-    /// included: every state event (an invitee is sent the whole state DAG
+    /// included: every commit ([`is_commit`]), every state event (an invitee is sent the whole state DAG
     /// anyway, and a commit's parents may include joins concurrent with the
     /// reader's invite), and messages sent while the reader was joined or
     /// invited. Without this filter any current member could fetch the
@@ -269,13 +269,23 @@ impl Photon {
         walk.wanted.extend(want.iter().cloned());
         let start: Vec<_> = want.iter().chain(have).cloned().collect();
         walk.start(&store, room_id, &start).await?;
+        let lacked: Vec<_> = want.iter().filter(|id| !walk.records.contains_key(*id)).collect();
+        if !lacked.is_empty() {
+            tracing::debug!(%room_id, ?lacked, "photon trace: wanted events we do not hold");
+        }
         let (mut chunks, mut out, mut size, mut batch) = (Vec::new(), Vec::new(), 0, Vec::new());
+        // Events asked for by id that the rows say the reader may not
+        // read: sent all the same if they turn out to be commits.
+        let mut unreadable: HashSet<OwnedEventId> = HashSet::new();
         // The walk is done once every event left in the heap is known to
         // the peer.
         loop {
             let done = !walk.heap.iter().any(|(_, id)| !walk.known.contains(id));
             if batch.len() >= LOAD_BATCH || (done && !batch.is_empty()) {
                 for (pdu, _) in load(&store, room_id, &std::mem::take(&mut batch)).await? {
+                    if unreadable.contains(&pdu.event_id) && !is_commit(&pdu) {
+                        continue;
+                    }
                     let len = serde_json::to_vec(&pdu.wire).map_or(0, |v| v.len());
                     if size + len > max_bytes && !out.is_empty() {
                         chunks.push(std::mem::take(&mut out));
@@ -304,7 +314,14 @@ impl Photon {
                     row.as_ref().is_some_and(|(_, may)| *may)
                 }
             };
-            if !known && readable && !parked.contains(&record.event_id) {
+            // Of what the rows say the reader may not read, only what it
+            // asked for by id is looked at: a commit it lacks is one it
+            // parks events on, and asks for by id next.
+            let asked = !readable && walk.wanted.contains(&record.event_id);
+            if !known && (readable || asked) && !parked.contains(&record.event_id) {
+                if asked {
+                    unreadable.insert(record.event_id.clone());
+                }
                 batch.push(record.event_id.clone());
             }
             walk.expand(&store, room_id, &record, known).await?;
@@ -500,6 +517,27 @@ impl Walk {
 
 fn store_error(error: matrix_sdk_base::event_cache::store::EventCacheStoreError) -> Error {
     Error::Sdk(error.into())
+}
+
+/// Whether `pdu` is a group's commit. A member needs every commit to
+/// follow the group, as it needs the room's state, and a commit says no
+/// more of the room than state does: its payload is for whoever holds the
+/// epoch it was made on. The rows cannot say who may read one: they give
+/// the state after the last state event before it on any fork, which for
+/// a commit that joins forks is one fork's, and may lack a member the
+/// commit's own state has.
+// ponytail: only a commit asked for by id is sent this way (its type is
+// not in the event's record, so it is loaded to see), which costs a round
+// of repair per commit in a chain; keep the type in the record to send
+// the chain at once.
+fn is_commit(pdu: &Pdu) -> bool {
+    #[cfg(feature = "experimental-fermion")]
+    return pdu.wire.event_type == super::fermion::arbiter::COMMIT_TYPE;
+    #[cfg(not(feature = "experimental-fermion"))]
+    return {
+        let _ = pdu;
+        false
+    };
 }
 
 /// `user`'s membership row live at `time`, and whether it was joined or

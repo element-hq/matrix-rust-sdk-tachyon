@@ -328,7 +328,10 @@ impl Photon {
     /// The name in secret storage under which our device group's room id
     /// is kept. The id is not secret; it is kept there because only a
     /// holder of the recovery key can write it.
-    pub const DEVICES_SECRET: &'static str = "org.matrix.experimental.hadron.devices";
+    // Not the name of the saved device group itself (`hadron.rs:
+    // DEVICES_SNAPSHOT_TYPE`): secret storage keeps a secret in the
+    // account data of its name, and each wrote over the other.
+    pub const DEVICES_SECRET: &'static str = "org.matrix.experimental.hadron.device_group";
     /// The secret storage name under which the first key of our leaf's
     /// line is recorded (base64), beside [`Self::DEVICES_SECRET`]: a login
     /// with the recovery key takes the answer only of a leaf of that line

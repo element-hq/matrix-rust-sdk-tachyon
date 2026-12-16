@@ -1700,6 +1700,11 @@ impl Photon {
         let labelled: Option<OwnedRoomId> = None;
         let shared = self.shared_in(room_id).await;
         for (user, devices) in by_user {
+            // Shortcut: the rows know a reader by its member id, so where
+            // members are named by key this finds no row and the history
+            // is state (and the commits asked for) only; the rest comes by
+            // repair. Naming the reader properly fills the history with
+            // messages, which crowd the state out of it.
             let (chunks, history_cut) = self
                 .events_for(room_id, &want, &[], &[], WELCOME_HISTORY_BYTES, 1, Some(&user))
                 .await?;
