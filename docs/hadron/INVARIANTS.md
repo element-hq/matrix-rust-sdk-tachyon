@@ -55,6 +55,20 @@ rely on them beyond it (`KNOWN_ISSUES.md` has the detail):
 
 ## 2. Who is in a group
 
+G6 is proved for a joined user, for a symbolic model of
+`Wanted::chained`, `Wanted::follows_named_leaf` and `succeeds`, in
+[`formal/group_entry.spthy`](formal/group_entry.spthy): a leaf a member
+adds for a user whose member event names a key of their leaf (or by
+which one joins, with no leaf of theirs in the tree) is under a key
+their devices made, unless a thief holds that key, a later key of the
+leaf's, a key a recovery made, or the succession key. A tree a joiner
+takes whole (a ticket's, a Welcome's, a sibling's) is asked the same
+(`Wanted::accepts_in_tree`), by the joiner's state now: the model
+builds no such tree from the self-signing key, the master key, or a
+key the leaf moved on from. With `-DUNNAMED` (the tree asked only that
+each leaf verify under the master key, as the code was) it builds one
+from each.
+
 | # | Invariant | Status | Enforced / checked |
 |---|---|---|---|
 | G1 | Every leaf is bound to a Matrix identity: a device's leaf by that device's signature and, where cross-signing is required and the room names its user by a key, by their self-signing key's certificate for it under that key (so a leaf is taken neither on the identity a homeserver serves, nor on trust for a member whose devices cannot be seen; a member with no cross-signing identity gets no leaf, and a user's own devices that are not cross-signed are neither asked nor let into the device group, as MSC4153); a shared leaf by a chain from the user's master key. The master key is the one the room's state names (the member id whose locator the address is), not the one a homeserver serves for the address; a homeserver is asked only where no member under a key claims the address, or several do. | holds | `verify_identity`, `certified`, `Wanted::rooted`, `verify_shared`, `master_in`, `masters_named`; `hadron::test_a_device_under_an_identity_the_server_swapped_in_gets_no_leaf`, `fermion::tests::a_leaf_of_a_member_we_cannot_see_is_taken_by_the_rooms_key_for_them`; `hadron_shared::test_a_master_key_the_homeserver_swaps_does_not_unseat_a_leaf` |
@@ -74,6 +88,39 @@ rely on them beyond it (`KNOWN_ISSUES.md` has the detail):
 
 ## 3. Who may act as a user (shared leaf)
 
+S1, S2, S3 and S5 are also proved, for a symbolic model of
+`verify_shared` and `succeeds`, in
+[`formal/leaf_succession.spthy`](formal/leaf_succession.spthy)
+(Tamarin; `tamarin-prover --prove`, about two minutes). The thief there
+may hold the master key, the self-signing key and every key the leaf
+moved on from. The model's bounds and what it leaves out (the witness of
+S15, slots, the device group, MLS, first contact) are in its header; it
+assumes that no signed string can be read as one of another kind, which
+holds in the code while keys are parsed as base64.
+
+S15 is proved likewise in
+[`formal/leaf_witness.spthy`](formal/leaf_witness.spthy): a member that
+holds a key the leaf was moved to with a witness gives it up to a line
+that parted only for a key the user's devices made and no thief holds,
+unless a thief holds that key, a key of the user's made after it, or had
+a device not yet removed witnessed after it. So a device that was
+removed, with all it held then, takes nothing back. The "made after it"
+is of any line of the user's, not only the member's: a witness names the
+user, the generation and the next key, and none of the keys before, so
+it counts on any line that reaches that key (a thief with an old key of
+one line and a later key of another can graft them). Having the witness
+cover the line would narrow that; it is not built.
+
+S7 and S14 are proved in
+[`formal/device_group.spthy`](formal/device_group.spthy). S7: every
+device in the device group is the user's, unless a thief holds the
+succession key or a device that is in the group; the master key, the
+self-signing key and leaf keys let nothing in. S14: a login with the
+recovery key takes the answer only of a key the user's devices made,
+unless a thief holds a key of the user's leaf (a removed device kept
+one). The model found that this needs the line's name: without it
+(`-DUNANCHORED`, as the code was) the prover builds the answer of a
+thief who holds only the self-signing key.
 
 S11 and S10 are proved there too. S11: a device let back in after a
 recovery is one the user verified from the device that recovered (with
@@ -113,6 +160,23 @@ which of several groups it holds a device prefers.
 
 ## 4. Who wrote an event
 
+E1 and E3 are proved, for a symbolic model of `RoomDag::authentic`,
+`identity::follows`, `verify_shared` and `succeeds`, in
+[`formal/event_authorship.spthy`](formal/event_authorship.spthy)
+(Tamarin; each lemma on its own, under half a minute). Where a member's
+slot names a key of their leaf (by their own member event, or by an
+invite that names the leaf as it is), an event accepted as theirs is one
+their devices wrote, unless a thief holds that key, a later key of the
+leaf's, a key a recovery made, or the succession key. The self-signing
+key, the master key and a key the leaf moved on from sign nothing there.
+Where the slot names no leaf (before their first member event; after a
+kick or a ban, which carry none; an invite that names none) the
+self-signing key and the master key each sign for the user: E7 as
+accepted. An invite that names the leaf falsely (with no pin) is to the
+master key a place that names none. The model leaves out the auth rules
+(whether a kicked member may write at all), state resolution, E8 and the
+witness rule.
+
 | # | Invariant | Status | Enforced / checked |
 |---|---|---|---|
 | E1 | In a room made by a member key, an event is its sender's only by their signature, whoever relays it. | holds | `RoomDag::accept`; `dag.rs: only_its_senders_signature_makes_an_event_theirs` |
@@ -142,6 +206,17 @@ that device has been removed from the account.
 | Past-epoch secrets | until the epoch retires | What was said in epochs not yet retired. An external commit's init secret is not puncturable (`KNOWN_ISSUES.md`). | accepted |
 
 ## 6. Recovery
+
+R5 and R6 are modelled in
+[`formal/saved_rooms.spthy`](formal/saved_rooms.spthy). R5 is proved: a
+saved room is read only with the leaf key it was saved under or the
+succession key. R6 is proved: the key a recovering device opens is one
+the user's devices wrapped, unless a thief holds the succession key or
+a key of the user's leaf. It rests on the wrap's leaf being of the line
+secret storage names (as `on_entered` asks, S14). Without that check
+(`-DUNLINED`, as the code was) the prover builds a wrap that a
+recovering device opens from the self-signing key alone, or the master
+key.
 
 | # | Invariant | Status | Enforced / checked |
 |---|---|---|---|
