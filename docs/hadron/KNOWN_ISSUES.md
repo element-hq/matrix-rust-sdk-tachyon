@@ -61,6 +61,24 @@ It is bounded by how long receivers hold the old epoch, which the removed
 device could read and write while it was a member. Retiring the epochs
 from before a sibling's removal sooner would narrow it; not built.
 
+**S4 asks nothing of a sender we share no room with.** Sealed traffic
+from a key its sender's leaf has moved on from is dropped by looking
+at the sender's leaf in the room's group as we hold it
+(`inbox.rs: receive_sealed_content`, `stale`). A device with no group
+for the room (every first message of a room: an invite, a Welcome, the
+room or the ticket a new device asked for) looks instead at the leaf
+it knows the sender by in the rooms it does hold (`shared.rs:
+known_leaf`, as an inviter does for an invitee): a leaf moves in every
+room when a device is removed (S3), so what a removed device sends is
+dropped (`hadron_shared::test_an_invite_from_a_key_its_sender_left_is_dropped`;
+taken before the check, twice over, room and all). What is left: a
+receiver that holds no room with the sender has nothing to look at,
+and takes the message if the key chains to the sender's master key.
+What such a sender can put in it is bounded by what else is checked:
+events must be signed and pass auth (E5's limit: a removed device can
+still write its user's events from before its removal), a ticket's and
+a Welcome's tree must follow the leaves our state names (G6), which
+for a room we first hear of is state the sender chose.
 
 **A tree taken whole is judged by the joiner's state now.** A leaf in
 a tree a device takes whole (a ticket's, a Welcome's, a sibling's)
@@ -73,6 +91,42 @@ whose state already names the new key, is refused, and the joiner asks
 for another. And a joiner whose state names no leaf for a user yet
 (their member event has not arrived) asks only that the leaf verify
 under their master key, as before.
+
+**A fork can undo a leaf's move, until it is mended.**
+The room's state says who is in the room and which key their leaf has;
+a group's tree is a copy of that, and each branch of a fork has its
+own. The fork rule only picks a branch: two branches may each have
+moved a leaf (a recovery moves one too), so no rule that picks one
+keeps both. What the other branch did is done again on the winner by
+whoever mends the fork: a member it lacks is added, and a leaf under a
+key the state has seen its user leave is removed, and added again from
+a KeyPackage of theirs if they have one (G8); if not, their device adds
+itself when it is next there, as one does that is joined and holds no
+group. Seen with real clients by a join on an
+old ticket (a recovery nobody answers, from a saved room older than
+the room, R8) in a room with no arbiter and no witness, where the
+lower epoch id wins and a committer can choose its id.
+
+What is left: the mending member judges by the state it holds, so a
+move it has not heard of is not put back until someone who has commits
+on a fork. A tree behind the state with no fork to mend (the commit
+that moved a leaf lost in some other way) is the user's device's to
+put right. And the price of removing a leaf nobody can put back: every
+member takes a commit that removes a leaf behind the key the state
+names where the commit sits, so between a user's member event naming a
+new key and their commit moving the leaf, a member acting in bad faith
+can put them out of the group until their device adds itself again
+(they miss what is said meanwhile). An honest member does it only when
+mending a fork.
+
+**A recovery whose join loses the fork waits a commit delay to get
+in.** Where the room's branch wins, the recovering device is alone on
+the epoch its join opened. The others still read what it says there
+(they hold that epoch until it retires); it reads nothing of theirs.
+At a heads exchange it hears that the room is on epochs out of its
+reach and, a commit delay on, asks for a ticket and joins again
+(`maybe_ask_group`, as built). What the room said in between it never
+reads: it was in none of those epochs.
 
 **A late Welcome onto a live fork is dropped too.** A device that
 holds a room's group drops a Welcome for an epoch it knows the room
@@ -115,9 +169,8 @@ The weekly change of key (S19) has the same single starter.
 - A sealed message is inflated (to at most 64 MiB) and parsed before its
   signature is checked.
 - The check that a sender's key is not one its leaf moved on from passes
-  where the receiver holds no group for the room, or no leaf of the
-  sender's. A removed device can therefore probably still invite as its
-  user to a room nobody holds (not traced to the end).
+  where the receiver holds no group for the room and shares no other
+  no room with").
 - The last 1,024 signatures are remembered, in memory only, to drop
   duplicates; a replay after a restart costs a re-send.
 - Two members cut off from each other for more than 30 days, whose leaves
