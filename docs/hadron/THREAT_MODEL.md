@@ -71,6 +71,8 @@ data and published keys.
 | Serve stale, repeated or no KeyPackages. | Make one it built be taken (signed by the device, leaf bound to the user). | A user with no usable package cannot be invited to a room of shared leaves (the bundle is sealed to one): denial only. A Welcome held back, or sent again, is dropped by a device that holds the room's group if the room has left its epoch (G7), and if its sender's leaf has moved since (S4). | holds |
 | Withhold or swap another user's cross-signing keys before the users have verified. | Do so afterwards. | First contact is the server's word, as everywhere in Matrix. | **accepted** |
 | Serve another master key for a user who is in a room. | Unseat a leaf of theirs or seat one of its own (a leaf is checked against the member id in the room's state, G1), so read a message. | Nothing. Where two members claim the address, the key it serves picks between them (§1a of `INVARIANTS.md`). | holds |
+| Read, drop, replay or make up an answer that says a user's inbox key moved (it goes unsealed, G13). | Have one taken that the user's leaf did not sign, or for a key the room's state does not name for them, or under a leaf theirs does not give way to (S1). Move anything in the room by it: it only says where to seal. | It learns that a user's leaf moved from one inbox key to another, and the leaf's public keys and their chain; no room id and no device. Dropped, it is a netsplit; replayed, it names a key the room no longer names, or the key already in use. | holds |
+| Hold back a user's saved rooms so that a recovery starts from before a member joined. | Keep that device from the room for good: the member's heads bring it up to date (G13). | As a netsplit. | holds |
 | See which of its users' devices exchange envelopes, and when. | See a room id, state, or content. | §4. | **open** |
 
 ### 3.3 The arbiter
@@ -88,6 +90,7 @@ Replacing a misbehaving arbiter is **open**.
 
 | Can | Cannot | Status |
 |---|---|---|
+| Fetch any commit event of the room, from before they joined too (G13): who committed, when, on which epoch, and the MLS commit, which names the leaves it adds and removes. | Open what a commit carries for the epoch it was made on, or fetch a message from before they joined. | **accepted**: the room's state, which every member is sent whole, says as much |
 | Read everything while a member. Fork, refuse honest commits, churn (staying on an epoch others refused costs each of them one commit, G10). Put a user out of the group between their member event naming a new leaf key and their commit moving the leaf (G8: a leaf behind the state may be removed), until their device adds itself again. | Add a device the room's state does not want, remove one it wants (G2, G4); roll another's leaf back to an older key. | holds; the remedy is the kick |
 | Make a commit that names, for the room's seal, state heads other than its event's: members refuse it, and it moves no seal for whoever does not hold the heads named. | Have a joiner seal the room's state elsewhere than the members on its epoch: the seal is in the group's context, which a ticket's GroupInfo is signed over (G11). | holds |
 | Write any event their power level allows. | Write as another user, whoever relays the event (E1). | holds |
@@ -105,6 +108,7 @@ messages from the point of the invite. **accepted**
 | Keep what they read. | Rejoin by external commit: their leaf is not wanted (G3). | holds |
 | Send on an epoch from before their removal (a fork from there). | Change the room's state: it follows the seal of the winning epoch. | holds |
 | Report commits to the arbiter. | Have them built on. | holds |
+| Send heads to a member, and so learn the ids of that member's latest events from the request for what the heads name (an id is a hash; G13). | Learn their content, or be told anything else: only a member's heads are answered with heads or a way into the group. | **accepted** |
 
 ### 3.6 A user's own device, compromised
 

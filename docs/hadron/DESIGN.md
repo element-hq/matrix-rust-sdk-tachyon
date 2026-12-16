@@ -442,6 +442,29 @@ private half does (they share them, §6.2). **built**
   may beat its join, and with it the inbox key. **built**; **shortcut**: two members cut off from
   each other for more than 30 days, whose leaves both moved, cannot
   repair between them (`INVARIANTS.md` T7).
+- A key that moved without the sender hearing. A device that is sent
+  something sealed to an inbox key its user's member event once named,
+  where their leaf is now under another key, answers the sender with
+  the new one (`io.element.hadron.moved`): the two keys and the leaf's
+  identity (without its slots), signed by the leaf's key, unsealed, as
+  the sender may itself be reachable only by a key this device never
+  heard of. The sender checks it as it would a sealed message from that
+  leaf (the identity chains to the user's master key, and the leaf it
+  knows them by gives way to it, §6.3), seals to the new key for as long
+  as the room's state names the old one, and says its heads. It is an
+  address and nothing else: the room's state is still what names a
+  member's key. This is what lets two users who both recovered with
+  nobody to ask (§7) reach each other: each announced its new key
+  sealed to the other's old one. **built** (`INVARIANTS.md` G13);
+  **shortcut**: kept in memory only, so asked for again after a restart;
+  not sent where the sender is not named (a mailbox, `docs/axion`).
+- Heads from someone the room does not name. A saved room is as old as
+  its last save (§7), so a device that takes one up with nobody of its
+  own to ask may not know a member who joined since. It asks them for
+  the events their heads name, which are judged like any events, and
+  tells them nothing more (no heads of its own beyond the request's, no
+  way into the group) until the room's state says they are a member.
+  **built**
 - What a user's own devices say to each other outside any leaf (asking
   to be let into their device group or back into it and the answer,
   their device group's repair, a room handed to a device that has none)
