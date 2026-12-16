@@ -1465,6 +1465,8 @@ impl Default for State {
 
 pub mod arbiter;
 pub mod blob;
+#[cfg(test)]
+mod commit_model;
 pub mod hadron;
 pub mod inbox;
 pub mod keys;
