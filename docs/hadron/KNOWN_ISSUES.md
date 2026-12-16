@@ -92,6 +92,32 @@ for another. And a joiner whose state names no leaf for a user yet
 (their member event has not arrived) asks only that the leaf verify
 under their master key, as before.
 
+**A ticket's seal was taken on its maker's word (closed).** A ticket
+named, beside the signed GroupInfo, the commit whose state heads seal
+the room at its epoch, and a joiner could not check it. Checking it
+against the commit that opened the epoch (commits travel in the clear
+and carry the confirmation tag the GroupInfo has) covered only a
+joiner who held that commit, and probing that showed honest tickets
+had the same gap: an invite and a saved room carry the room's accepted
+state and no commits, and a joiner is sent none from before it joined,
+so an invitee, or a device taking up a saved room, sealed nowhere
+until a member's next commit, whatever its ticket named. The seal is a
+fact of the group that a joiner was being told from outside it. It is
+now held in the group's context (G11): a ticket names no seal, and the
+check at the join is gone. What is left: a ticket's epoch id (a wrong
+one makes a commit no member's group takes, and the joiner is alone
+until its next ticket) and name (only what the joiner tells the
+arbiter). A GroupInfo a member signs over a context other than the
+epoch's makes a commit members refuse (its signature is over the
+context its maker held): checked in the MLS library
+(`external_init::a_join_on_a_group_info_over_another_context_is_refused`).
+The joiner is then alone, as for a wrong epoch id.
+
+The change is to what a commit carries and what a leaf declares: a
+group made before it has leaves that do not say they support the
+extension, and its members' commits fail. Rooms from before are not
+carried over.
+
 **A fork can undo a leaf's move, until it is mended.**
 The room's state says who is in the room and which key their leaf has;
 a group's tree is a copy of that, and each branch of a fork has its

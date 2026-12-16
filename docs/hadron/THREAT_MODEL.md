@@ -89,6 +89,7 @@ Replacing a misbehaving arbiter is **open**.
 | Can | Cannot | Status |
 |---|---|---|
 | Read everything while a member. Fork, refuse honest commits, churn (staying on an epoch others refused costs each of them one commit, G10). Put a user out of the group between their member event naming a new leaf key and their commit moving the leaf (G8: a leaf behind the state may be removed), until their device adds itself again. | Add a device the room's state does not want, remove one it wants (G2, G4); roll another's leaf back to an older key. | holds; the remedy is the kick |
+| Make a commit that names, for the room's seal, state heads other than its event's: members refuse it, and it moves no seal for whoever does not hold the heads named. | Have a joiner seal the room's state elsewhere than the members on its epoch: the seal is in the group's context, which a ticket's GroupInfo is signed over (G11). | holds |
 | Write any event their power level allows. | Write as another user, whoever relays the event (E1). | holds |
 | Relay another's event with its content cut to the redacted form. | Alter it otherwise. | **accepted** (the first copy held wins) |
 | Prove to a third party what another member wrote (events are signed). | n/a | **accepted**: no deniability |
