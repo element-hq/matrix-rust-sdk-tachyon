@@ -1,0 +1,290 @@
+/*
+ * Who may act as a user where a user's devices share a leaf
+ * (docs/hadron/INVARIANTS.md S1, S2, S3, S5; DESIGN.md §6.3).
+ *
+ * A symbolic model of `fermion::verify_shared` and `fermion::succeeds`:
+ * a leaf's identity is a line of keys, the first vouched for (by the
+ * self-signing key at recovery 0, by a succession key at a later
+ * recovery), each later one signed for by the key before it, and a link
+ * may pin the line to a succession key the master key signed. A member
+ * who holds one identity of a user takes another only if it is of a
+ * line the old key is on, or a later recovery vouched for by the
+ * succession key the old line is pinned to.
+ *
+ * Checked with: tamarin-prover --prove leaf_succession.spthy
+ *
+ * The model's own: lines of at most three keys ('none' fills a line
+ * that is shorter); a recovery is numbered one or two after the one it
+ * replaces; an identity is its derived view (recovery, keys, pin,
+ * voucher), not its bytes; a new identity comes with a signature by its
+ * last key, as an MLS leaf node carries; a member starts from an
+ * identity it is given (first contact is not modelled, INVARIANTS.md
+ * G6); what is signed is a tuple under a tag, so no signature can be
+ * read as one of another kind (in the code they are strings joined by
+ * '|', unambiguous while keys are base64). Not modelled: the homeserver's witness (S15), slots, sealed
+ * traffic, the device group, MLS itself.
+ */
+theory HadronLeafSuccession
+begin
+
+builtins: signing
+functions: nxt/1
+
+/* A user: a master key, the self-signing key it signs, and one
+   succession key it signs (kept in secret storage, on no device). */
+rule User:
+    [ Fr(~msk), Fr(~ssk), Fr(~suc) ]
+  --[ OnlyOnce($U), HonestPin($U, pk(~suc)) ]->
+    [ !Master($U, ~msk), !MasterPub($U, pk(~msk)), !SelfSigning($U, ~ssk),
+      !Succession($U, ~suc),
+      Out(<pk(~msk), pk(~ssk), pk(~suc)>),
+      Out(sign(<'ssk', $U, pk(~ssk)>, ~msk)),
+      Out(sign(<'succession', $U, pk(~suc)>, ~msk)) ]
+
+/* The user's devices. A first line, at recovery 0. */
+rule First:
+    [ !SelfSigning(U, ssk), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)) ]->
+    [ Line1(U, pk(~k), ~k), !Leaf(U, ~k), Out(pk(~k)),
+      Out(sign(<'leaf', '0', U, pk(~k)>, ssk)) ]
+
+/* They move the leaf to a next key, pinning the line to the user's
+   succession key (setting recovery up). */
+rule Pin1:
+    let view = <U, '0', k0, pk(~k), 'none', pk(~k), pk(suc), 'ssk'> in
+    [ Line1(U, k0, old), !Succession(U, suc), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)), Rotated(U, pk(old), pk(~k)), Signed(view) ]->
+    [ Line2(U, k0, pk(~k), ~k, pk(suc)), !Leaf(U, ~k), Out(pk(~k)),
+      Out(sign(<'pinned_link', U, '0', '1', pk(~k), 'pin', pk(suc)>, old)),
+      Out(sign(<'node', view>, ~k)) ]
+
+/* They move it again (a device left). */
+rule Rotate2:
+    let view = <U, '0', k0, k1, pk(~k), pk(~k), pin, 'ssk'> in
+    [ Line2(U, k0, k1, old, pin), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)), Rotated(U, pk(old), pk(~k)), Signed(view) ]->
+    [ !Leaf(U, ~k), Out(pk(~k)),
+      Out(sign(<'link', U, '0', '2', pk(~k)>, old)),
+      Out(sign(<'node', view>, ~k)) ]
+
+/* A recovery: a new line, vouched for by the succession key. */
+rule Recover:
+    let view = <U, nxt(r), pk(~k), 'none', 'none', pk(~k), pk(suc), pk(suc)> in
+    [ !Succession(U, suc), Fr(~k), In(r) ]
+  --[ HonestKey(U, pk(~k)), Recovered(U, pk(~k)), Signed(view) ]->
+    [ !Leaf(U, ~k), Out(pk(~k)),
+      Out(sign(<'leaf', nxt(r), U, pk(~k)>, suc)),
+      Out(sign(<'node', view>, ~k)) ]
+
+/* What a thief may take. */
+rule RevealLeaf:       [ !Leaf(U, k) ]        --[ RevLeaf(U, pk(k)) ]->  [ Out(k) ]
+rule RevealMaster:     [ !Master(U, k) ]      --[ RevMaster(U) ]->       [ Out(k) ]
+rule RevealSelfSigning:[ !SelfSigning(U, k) ] --[ RevSelfSigning(U) ]->  [ Out(k) ]
+rule RevealSuccession: [ !Succession(U, k) ]  --[ RevSuccession(U) ]->   [ Out(k) ]
+
+/*
+ * `verify_shared`: an identity that chains to the master key.
+ * !Valid(user, recovery, first key, second, third, last key, pin, voucher).
+ */
+
+/* Recovery 0: the self-signing key vouches. The identity's
+   `succession_key` field is not checked there, and `pin()` falls back
+   to it: `sf` is whatever the identity says. */
+rule Valid_first_zero:
+    [ !MasterPub(U, mpk), In(<ssk, s1, k0, s2, sf>) ]
+  --[ Eq(verify(s1, <'ssk', U, ssk>, mpk), true),
+      Eq(verify(s2, <'leaf', '0', U, k0>, ssk), true) ]->
+    [ !Valid(U, '0', k0, 'none', 'none', k0, sf, 'ssk') ]
+
+/* A later recovery: a succession key the master key signed vouches. */
+rule Valid_first_recovery:
+    [ !MasterPub(U, mpk), In(<suc, s1, r, k0, s2>) ]
+  --[ Line(U, nxt(r), k0, suc), Vouch(U, suc, k0), Eq(verify(s1, <'succession', U, suc>, mpk), true),
+      Eq(verify(s2, <'leaf', nxt(r), U, k0>, suc), true) ]->
+    [ !Valid(U, nxt(r), k0, 'none', 'none', k0, suc, suc) ]
+
+/* A link, signed for by the key before; it may name a succession key
+   the master key signed. */
+rule Valid_link1:
+    [ !Valid(U, r, k0, 'none', 'none', k0, pin, by), In(<k1, s>) ]
+  --[ Line(U, r, k0, by), Link(U, k0, k1), Eq(verify(s, <'link', U, r, '1', k1>, k0), true) ]->
+    [ !Valid(U, r, k0, k1, 'none', k1, pin, by) ]
+
+rule Valid_link1_pin:
+    [ !Valid(U, r, k0, 'none', 'none', k0, pin, by), !MasterPub(U, mpk), In(<k1, s, suc, s1>) ]
+  --[ Line(U, r, k0, by), Link(U, k0, k1), Eq(verify(s, <'pinned_link', U, r, '1', k1, 'pin', suc>, k0), true),
+      Eq(verify(s1, <'succession', U, suc>, mpk), true) ]->
+    [ !Valid(U, r, k0, k1, 'none', k1, suc, by) ]
+
+rule Valid_link2:
+    [ !Valid(U, r, k0, k1, 'none', k1, pin, by), In(<k2, s>) ]
+  --[ Line(U, r, k0, by), Prefix(U, k0, k1), Link(U, k1, k2), Eq(verify(s, <'link', U, r, '2', k2>, k1), true) ]->
+    [ !Valid(U, r, k0, k1, k2, k2, pin, by) ]
+
+rule Valid_link2_pin:
+    [ !Valid(U, r, k0, k1, 'none', k1, pin, by), !MasterPub(U, mpk), In(<k2, s, suc, s1>) ]
+  --[ Line(U, r, k0, by), Prefix(U, k0, k1), Link(U, k1, k2), Eq(verify(s, <'pinned_link', U, r, '2', k2, 'pin', suc>, k1), true),
+      Eq(verify(s1, <'succession', U, suc>, mpk), true) ]->
+    [ !Valid(U, r, k0, k1, k2, k2, suc, by) ]
+
+/* The signature of an identity's last key over it (the leaf node's). */
+rule Node:
+    [ In(<view, key, s>) ]
+  --[ Eq(verify(s, <'node', view>, key), true), NodeOk(view, key) ]->
+    [ !Node(view, key) ]
+
+/*
+ * A member of a room. It holds one identity of the user, and takes
+ * another as `succeeds` allows. Every identity it takes names a pin
+ * (`verify_shared`).
+ */
+rule Member_start:
+    let view = <U, r, k0, k1, k2, key, pin, by> in
+    [ !Valid(U, r, k0, k1, k2, key, pin, by), !Node(view, key) ]
+  --[ Start($V, U, key), Hold($V, U, key, pin), Pinned(pin), OnlyOnce(<$V, U>) ]->
+    [ Member($V, U, r, key, pin) ]
+
+/* The old key is on the new line: its first, second or third key. */
+rule Member_line_first:
+    let view = <U, r2, old, k1, k2, key, pin2, by> in
+    [ Member(V, U, r, old, pin), !Valid(U, r2, old, k1, k2, key, pin2, by), !Node(view, key) ]
+  --[ OnFirst(V, U, old, key), Move(V, U, old, key), Hold(V, U, key, pin2), Pinned(pin2) ]->
+    [ Member(V, U, r2, key, pin2) ]
+
+rule Member_line_second:
+    let view = <U, r2, k0, old, k2, key, pin2, by> in
+    [ Member(V, U, r, old, pin), !Valid(U, r2, k0, old, k2, key, pin2, by), !Node(view, key) ]
+  --[ OnSecond(V, U, old, key), Move(V, U, old, key), Hold(V, U, key, pin2), Pinned(pin2) ]->
+    [ Member(V, U, r2, key, pin2) ]
+
+rule Member_line_third:
+    let view = <U, r2, k0, k1, old, old, pin2, by> in
+    [ Member(V, U, r, old, pin), !Valid(U, r2, k0, k1, old, old, pin2, by), !Node(view, old) ]
+  --[ Move(V, U, old, old), Hold(V, U, old, pin2), Pinned(pin2) ]->
+    [ Member(V, U, r2, old, pin2) ]
+
+/* A later recovery, vouched for by the succession key the old line is
+   pinned to. */
+rule Member_recovery:
+    let view = <U, r2, k0, k1, k2, key, pin2, pin> in
+    [ Member(V, U, r, old, pin), !Valid(U, r2, k0, k1, k2, key, pin2, pin), !Node(view, key) ]
+  --[ Less(r, r2), Move(V, U, old, key), Hold(V, U, key, pin2), Pinned(pin2),
+      ByRecovery(V, U, key), Replaced(V, U, old, key), Held(V, U, old, pin) ]->
+    [ Member(V, U, r2, key, pin2) ]
+
+restriction equal:   "All x y #i. Eq(x, y)@i ==> x = y"
+restriction less:    "All x y #i. Less(x, y)@i ==> y = nxt(x) | y = nxt(nxt(x))"
+restriction once:    "All x #i #j. OnlyOnce(x)@i & OnlyOnce(x)@j ==> #i = #j"
+restriction pinned:  "All p #i. Pinned(p)@i ==> not (p = 'none')"
+
+/* The model runs: a member follows the user's devices along their
+   line, and follows a recovery, with nothing stolen. */
+lemma a_member_follows_the_line: exists-trace
+  "Ex V U a b #i #j #k.
+      Start(V, U, a)@i & Move(V, U, a, b)@j & Rotated(U, a, b)@k
+    & not (Ex X y #r. RevLeaf(X, y)@r) & not (Ex X #r. RevMaster(X)@r)
+    & not (Ex X #r. RevSuccession(X)@r) & not (Ex X #r. RevSelfSigning(X)@r)"
+
+lemma a_member_follows_a_recovery: exists-trace
+  "Ex V U a b #i #j #k.
+      Start(V, U, a)@i & Replaced(V, U, a, b)@j & Recovered(U, b)@k
+    & (All W X x y #m. Move(W, X, x, y)@m ==> #m = #j)
+    & not (Ex X y #r. RevLeaf(X, y)@r) & not (Ex X #r. RevMaster(X)@r)
+    & not (Ex X #r. RevSuccession(X)@r) & not (Ex X #r. RevSelfSigning(X)@r)"
+
+/* What S15's witness is for (not modelled, so this is reachable): a
+   member that has yet to hear of a move is taken along a line of the
+   thief's by a key the leaf has already moved on from. */
+lemma a_member_behind_follows_a_key_the_leaf_left: exists-trace
+  "Ex V U old next bad #i #j #k #s.
+      Rotated(U, old, next)@i & RevLeaf(U, old)@j & i < j
+    & Start(V, U, old)@s & Move(V, U, old, bad)@k & not (Ex #h. HonestKey(U, bad)@h)
+    & (All W X x y #m. Move(W, X, x, y)@m ==> #m = #k)
+    & not (Ex #r. RevSuccession(U)@r)"
+
+/* What a member gives way from, it took. */
+lemma a_member_holds_what_it_took [reuse]:
+  "All V U key pin #i. Held(V, U, key, pin)@i ==> (Ex #j. Hold(V, U, key, pin)@j & j < i)"
+
+/* Where each signature a member checks came from. */
+lemma a_leaf_node_is_signed_by_its_key [reuse]:
+  "All U view key #i #j. NodeOk(view, key)@i & HonestKey(U, key)@j
+    ==> (Ex #k. Signed(view)@k) | (Ex #k. RevLeaf(U, key)@k)"
+
+lemma a_link_is_signed_by_the_key_before [reuse]:
+  "All U a b #i #j. Link(U, a, b)@i & HonestKey(U, a)@j
+    ==> (Ex #k. Rotated(U, a, b)@k) | (Ex #k. RevLeaf(U, a)@k)"
+
+lemma a_recovery_is_signed_by_the_succession_key [reuse]:
+  "All U suc key #i #j. Vouch(U, suc, key)@i & HonestPin(U, suc)@j
+    ==> (Ex #k. Recovered(U, key)@k) | (Ex #k. RevSuccession(U)@k)"
+
+/* While a member holds a key of the user's devices that no thief
+   holds, the succession key it would give way to is the user's. */
+lemma the_pin_is_the_users [reuse]:
+  "All V U key pin #i. Hold(V, U, key, pin)@i & (Ex #j. HonestKey(U, key)@j)
+    ==> (Ex #j. HonestPin(U, pin)@j)
+      | (Ex #j. RevLeaf(U, key)@j)"
+
+/* What the user's devices do with a key. */
+lemma a_key_moved_to_is_the_users [reuse]:
+  "All U a b #i. Rotated(U, a, b)@i ==> (Ex #j. HonestKey(U, b)@j)"
+
+lemma a_recovered_key_is_the_users [reuse]:
+  "All U a #i. Recovered(U, a)@i ==> (Ex #j. HonestKey(U, a)@j)"
+
+lemma a_key_moves_once [reuse]:
+  "All U a b c #i #j. Rotated(U, a, b)@i & Rotated(U, a, c)@j ==> b = c"
+
+/* What a line that verifies rests on. */
+lemma a_line_a_succession_key_vouches_for_is_a_recovery [reuse]:
+  "All U r key suc #i #j. Line(U, r, key, suc)@i & HonestPin(U, suc)@j
+    ==> (Ex #k. Recovered(U, key)@k) | (Ex #k. RevSuccession(U)@k)"
+
+lemma a_third_key_stands_on_a_link_to_the_second [reuse]:
+  "All U a b #i. Prefix(U, a, b)@i ==> (Ex #j. Link(U, a, b)@j)"
+
+lemma a_recovered_key_does_not_move [reuse]:
+  "All U a b #i #j. Recovered(U, a)@i & Rotated(U, a, b)@j ==> F"
+
+/*
+ * S1, S2, S3, S5. From a key the user's devices made, a member's copy
+ * of the leaf moves only to a key the user's devices made, unless a
+ * thief holds the succession key, that key, a key the leaf moved to
+ * after it, or the key of a recovery. Whatever else is stolen: the
+ * master key, the self-signing key, every key the leaf had moved on
+ * from. One lemma for each way a member takes a new key (the third,
+ * where the old key is the line's last, takes the key it has).
+ */
+lemma along_a_line_from_its_first_key:
+  "All V U from to #i. OnFirst(V, U, from, to)@i
+    ==> (Ex #j. HonestKey(U, to)@j)
+      | (Ex #j. RevSuccession(U)@j)
+      | (Ex #j. RevLeaf(U, from)@j)
+      | (Ex x #j #k. Rotated(U, from, x)@j & RevLeaf(U, x)@k)
+      | (Ex x y #j #k #l. Rotated(U, from, y)@j & Rotated(U, y, x)@k & RevLeaf(U, x)@l)
+      | (Ex x #j #k. Recovered(U, x)@j & RevLeaf(U, x)@k)
+      | not (Ex #j. HonestKey(U, from)@j)"
+
+lemma along_a_line_from_its_second_key:
+  "All V U from to #i. OnSecond(V, U, from, to)@i
+    ==> (Ex #j. HonestKey(U, to)@j)
+      | (Ex #j. RevSuccession(U)@j)
+      | (Ex #j. RevLeaf(U, from)@j)
+      | (Ex x #j #k. Rotated(U, from, x)@j & RevLeaf(U, x)@k)
+      | (Ex x y #j #k #l. Rotated(U, from, y)@j & Rotated(U, y, x)@k & RevLeaf(U, x)@l)
+      | (Ex x #j #k. Recovered(U, x)@j & RevLeaf(U, x)@k)
+      | not (Ex #j. HonestKey(U, from)@j)"
+
+lemma by_a_recovery:
+  "All V U from to #i. Replaced(V, U, from, to)@i
+    ==> (Ex #j. HonestKey(U, to)@j)
+      | (Ex #j. RevSuccession(U)@j)
+      | (Ex #j. RevLeaf(U, from)@j)
+      | (Ex x #j #k. Rotated(U, from, x)@j & RevLeaf(U, x)@k)
+      | (Ex x y #j #k #l. Rotated(U, from, y)@j & Rotated(U, y, x)@k & RevLeaf(U, x)@l)
+      | (Ex x #j #k. Recovered(U, x)@j & RevLeaf(U, x)@k)
+      | not (Ex #j. HonestKey(U, from)@j)"
+
+
+end

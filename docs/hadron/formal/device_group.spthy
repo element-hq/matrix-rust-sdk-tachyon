@@ -1,0 +1,414 @@
+/*
+ * Who gets into a user's device group, and whom a device that was given
+ * the recovery key trusts to let it in (docs/hadron/INVARIANTS.md S7,
+ * S14; `shared.rs`: `admitted`, `on_enter`, `on_entered`).
+ *
+ * A device joins the device group by the signature of a device in it.
+ * A device there signs for one the user verified, and for one that
+ * shows the signature of the succession key its own leaf is pinned to
+ * (a login with the recovery key). That login takes the answer of a
+ * device that shows a leaf of the user's, on the line secret storage
+ * names by its first key and pinned to the succession key it holds,
+ * signed for it with the leaf's key.
+ *
+ * The line's name is what makes the answer the leaf's: a first line is
+ * vouched for by the self-signing key, and whoever holds that can make
+ * one and pin it to the user's succession key. With -DUNANCHORED the
+ * login does not look at the line (as the code was), and the prover
+ * builds that thief's answer.
+ *
+ * A login that nobody answers replaces the leaf with the succession
+ * key and starts a device group (S11). A device that held the leaf is
+ * let into it once the user has verified it from the device that
+ * recovered (with -DLET_BACK_BY_KEY, as the code was, on the signature
+ * of a key the recovery replaced), and
+ * takes the answer of a leaf its own gives way to by recovery
+ * (`on_return`, `on_returned`). Whichever way a device comes in, the
+ * group it takes up is one a device of the user's started (S10).
+ *
+ * Checked a lemma at a time, as leaf_witness.spthy.
+ *
+ * The model's own: a device is its key; a device group only grows; a
+ * leaf's line has at most two keys (leaf_succession.spthy has the
+ * rule for lines); the group's name is what secret storage holds, and
+ * is public; the leaf a recovery replaces, and the leaf of a device
+ * that asks to be let back in, are leaves the user's devices made, at
+ * recovery 0 (leaf_succession.spthy: a room's leaf is one, unless a
+ * key was stolen). Not modelled: which of several groups it holds a
+ * device prefers, the group's events and ticket (a device takes up the group only with
+ * its room's events, which the model hands to anybody), the wait before
+ * a login replaces the leaf.
+ */
+theory HadronDeviceGroup
+begin
+
+builtins: signing
+functions: nxt/1
+
+rule User:
+    [ Fr(~msk), Fr(~ssk), Fr(~suc) ]
+  --[ OnlyOnce($U), HonestPin($U, pk(~suc)) ]->
+    [ !Master($U, ~msk), !MasterPub($U, pk(~msk)), !SelfSigning($U, ~ssk),
+      !Succession($U, ~suc),
+      Out(<pk(~msk), pk(~ssk), pk(~suc)>),
+      Out(sign(<'ssk', $U, pk(~ssk)>, ~msk)),
+      Out(sign(<'succession', $U, pk(~suc)>, ~msk)) ]
+
+/* The user's devices: one starts the device group; they share a leaf,
+   whose line they pin to the succession key. */
+rule Device:
+    [ Fr(~dk) ] --[ HonestDevice($U, pk(~dk)) ]-> [ !Device($U, ~dk), !Fresh($U, ~dk), Out(pk(~dk)) ]
+
+rule Found:
+    [ !Device(U, dk), Fr(~g) ]
+  --[ OnlyOnce(<'group', U>), Founded(U, ~g) ]->
+    [ !InGroup(U, ~g, pk(dk)), !GroupName(U, ~g), Out(~g) ]
+
+rule First:
+    [ !SelfSigning(U, ssk), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)) ]->
+    [ Line1(U, pk(~k), ~k), !Leaf(U, ~k), !UnpinnedLeaf(U, ~k), !Room(U, pk(~k)), Out(pk(~k)),
+      Out(sign(<'leaf', '0', U, pk(~k)>, ssk)) ]
+
+rule Pin1:
+    [ Line1(U, k0, old), !Succession(U, suc), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)) ]->
+    [ !PinnedLeaf(U, ~k, pk(suc)), !Leaf(U, ~k), !LineName(U, k0), !Room(U, pk(~k)), Out(pk(~k)),
+      Out(sign(<'pinned_link', U, '0', '1', pk(~k), 'pin', pk(suc)>, old)) ]
+
+/* A login nobody answered replaces a leaf of the user's (a room has it
+   under the key `old`, of a line no recovery made) by a
+   line the succession key vouches for, remembers the key it replaced
+   and starts a device group. */
+rule Recover:
+    [ !Succession(U, suc), !Fresh(U, dk), !Room(U, old), Fr(~k), Fr(~g), In(r) ]
+  --[ HonestKey(U, pk(~k)), Founded(U, ~g), Replaced(U, old),
+      Recovery(U, pk(~k)) ]->
+    [ !PinnedLeaf(U, ~k, pk(suc)), !Leaf(U, ~k), !LineName(U, pk(~k)), Out(pk(~k)),
+      !InGroup(U, ~g, pk(dk)), !GroupName(U, ~g), Out(~g),
+      !Recovered(U, dk, ~k, ~g, old),
+      Out(sign(<'leaf', nxt(r), U, pk(~k)>, suc)) ]
+
+#ifdef LET_BACK_BY_KEY
+/* As the code was: a device whose leaf was replaced signs, with the
+   leaf keys it holds, that it held them, and the device that recovered
+   lets in one that signs with a key it replaced. */
+rule Ask_back:
+    [ !Device(U, dk), !Leaf(U, k) ]
+  --[ AskedBack(U, pk(dk)) ]->
+    [ Out(sign(<'return', U, pk(dk)>, k)) ]
+
+rule Let_back:
+    [ !Recovered(U, dk, k, g, old), In(<dpk, s>) ]
+  --[ Eq(verify(s, <'return', U, dpk>, old), true), Signs(U, pk(dk), dpk), LetBack(U, dpk),
+      SignsIn(U, pk(dk), dpk, g), LeafSigns(U, pk(k), dpk, g) ]->
+    [ Out(sign(<'admit', U, dpk, g>, dk)), Out(sign(<'admit', U, dpk, g>, k)) ]
+#else
+/* A device whose leaf was replaced asks to be let in (`ask_back_in`). */
+rule Ask_back:
+    [ !Device(U, dk) ] --[ AskedBack(U, pk(dk)) ]-> [ ]
+
+/* The device that recovered lets in a device the user verified from it
+   (`on_return`), signing as `Answer` does. */
+rule Let_back:
+    [ !Recovered(U, dk, k, g, old), !Device(U, d) ]
+  --[ Neq(d, dk), Signs(U, pk(dk), pk(d)), LetBack(U, pk(d)), Verified(U, pk(d)),
+      SignsIn(U, pk(dk), pk(d), g), LeafSigns(U, pk(k), pk(d), g) ]->
+    [ Out(sign(<'admit', U, pk(d), g>, dk)), Out(sign(<'admit', U, pk(d), g>, k)) ]
+#endif
+
+/* A device takes the answer of a leaf its own gives way to by recovery
+   (`on_returned`: the line is one the succession key its leaf is pinned
+   to vouched for; or any succession key, if its leaf has no pin), and
+   takes up the group the answer names. */
+rule Judge_back:
+    [ !PinnedLeaf(U, k, pin), !Valid(U, rec, k0, k1, key, pin2, pin) ]
+  --[ Neq(key, pk(k)), Neq(rec, '0'), BackLine(U, k0, k1, key, pin) ]->
+    [ !GivesWay(U, k, key) ]
+
+rule Judge_back_unpinned:
+    [ !UnpinnedLeaf(U, k), !Valid(U, rec, k0, k1, key, pin2, by) ]
+  --[ Neq(key, pk(k)), Neq(rec, '0'), BackLineUnpinned(U, k0, k1, key, by) ]->
+    [ !GivesWayUnpinned(U, k, key) ]
+
+rule Hear_back:
+    [ !Device(U, dk), In(<s, g, key>) ]
+  --[ Eq(verify(s, <'admit', U, pk(dk), g>, key), true), Heard(U, key, pk(dk), g) ]->
+    [ !HeardBy(U, dk, key, g) ]
+
+rule Take_back:
+    [ !HeardBy(U, dk, key, g), !GivesWay(U, k, key) ]
+  --[ TrustsBack(U, pk(dk), key), Uses(U, pk(dk), g), UsedLeafAdmit(U, key, pk(dk), g) ]->
+    [ ]
+
+rule Take_back_unpinned:
+    [ !HeardBy(U, dk, key, g), !GivesWayUnpinned(U, k, key) ]
+  --[ TrustsBackUnpinned(U, pk(dk), key), Uses(U, pk(dk), g), UsedLeafAdmit(U, key, pk(dk), g) ]->
+    [ ]
+
+/* A device takes up the group a device the user verified from it signed
+   it into (`own_admit`). */
+rule Use_verified:
+    [ !Device(U, dk), !Device(U, ek), In(<s, g>) ]
+  --[ Eq(verify(s, <'admit', U, pk(dk), g>, pk(ek)), true), Uses(U, pk(dk), g),
+      UsedAdmit(U, pk(ek), pk(dk), g) ]->
+    [ ]
+
+/* A device in the group signs for a device the user verified from it. */
+rule Admit_verified:
+    [ !Device(U, ek), !InGroup(U, g, pk(ek)), !Device(U, dk) ]
+  --[ Signs(U, pk(ek), pk(dk)), SignsIn(U, pk(ek), pk(dk), g) ]->
+    [ Out(sign(<'admit', U, pk(dk), g>, ek)) ]
+
+/* A login with the recovery key asks to be let in (`ask_in`). Secret
+   storage gives it the succession key, the group's name and the first
+   key of a line of the user's leaf (perhaps one since replaced). */
+rule Ask:
+    [ !Succession(U, suc), !GroupName(U, g), !LineName(U, line), Fr(~dk) ]
+  --[ HonestDevice(U, pk(~dk)), Asked(U, pk(~dk)) ]->
+    [ Asking(U, ~dk, pk(suc), g, line), !Device(U, ~dk), Out(pk(~dk)),
+      Out(sign(<'enter', U, pk(~dk)>, suc)) ]
+
+/* A device in the group answers one that shows the signature of the
+   succession key its leaf is pinned to (`on_enter`): it signs for it
+   with its device key (the admit), and with the leaf's key. */
+rule Answer:
+    [ !Device(U, ek), !InGroup(U, g, pk(ek)), !PinnedLeaf(U, k, pin), In(<dpk, s>) ]
+  --[ Eq(verify(s, <'enter', U, dpk>, pin), true), Signs(U, pk(ek), dpk), Answered(U, pk(k), dpk),
+      SignsIn(U, pk(ek), dpk, g), LeafSigns(U, pk(k), dpk, g) ]->
+    [ Out(sign(<'admit', U, dpk, g>, ek)), Out(sign(<'admit', U, dpk, g>, k)) ]
+
+/* The login takes an answer signed with the key of a leaf that
+   verifies, is on the line it was given the name of and is pinned to
+   the succession key it holds (`on_entered`). */
+#ifdef UNANCHORED
+rule Take:
+    [ Asking(U, dk, pin, g, line), !Valid(U, r, k0, k1, key, pin, by), In(s) ]
+  --[ Eq(verify(s, <'admit', U, pk(dk), g>, key), true), Trusts(U, pk(dk), key) ]->
+    [ ]
+#else
+rule Take:
+    [ Asking(U, dk, pin, g, k0), !Valid(U, r, k0, k1, key, pin, by), In(s) ]
+  --[ Eq(verify(s, <'admit', U, pk(dk), g>, key), true), Trusts(U, pk(dk), key),
+      OnLine(U, k0, k1, key), Uses(U, pk(dk), g) ]->
+    [ ]
+#endif
+
+/* The group takes a device a device in it signed for (`admitted`). */
+rule Join:
+    [ !InGroup(U, g, epk), In(<dpk, s>) ]
+  --[ Eq(verify(s, <'admit', U, dpk, g>, epk), true), Neq(dpk, epk),
+      In_group(U, g, dpk), Joined(U, g, dpk), By(U, epk, dpk) ]->
+    [ !InGroup(U, g, dpk) ]
+
+/* What a thief may take. */
+rule RevealLeaf:       [ !Leaf(U, k) ]        --[ RevLeaf(U, pk(k)) ]->    [ Out(k) ]
+rule RevealDevice:     [ !Device(U, k) ]      --[ RevDevice(U, pk(k)) ]->  [ Out(k) ]
+rule RevealMaster:     [ !Master(U, k) ]      --[ RevMaster(U) ]->         [ Out(k) ]
+rule RevealSelfSigning:[ !SelfSigning(U, k) ] --[ RevSelfSigning(U) ]->    [ Out(k) ]
+rule RevealSuccession: [ !Succession(U, k) ]  --[ RevSuccession(U) ]->     [ Out(k) ]
+
+/* `verify_shared`: !Valid(user, recovery, first key, second, last key,
+   pin, voucher). A first line has no pin but by a link. (With
+   -DUNANCHORED, as the code was: the identity's `succession_key` is not
+   checked at recovery 0 and `pin()` falls back to it; `sf` is what the
+   identity says.) */
+#ifdef UNANCHORED
+rule Valid_first_zero:
+    [ !MasterPub(U, mpk), In(<ssk, s1, k0, s2, sf>) ]
+  --[ First_key(U, k0, 'ssk'), Eq(verify(s1, <'ssk', U, ssk>, mpk), true),
+      Eq(verify(s2, <'leaf', '0', U, k0>, ssk), true), SelfSigned(U, ssk, k0) ]->
+    [ !Valid(U, '0', k0, 'none', k0, sf, 'ssk') ]
+#else
+rule Valid_first_zero:
+    [ !MasterPub(U, mpk), In(<ssk, s1, k0, s2>) ]
+  --[ First_key(U, k0, 'ssk'), Eq(verify(s1, <'ssk', U, ssk>, mpk), true),
+      Eq(verify(s2, <'leaf', '0', U, k0>, ssk), true), SelfSigned(U, ssk, k0) ]->
+    [ !Valid(U, '0', k0, 'none', k0, 'none', 'ssk') ]
+#endif
+
+rule Valid_first_recovery:
+    [ !MasterPub(U, mpk), In(<suc, s1, r, k0, s2>) ]
+  --[ First_key(U, k0, suc), Eq(verify(s1, <'succession', U, suc>, mpk), true),
+      Eq(verify(s2, <'leaf', nxt(r), U, k0>, suc), true), Vouch(U, suc, k0) ]->
+    [ !Valid(U, nxt(r), k0, 'none', k0, suc, suc) ]
+
+rule Valid_link1:
+    [ !Valid(U, r, k0, 'none', k0, pin, by), In(<k1, s>) ]
+  --[ First_key(U, k0, by), Link(U, k0, k1), Eq(verify(s, <'link', U, r, '1', k1>, k0), true) ]->
+    [ !Valid(U, r, k0, k1, k1, pin, by) ]
+
+rule Valid_link1_pin:
+    [ !Valid(U, r, k0, 'none', k0, pin, by), !MasterPub(U, mpk), In(<k1, s, suc, s1>) ]
+  --[ First_key(U, k0, by), Link(U, k0, k1),
+      Eq(verify(s, <'pinned_link', U, r, '1', k1, 'pin', suc>, k0), true),
+      Eq(verify(s1, <'succession', U, suc>, mpk), true) ]->
+    [ !Valid(U, r, k0, k1, k1, suc, by) ]
+
+restriction equal:  "All x y #i. Eq(x, y)@i ==> x = y"
+restriction differ: "All x y #i. Neq(x, y)@i ==> not (x = y)"
+restriction once:   "All x #i #j. OnlyOnce(x)@i & OnlyOnce(x)@j ==> #i = #j"
+
+/* The model runs: a login with the recovery key is let in by a device
+   of the user's, with nothing stolen. */
+lemma a_login_with_the_recovery_key_is_let_in: exists-trace
+  "Ex U g d key #i #j #k #l.
+      Asked(U, d)@i & Trusts(U, d, key)@j & Joined(U, g, d)@k & HonestKey(U, key)@l
+    & not (Ex X y #r. RevLeaf(X, y)@r) & not (Ex X y #r. RevDevice(X, y)@r)
+    & not (Ex X #r. RevMaster(X)@r) & not (Ex X #r. RevSuccession(X)@r)
+    & not (Ex X #r. RevSelfSigning(X)@r)
+    & (All X h x #m. Joined(X, h, x)@m ==> #m = #k)
+    & not (Ex X x #r. Recovery(X, x)@r) & not (Ex X x #r. AskedBack(X, x)@r)"
+
+/* Without the line's name: a login takes the answer of a thief who
+   holds the self-signing key and nothing else of the user's. */
+#ifdef UNANCHORED
+lemma the_self_signing_key_alone_answers_a_login: exists-trace
+  "Ex U d key #i #j.
+      Asked(U, d)@i & Trusts(U, d, key)@j & not (Ex #l. HonestKey(U, key)@l)
+    & not (Ex X y #r. RevLeaf(X, y)@r) & not (Ex X y #r. RevDevice(X, y)@r)
+    & not (Ex X #r. RevMaster(X)@r) & not (Ex X #r. RevSuccession(X)@r)"
+#endif
+
+/* Where the signatures came from. */
+lemma an_admit_is_signed_by_the_device [reuse]:
+  "All U e d #i #j. By(U, e, d)@i & HonestDevice(U, e)@j
+    ==> (Ex #k. Signs(U, e, d)@k) | (Ex #k. RevDevice(U, e)@k)"
+
+#ifdef LET_BACK_BY_KEY
+lemma a_device_signs_for_the_users_or_the_succession_keys [reuse]:
+  "All U e d #i. Signs(U, e, d)@i
+    ==> (Ex #k. HonestDevice(U, d)@k) | (Ex #k. RevSuccession(U)@k)
+      | (Ex x #k #l. RevLeaf(U, x)@k & Replaced(U, x)@l)"
+#else
+lemma a_device_signs_for_the_users_or_the_succession_keys [reuse]:
+  "All U e d #i. Signs(U, e, d)@i
+    ==> (Ex #k. HonestDevice(U, d)@k) | (Ex #k. RevSuccession(U)@k)"
+#endif
+
+/*
+ * S7. Every device let into the device group (the one that started it
+ * apart) is one of the user's: unless a
+ * thief holds the succession key (it then asks as a login with the
+ * recovery key would), a device that is in the group, or a leaf key a
+ * recovery replaced (S11: it is let back in). The master key and the
+ * self-signing key let nothing in, nor does any other leaf key.
+ */
+#ifdef LET_BACK_BY_KEY
+lemma only_the_users_devices_are_in_the_group [use_induction, reuse]:
+  "All U g d #i. In_group(U, g, d)@i
+    ==> (Ex #k. HonestDevice(U, d)@k)
+      | (Ex #k. RevSuccession(U)@k)
+      | (Ex e #k. RevDevice(U, e)@k)
+      | (Ex x #k #l. RevLeaf(U, x)@k & Replaced(U, x)@l)"
+#else
+lemma only_the_users_devices_are_in_the_group [use_induction, reuse]:
+  "All U g d #i. In_group(U, g, d)@i
+    ==> (Ex #k. HonestDevice(U, d)@k)
+      | (Ex #k. RevSuccession(U)@k)
+      | (Ex e #k. RevDevice(U, e)@k)"
+#endif
+
+/*
+ * S14. A login takes the answer of a key the user's devices made,
+ * unless a thief holds a key of the user's leaf (a removed device kept
+ * one). The master key, the self-signing key and the succession key
+ * answer nothing.
+ */
+#ifdef UNANCHORED
+#else
+lemma a_line_is_named_by_a_key_of_the_users [reuse]:
+  "All U k0 k1 key #i. OnLine(U, k0, k1, key)@i ==> Ex #k. HonestKey(U, k0)@k"
+
+lemma a_link_from_a_key_of_the_users_is_to_one [reuse]:
+  "All U k0 k1 #i #j. Link(U, k0, k1)@i & HonestKey(U, k0)@j
+    ==> (Ex #k. HonestKey(U, k1)@k) | (Ex #k. RevLeaf(U, k0)@k)"
+
+lemma a_login_takes_the_answer_of_a_key_of_the_users:
+  "All U d key #i. Trusts(U, d, key)@i
+    ==> (Ex #k. HonestKey(U, key)@k) | (Ex x #k. RevLeaf(U, x)@k)"
+
+/* S11 runs: a device whose leaf a recovery replaced is let back in and
+   takes up the new group, with nothing stolen. */
+lemma a_device_is_let_back_in_after_a_recovery: exists-trace
+  "Ex U g d key #i #j #k #l.
+      LetBack(U, d)@i & TrustsBack(U, d, key)@j & Joined(U, g, d)@k & Recovery(U, key)@l
+    & Uses(U, d, g)@j
+    & not (Ex X y #r. RevLeaf(X, y)@r) & not (Ex X y #r. RevDevice(X, y)@r)
+    & not (Ex X #r. RevMaster(X)@r) & not (Ex X #r. RevSuccession(X)@r)
+    & not (Ex X #r. RevSelfSigning(X)@r)
+    & (All X h x #m. Joined(X, h, x)@m ==> #m = #k)
+    & (All X x #m #n. Recovery(X, x)@m & Recovery(X, x)@n ==> #m = #n)
+    & (All X x y #m #n. Recovery(X, x)@m & Recovery(X, y)@n ==> #m = #n)
+    & not (Ex X x #r. Asked(X, x)@r)
+    & (All X x #m #n. LetBack(X, x)@m & LetBack(X, x)@n ==> #m = #n)
+    & (All X x y #m #n. AskedBack(X, x)@m & AskedBack(X, y)@n ==> #m = #n)"
+
+/*
+ * S11. A device whose leaf is pinned takes, after a recovery, the
+ * answer of a key the user's devices made: unless a thief holds the
+ * succession key, or a key of the user's leaf. The master key and the
+ * self-signing key answer nothing.
+ */
+lemma a_line_a_pinned_leaf_gives_way_to_starts_at_a_key_of_the_users [reuse]:
+  "All U k0 k1 key pin #i. BackLine(U, k0, k1, key, pin)@i
+    ==> (Ex #k. HonestKey(U, k0)@k) | (Ex #k. RevSuccession(U)@k)"
+
+lemma a_line_an_unpinned_leaf_gives_way_to_starts_at_a_key_of_the_users [reuse]:
+  "All U k0 k1 key by #i. BackLineUnpinned(U, k0, k1, key, by)@i
+    ==> (Ex #k. HonestKey(U, k0)@k) | (Ex #k. RevSuccession(U)@k) | (Ex #k. RevMaster(U)@k)"
+
+lemma a_line_is_its_first_key_or_a_link_from_it [reuse]:
+  "All U k0 k1 key pin #i. BackLine(U, k0, k1, key, pin)@i
+    ==> (key = k0) | (key = k1 & Ex #k. Link(U, k0, k1)@k)"
+
+lemma an_unpinned_leafs_line_is_its_first_key_or_a_link_from_it [reuse]:
+  "All U k0 k1 key by #i. BackLineUnpinned(U, k0, k1, key, by)@i
+    ==> (key = k0) | (key = k1 & Ex #k. Link(U, k0, k1)@k)"
+
+lemma a_device_let_back_in_takes_the_answer_of_a_key_of_the_users [reuse]:
+  "All U d key #i. TrustsBack(U, d, key)@i
+    ==> (Ex #k. HonestKey(U, key)@k)
+      | (Ex #k. RevSuccession(U)@k) | (Ex x #k. RevLeaf(U, x)@k)"
+
+/* (Shortcut in the code: a leaf with no pin gives way to the first
+   succession key the master key signs.) */
+lemma a_device_with_no_pin_takes_the_answer_of_the_master_key [reuse]:
+  "All U d key #i. TrustsBackUnpinned(U, d, key)@i
+    ==> (Ex #k. HonestKey(U, key)@k) | (Ex #k. RevMaster(U)@k)
+      | (Ex #k. RevSuccession(U)@k) | (Ex x #k. RevLeaf(U, x)@k)"
+
+/*
+ * S10. The device group a device takes up is one a device of the
+ * user's started: unless a thief holds a device of the user's, a key of
+ * the user's leaf, the succession key, or (against a leaf with no pin)
+ * the master key. The self-signing key names no group.
+ */
+lemma a_group_with_a_device_in_it_was_started_by_one [use_induction, reuse]:
+  "All U g d #i. In_group(U, g, d)@i ==> Ex #k. Founded(U, g)@k"
+
+lemma a_device_signs_into_a_group_of_the_users [reuse]:
+  "All U e d g #i. SignsIn(U, e, d, g)@i ==> Ex #k. Founded(U, g)@k"
+
+lemma a_leaf_signs_into_a_group_of_the_users [reuse]:
+  "All U key d g #i. LeafSigns(U, key, d, g)@i ==> Ex #k. Founded(U, g)@k"
+
+lemma an_admit_taken_is_signed_by_the_device [reuse]:
+  "All U e d g #i. UsedAdmit(U, e, d, g)@i
+    ==> (Ex #k. SignsIn(U, e, d, g)@k) | (Ex #k. RevDevice(U, e)@k)"
+
+lemma an_answer_heard_is_signed_by_the_leaf [reuse]:
+  "All U key d g #i #j. Heard(U, key, d, g)@i & HonestKey(U, key)@j
+    ==> (Ex #k. LeafSigns(U, key, d, g)@k) | (Ex #k. RevLeaf(U, key)@k)"
+
+lemma an_answer_taken_was_heard [reuse]:
+  "All U key d g #i. UsedLeafAdmit(U, key, d, g)@i ==> Ex #k. Heard(U, key, d, g)@k"
+
+lemma a_device_takes_up_a_group_of_the_users:
+  "All U d g #i. Uses(U, d, g)@i
+    ==> (Ex #k. Founded(U, g)@k)
+      | (Ex e #k. RevDevice(U, e)@k) | (Ex x #k. RevLeaf(U, x)@k)
+      | (Ex #k. RevSuccession(U)@k) | (Ex #k. RevMaster(U)@k)"
+#endif
+
+end
