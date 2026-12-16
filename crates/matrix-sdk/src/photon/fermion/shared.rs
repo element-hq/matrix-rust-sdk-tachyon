@@ -837,6 +837,10 @@ impl Photon {
         };
         self.admit_device(peer.device_id()).await?;
         info!(device = %peer.device_id(), "hadron: let in a device that was given the recovery key");
+        // It takes our rooms up from account data next: have them current.
+        if let Err(error) = self.save_snapshots().await {
+            warn!(?error, "hadron: could not save our rooms");
+        }
         let word = admit_signable(&me, peer.device_id(), &key, &group);
         let (identity, signature) = self
             .with_loaded(|mls| {
@@ -929,7 +933,7 @@ impl Photon {
             return Err(error);
         }
         info!(%group, "hadron: a device of ours let this one in");
-        self.restore_rooms_again();
+        self.restore_rooms_soon();
         Ok(Ingested::Accepted)
     }
 
@@ -1763,9 +1767,17 @@ impl Photon {
             self.republish_key_packages();
         }
         // The leaf's key also gives the key of our saved rooms: look for
-        // them again.
-        self.restore_rooms_again();
+        // them.
+        self.restore_rooms_soon();
         Ok(Ingested::Accepted)
+    }
+
+    /// Whether we hold the room's group with no slot to send from.
+    pub(crate) async fn listening(&self, room_id: &RoomId) -> Result<bool> {
+        Ok(self
+            .with_group(room_id, |g, _, _| Ok(g.configuration().sibling_slot() == Some(LISTEN)))
+            .await?
+            .unwrap_or(false))
     }
 
     /// Called before we send. A device that took the leaf up from another
@@ -1800,11 +1812,7 @@ impl Photon {
         // One at a time: a second send that found us listening while the
         // first's commit was on its way would commit again.
         let _one_at_a_time = self.state().fermion.slot_taking.lock().await;
-        let listening = self
-            .with_group(room_id, |g, _, _| Ok(g.configuration().sibling_slot() == Some(LISTEN)))
-            .await?
-            .unwrap_or(false);
-        if listening {
+        if self.listening(room_id).await? {
             debug!(%room_id, "hadron: taking a slot in our leaf");
             self.rotate_leaf(room_id).await?;
         }
