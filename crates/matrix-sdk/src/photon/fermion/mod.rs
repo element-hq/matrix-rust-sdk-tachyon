@@ -1388,7 +1388,7 @@ pub(crate) struct State {
     delayed: Mutex<BTreeSet<OwnedRoomId>>,
     /// How many forks in a row we resolved in each room without seeing it
     /// whole in between: what the wait before the next doubles by.
-    restless: std::sync::Mutex<BTreeMap<OwnedRoomId, u32>>,
+    restless: std::sync::Mutex<BTreeMap<OwnedRoomId, (u32, ruma::time::Instant)>>,
     /// Each arbiter's verified signing keys (current and old) and when the
     /// key object said they stop being valid (ms since the Unix epoch).
     server_keys: Mutex<BTreeMap<OwnedServerName, (Vec<vodozemac::Ed25519PublicKey>, u64)>>,
