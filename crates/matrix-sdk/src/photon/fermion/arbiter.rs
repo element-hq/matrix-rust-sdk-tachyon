@@ -819,7 +819,7 @@ impl Photon {
         // which is what makes commits grow with the room). One commit of
         // ours fills them. (A leaf per device adds itself by a commit.)
         let shared = ours.is_some();
-        let Some((leaves, removed_users, rank, among_ours, behind, unfilled)) = self
+        let Some((leaves, removed_users, rank, among_ours, behind, unfilled, stale)) = self
             .with_group_at(room_id, &base, |group, _, _| {
                 let own = group.own_leaf_index();
                 let unfilled = shared
@@ -838,6 +838,7 @@ impl Photon {
                 });
                 let mut leaves = Vec::new();
                 let mut removed_users = Vec::new();
+                let mut stale = Vec::new();
                 let mut rank = 0u32;
                 // Our place among our own user's devices here: the slot we
                 // send from in a leaf they share, else how many of their
@@ -863,7 +864,15 @@ impl Photon {
                     // cannot see yet; anything else (a kicked device, a leaf
                     // nobody's device signed) goes.
                     let standing = match wanted.bound(&member.credential, &member.signature_key) {
-                        Some(device) => Standing::Bound(device),
+                        Some(device) => {
+                            // One leaf per user: a leaf under a key the
+                            // room's state has seen its user leave (the
+                            // branch their move was on lost a fork).
+                            if !wanted.follows_named_leaf(&wanted.named, &member.credential) {
+                                stale.push((member.index, device.clone()));
+                            }
+                            Standing::Bound(device)
+                        }
                         None if wanted.accepts(&member.credential, &member.signature_key) => {
                             Standing::Accepted
                         }
@@ -881,7 +890,7 @@ impl Photon {
                 if group.configuration().sibling_slot().is_some() {
                     rank += among_ours;
                 }
-                Ok((leaves, removed_users, rank, among_ours, behind, unfilled))
+                Ok((leaves, removed_users, rank, among_ours, behind, unfilled, stale))
             })
             .await?
         else {
@@ -890,10 +899,20 @@ impl Photon {
         let own_leaf = wanted.leaf_of(me, own_device);
         let Difference { missing, removals } =
             difference(&leaves, wanted.devices.keys(), &own_leaf);
-        let removals: Vec<LeafNodeIndex> = removals.into_iter().map(LeafNodeIndex::new).collect();
+        let mut removals: Vec<LeafNodeIndex> =
+            removals.into_iter().map(LeafNodeIndex::new).collect();
         let mut missing: Vec<super::Adding> =
             missing.iter().filter_map(|device| wanted.devices.get(device).cloned()).collect();
-        let forked = !self.siblings(room_id).await?.is_empty();
+        // A fork, or a room in two parts that shows as none: a member is
+        // on an epoch we refused (`maybe_mend_refusal`).
+        let forked = !self.siblings(room_id).await?.is_empty() || self.disputed(room_id).await?;
+        // Whoever mends a fork puts such a leaf back under the key its
+        // user moved to, by a KeyPackage of theirs, as it adds a member
+        // the branch lacks: the tree is a copy of the room's state, and
+        // only the user's own device could move the leaf otherwise, which
+        // may be long in coming (`docs/hadron/INVARIANTS.md` G8).
+        let stale = if forked { stale } else { Vec::new() };
+        missing.extend(stale.iter().filter_map(|(_, device)| wanted.devices.get(device).cloned()));
         // Hadron: a device adds itself, so nobody adds anybody, but for a
         // fork: devices that added themselves at once sit on sibling epochs
         // none of them can read (a joiner holds no base), and whoever does
@@ -1000,6 +1019,20 @@ impl Photon {
             wanted.bound(node.credential(), node.signature_key().as_slice()).is_some()
         });
         let claimed = self.current_packages(room_id, claimed).await?;
+        // Such a leaf goes, and comes back by its user's package if one
+        // is here that follows the key the state names; with none, their
+        // device adds itself when it next comes by (as one does that is
+        // joined and holds no group).
+        let mut claimed = claimed;
+        for (index, device) in &stale {
+            let follows = |package: &KeyPackage| {
+                wanted.follows_named_leaf(&wanted.named, package.leaf_node().credential())
+            };
+            claimed.retain(|(adding, package)| adding.user_id() != device.0 || follows(package));
+            let back = claimed.iter().any(|(adding, _)| adding.user_id() == device.0);
+            info!(%room_id, user = %device.0, back, "hadron: removing a leaf under a key its user left");
+            removals.push(*index);
+        }
         if claimed.is_empty() && removals.is_empty() && !forked && !seal_mine {
             return Ok(());
         }

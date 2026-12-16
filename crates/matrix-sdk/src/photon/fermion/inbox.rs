@@ -851,8 +851,22 @@ impl Photon {
                         && !super::succeeds(&member.credential, &credential)
                 }))
             })
-            .await?
-            .unwrap_or(false);
+            .await?;
+        // With no group for the room (an invite, a Welcome, a room or a
+        // ticket we asked for) there is no leaf there to look at: the
+        // sender is held to the leaf we know them by in the rooms we do
+        // hold, as an invitee is (`known_leaf`). A leaf moves in every
+        // room when a device is removed (S3).
+        let stale = match stale {
+            Some(stale) => stale,
+            None => {
+                let member = self.member_in(&signed.content.room_id, &sender).await?;
+                self.known_leaf(&member, &sender).await?.is_some_and(|known| {
+                    let known = BasicCredential::new(known.into_bytes()).into();
+                    !super::succeeds(&known, &credential)
+                })
+            }
+        };
         // The exception is a device of ours still in our device group
         // that has yet to be given the leaf's new key: it is answered as
         // that device (sealed to our devices, not to the key it named),

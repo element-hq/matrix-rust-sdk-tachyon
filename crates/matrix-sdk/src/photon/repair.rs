@@ -323,6 +323,8 @@ impl Photon {
         }
         #[cfg(feature = "experimental-fermion")]
         self.maybe_ask_group(room_id, device, &epochs, &unheld).await?;
+        #[cfg(feature = "experimental-fermion")]
+        self.maybe_mend_refusal(room_id, &epochs).await?;
         if !reply && mine.iter().any(|id| !theirs.contains(id)) {
             let epochs = self.epoch_heads(room_id).await;
             self.send_sync(device, room_id, SyncBody::Heads { heads: mine, epochs, reply: true })

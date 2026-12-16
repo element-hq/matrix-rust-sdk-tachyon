@@ -1828,3 +1828,221 @@ async fn test_a_late_welcome_from_a_key_its_sender_left_is_dropped() {
     let (before, after, ..) = late_welcome(true, false).await;
     assert_eq!((before, after), (1, 1));
 }
+
+/// Alice invites bob to a second room; what she sent him for it is held
+/// back, and, with `moved`, her leaf's key changes meanwhile (as it does
+/// when a device of hers is removed, which still holds the old key).
+/// Then it arrives. Whether bob takes it: how many sealed messages he
+/// took, and whether he has the room.
+async fn late_invite(moved: bool) -> (usize, bool) {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().set_shared_leaf_for_testing();
+        client.photon().make_succession_key().await.unwrap();
+        client.photon().top_up_key_packages().await.unwrap();
+    }
+    let first = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&first).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&first).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+
+    let second = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&second).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    let late = queue.lock().unwrap().remove(bob.user_id().unwrap()).unwrap_or_default();
+    assert!(!late.is_empty());
+    if moved {
+        let left = leaf_key(&bob, &first, &alice).await;
+        alice.photon().rekey_leaves_for_testing().await.unwrap();
+        // Bob hears of the move in the room they share, and of nothing
+        // else: whatever alice sends him for the second room meanwhile is
+        // lost too.
+        for _ in 0..20 {
+            relay(&server, &queue, &bob).await;
+            relay(&server, &queue, &alice).await;
+            if leaf_key(&bob, &first, &alice).await != left {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_ne!(leaf_key(&bob, &first, &alice).await, left);
+        queue.lock().unwrap().remove(bob.user_id().unwrap());
+    }
+    assert!(bob.get_room(&second).is_none(), "bob already has the second room");
+    let before = bob.photon().sealed_for_testing();
+    queue.lock().unwrap().insert(bob.user_id().unwrap().to_owned(), late);
+    relay(&server, &queue, &bob).await;
+    (bob.photon().sealed_for_testing() - before, bob.get_room(&second).is_some())
+}
+
+/// The first message of a room is taken from a sender whose key is the
+/// one we know their leaf by.
+#[async_test]
+async fn test_an_invite_is_taken_from_the_key_we_know_its_sender_by() {
+    let (taken, has_room) = late_invite(false).await;
+    assert!(taken > 0 && has_room, "{taken} taken, room: {has_room}");
+}
+
+/// And not from a key their leaf has moved on from in a room we share
+/// with them, though we hold no group for the room it is about (S4):
+/// that is what a device of theirs that was removed can still send.
+#[async_test]
+async fn test_an_invite_from_a_key_its_sender_left_is_dropped() {
+    let (taken, has_room) = late_invite(true).await;
+    assert!(taken == 0 && !has_room, "{taken} taken, room: {has_room}");
+}
+
+/// A recovery from a room saved before another member's leaf moved is a
+/// join on an old ticket: a branch from an epoch the room has built on,
+/// with that leaf under the key it left. Nothing rules the fork here (no
+/// arbiter, and a homeserver that witnesses nothing for the member who
+/// moved), so the lower epoch id wins, the join's about one time in two.
+/// Whoever mends the fork puts the leaf back under the key the room's
+/// state has for it (`docs/hadron/INVARIANTS.md` G8), and its user's
+/// device can still write (S20).
+#[async_test]
+async fn test_a_leaf_key_move_undone_by_a_fork_is_made_again() {
+    leaf_move_undone(true).await;
+}
+
+/// Where the user has no KeyPackage for whoever mends the fork to put
+/// the leaf back by, the leaf is removed all the same (it is under a key
+/// a device of theirs that was removed still holds), and their device
+/// adds itself again.
+#[async_test]
+async fn test_a_leaf_a_fork_took_back_is_removed_where_its_user_has_no_key_package() {
+    leaf_move_undone(false).await;
+}
+
+async fn leaf_move_undone(packages: bool) {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, homeserver) = pair_and_arbiter(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().set_shared_leaf_for_testing();
+        client.photon().make_succession_key().await.unwrap();
+        client.photon().top_up_key_packages().await.unwrap();
+    }
+    alice.photon().set_arbiter_rooms(false);
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    // The homeserver witnesses nothing for carl: with a witness anywhere
+    // in his leaf's line, the branch his move is on outranks the other.
+    homeserver.logged_out.lock().unwrap().push(carl.access_token().unwrap());
+    set_up(&carl).await;
+    carl.photon().set_shared_leaf_for_testing();
+    carl.photon().make_succession_key().await.unwrap();
+    carl.photon().top_up_key_packages().await.unwrap();
+    for user in [&carl, &bob] {
+        alice.get_room(&room_id).unwrap().invite_user_by_id(user.user_id().unwrap()).await.unwrap();
+        relay(&server, &queue, user).await;
+        user.get_room(&room_id).unwrap().join().await.unwrap();
+        settle(&server, &queue, &[&alice, &bob, &carl]).await;
+    }
+    let store = bob.encryption().secret_storage().create_secret_store().await.unwrap();
+    bob.photon().store_succession_key(&store).await;
+    let recovery_key = store.secret_storage_key();
+    settle(&server, &queue, &[&alice, &bob, &carl]).await;
+    bob.photon().save_snapshots().await.unwrap();
+
+    // Bob's device is gone from here on, and carl's leaf moves.
+    let away = || {
+        queue.lock().unwrap().remove(bob.user_id().unwrap());
+    };
+    let left = leaf_key(&alice, &room_id, &carl).await;
+    carl.photon().rekey_leaves_for_testing().await.unwrap();
+    away();
+    settle(&server, &queue, &[&alice, &carl]).await;
+    say(&carl, &room_id, "moved").await;
+    away();
+    settle(&server, &queue, &[&alice, &carl]).await;
+    away();
+    assert_ne!(leaf_key(&alice, &room_id, &carl).await, left);
+
+    // Bob recovers on a new device, nobody answering, from the room as
+    // he saved it. Nobody mends the fork yet.
+    for client in [&alice, &carl] {
+        client.photon().set_commit_delay_ms(u64::MAX / 2);
+    }
+    let bob2 = signed_device(&server, &bob, vec![&alice, &carl], "D3V2").await;
+    bob2.photon().set_enter_wait_ms(50);
+    let store = bob2.encryption().secret_storage().open_secret_store(&recovery_key).await.unwrap();
+    bob2.photon().recover_with(&store, false).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    away();
+    let all = [&alice, &bob2, &carl];
+    settle(&server, &queue, &all).await;
+
+    // Alice mends it.
+    if !packages {
+        server.exhaust_one_time_keys(
+            carl.user_id().unwrap().to_owned(),
+            carl.device_id().unwrap().to_owned(),
+        );
+    }
+    alice.photon().set_commit_delay_ms(0);
+    alice.photon().reconcile_now_for_testing(&room_id).await.unwrap();
+    settle(&server, &queue, &all).await;
+    carl.photon().set_commit_delay_ms(0);
+    if !packages {
+        // Carl has no leaf under the key he left, wherever the join won;
+        // his device adds itself again.
+        let carls = |client: &Client| {
+            let (client, user) = (client.clone(), carl.user_id().unwrap().to_owned());
+            let room_id = room_id.clone();
+            async move {
+                client
+                    .photon()
+                    .with_group_for_testing(&room_id, |group| {
+                        let mut carls = group.members().filter(|m| {
+                            matrix_sdk::photon::fermion::device_of(&m.credential)
+                                .is_some_and(|(of, _)| of == user)
+                        });
+                        carls.next().map(|m| m.signature_key)
+                    })
+                    .await
+                    .flatten()
+            }
+        };
+        assert_ne!(carls(&alice).await, Some(left.clone()), "still under the key it left");
+        for _ in 0..10 {
+            if carls(&alice).await.is_some()
+                && group(&carl, &room_id).await == group(&alice, &room_id).await
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            for client in all {
+                client.photon().resync().await.unwrap();
+            }
+            settle(&server, &queue, &all).await;
+        }
+    }
+    assert_ne!(leaf_key(&alice, &room_id, &carl).await, left, "back under the key it left");
+    // Carl's device is where the room is, and writes.
+    carl.photon().resync().await.unwrap();
+    agree(&server, &queue, &[&alice, &carl], &room_id).await;
+    assert_eq!(leaf_key(&carl, &room_id, &carl).await, leaf_key(&alice, &room_id, &carl).await);
+    carl.photon().reconcile_now_for_testing(&room_id).await.unwrap();
+    say(&carl, &room_id, "still here").await;
+    agree(&server, &queue, &[&alice, &carl], &room_id).await;
+    assert_ne!(leaf_key(&alice, &room_id, &carl).await, left);
+    // Where the join lost, bob's device is alone on the epoch it opened
+    // (the others read what it says there). It hears at a heads exchange
+    // that the room is out of its reach and, a commit delay on, asks for
+    // a way in.
+    for _ in 0..10 {
+        if group(&bob2, &room_id).await == group(&alice, &room_id).await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        for client in all {
+            client.photon().resync().await.unwrap();
+        }
+        settle(&server, &queue, &all).await;
+    }
+    agree(&server, &queue, &all, &room_id).await;
+    assert_eq!(leaf_key(&bob2, &room_id, &carl).await, leaf_key(&carl, &room_id, &carl).await);
+}

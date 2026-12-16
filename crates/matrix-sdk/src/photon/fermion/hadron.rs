@@ -144,6 +144,9 @@ pub(crate) struct State {
     /// Since when each room's group has looked out of our reach
     /// (`Photon::stranded`).
     stranded: Mutex<HashMap<OwnedRoomId, Instant>>,
+    /// The rooms where a member was seen on an epoch we refused
+    /// (`Photon::maybe_mend_refusal`).
+    disputed: std::sync::Mutex<BTreeSet<OwnedRoomId>>,
     /// What we last wrote to account data: for each room, its epoch and
     /// state heads; and the room list.
     saved:
@@ -705,6 +708,49 @@ impl Photon {
         self.ask_group(room_id, device).await
     }
 
+    /// A member announced its epoch extremities. If one is an epoch whose
+    /// commit we refused a commit delay ago or more (long enough for the
+    /// state it wanted to have reached us) and have not resolved, the
+    /// room is in two parts that no fork shows: they are on it, and we
+    /// hold it only to read. The tree is a copy of the room's state, so
+    /// that is ours to mend as a fork is: our next commit resolves the
+    /// epoch and adds whoever our branch lacks.
+    pub(crate) async fn maybe_mend_refusal(
+        &self,
+        room_id: &RoomId,
+        epochs: &[EpochHead],
+    ) -> Result<()> {
+        if epochs.is_empty() || !self.hadron(room_id).await {
+            return Ok(());
+        }
+        let delay = self.state().fermion.commit_delay_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let cutoff = super::now_ms().saturating_sub(delay);
+        let refused = self.epochs(room_id).await?.is_some_and(|held| {
+            held.refused_among(epochs.iter().map(|head| head.epoch.as_bytes()), cutoff)
+        });
+        if refused
+            && self.state().fermion.hadron.disputed.lock().unwrap().insert(room_id.to_owned())
+        {
+            info!(%room_id, "hadron: a member is on an epoch we refused; mending as for a fork");
+            self.reconcile_later(room_id);
+        }
+        Ok(())
+    }
+
+    /// Whether [`Self::maybe_mend_refusal`] found the room in two parts,
+    /// and we still hold the refusal.
+    pub(crate) async fn disputed(&self, room_id: &RoomId) -> Result<bool> {
+        let unresolved = self
+            .epochs(room_id)
+            .await?
+            .is_some_and(|held| held.refused.iter().any(|r| r.epoch.is_some()));
+        let mut disputed = self.state().fermion.hadron.disputed.lock().unwrap();
+        if !unresolved {
+            disputed.remove(room_id);
+        }
+        Ok(disputed.contains(room_id))
+    }
+
     /// Ask `device` for a ticket, at most once per room per commit delay.
     pub(crate) async fn ask_group(&self, room_id: &RoomId, device: &Peer) -> Result<()> {
         let delay = std::time::Duration::from_millis(
@@ -724,9 +770,10 @@ impl Photon {
     /// Whether a peer's epochs, none of which we hold, are ones we cannot
     /// reach. That is so if, for each of them, we hold the commit that
     /// opened it (so the epoch is not merely on its way to us), and that
-    /// commit was built on an epoch we never knew (had we known it, either
-    /// the peer is the one behind or we refused its commit) and is numbered
-    /// no lower than our own epoch.
+    /// commit was built on an epoch we never held (one we never knew, or
+    /// the one our ticket was for; had we held it, either the peer is
+    /// the one behind or we refused its commit) and is numbered no lower
+    /// than our own epoch.
     async fn stranded(&self, room_id: &RoomId, unheld: &[EpochHead]) -> Result<bool> {
         let Some(held) = self.epochs(room_id).await? else { return Ok(true) };
         let number =
@@ -742,7 +789,9 @@ impl Photon {
                 .await?
                 .flatten();
             let Some(content) = content else { return Ok(false) };
-            if held.knows(&DmlsEpoch(content.base.into_inner())) || content.epoch < number {
+            let base = DmlsEpoch(content.base.into_inner());
+            let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
+            if (held.knows(&base) && !held.joined_from(&base, me)) || content.epoch < number {
                 return Ok(false);
             }
         }
