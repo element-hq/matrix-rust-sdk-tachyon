@@ -23,7 +23,7 @@
 //! each user's inbox key where a user's devices share a leaf), after the
 //! joiner's own join event if it has one to send. Members apply it like
 //! any commit, checking the leaf it adds as they check an Add. It does not
-//! move the room's seal ([`super::Epochs::sealed_by`]).
+//! move the room's seal ([`super::sealed`]).
 //!
 //! Saved rooms are sealed under the snapshot key
 //! ([`Photon::snapshot_key`]): derived from the user's self-signing key
@@ -264,7 +264,6 @@ impl Photon {
             group_info: Base64::new(info),
             epoch: Base64::new(base.0.clone()),
             name,
-            sealed_by: held.sealed_by(&base).cloned(),
         }))
     }
 
@@ -439,12 +438,13 @@ impl Photon {
             let own = credential.credential.clone();
             let there = std::cell::RefCell::new(BTreeSet::new());
             let was = std::cell::RefCell::new(None);
-            let (group, commit) = DmlsGroup::join_by_external_commit_replacing(
+            let (group, commit) = DmlsGroup::join_by_external_commit_as(
                 &mls.provider,
                 signer,
                 group_info,
                 &join_config(),
                 credential,
+                Some(super::capabilities(false)),
                 &|member| {
                     there.borrow_mut().extend(super::device_of(&member.credential));
                     let replaced = ours.is_some() && super::device_of(&member.credential) == ours;
@@ -504,15 +504,12 @@ impl Photon {
             mls.track(room_id, group, me, &commit_name(&commit), None)?;
             mls.forget(old);
             // Record what the members know of the epoch we built on
-            // (its name and seal), so we weigh forks and seal state as
-            // they do.
+            // (its name), so we weigh forks as they do. Its seal came
+            // with the group's context.
             let held = mls.epochs.get_mut(room_id).expect("just tracked");
             held.note_external(epoch.clone());
             held.parents.push((epoch.clone(), base.clone()));
             held.started.push((base.clone(), me.to_owned(), ticket.name.clone()));
-            if let Some(sealed_by) = &ticket.sealed_by {
-                held.opened.push((base.clone(), sealed_by.clone()));
-            }
             Ok(Some((commit, number, epoch, was.into_inner())))
         })
         .await
@@ -602,6 +599,19 @@ impl Photon {
         *bytes.last_mut().unwrap() ^= 1;
         ticket.group_info = Base64::new(bytes);
         self.rejoin(room_id, ticket).await;
+    }
+
+    /// Test access: whether our commits name a seal their events do not
+    /// have.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn misseal_for_testing(&self, on: bool) {
+        self.state().fermion.misseal.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test access: the state heads the room is sealed at here, if any.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn seal_for_testing(&self, room_id: &RoomId) -> Option<Vec<ruma::OwnedEventId>> {
+        self.with_dag(room_id, |dag| Ok(dag.seal().cloned())).await.unwrap().flatten()
     }
 
     /// [`Self::external_join`] with nothing to send ahead, taking the

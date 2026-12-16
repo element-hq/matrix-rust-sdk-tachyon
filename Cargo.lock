@@ -5185,7 +5185,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 [[package]]
 name = "openmls"
 version = "0.6.1"
-source = "git+ssh://git@github.com/element-hq/openmls-dmls.git?rev=773cb8ac2488d2f4827ac6264dcc65547d48674b#773cb8ac2488d2f4827ac6264dcc65547d48674b"
+source = "git+ssh://git@github.com/element-hq/openmls-dmls.git?rev=6f11d03f8d76d30788b92f9e0143a66c931897ac#6f11d03f8d76d30788b92f9e0143a66c931897ac"
 dependencies = [
  "fluvio-wasm-timer",
  "getrandom 0.2.17",
@@ -5200,7 +5200,7 @@ dependencies = [
 [[package]]
 name = "openmls_basic_credential"
 version = "0.3.0"
-source = "git+ssh://git@github.com/element-hq/openmls-dmls.git?rev=773cb8ac2488d2f4827ac6264dcc65547d48674b#773cb8ac2488d2f4827ac6264dcc65547d48674b"
+source = "git+ssh://git@github.com/element-hq/openmls-dmls.git?rev=6f11d03f8d76d30788b92f9e0143a66c931897ac#6f11d03f8d76d30788b92f9e0143a66c931897ac"
 dependencies = [
  "ed25519-dalek 2.2.0",
  "openmls_traits",
@@ -5213,7 +5213,7 @@ dependencies = [
 [[package]]
 name = "openmls_libcrux_crypto"
 version = "0.2.0"
-source = "git+ssh://git@github.com/element-hq/openmls-dmls.git?rev=773cb8ac2488d2f4827ac6264dcc65547d48674b#773cb8ac2488d2f4827ac6264dcc65547d48674b"
+source = "git+ssh://git@github.com/element-hq/openmls-dmls.git?rev=6f11d03f8d76d30788b92f9e0143a66c931897ac#6f11d03f8d76d30788b92f9e0143a66c931897ac"
 dependencies = [
  "hpke-rs",
  "hpke-rs-crypto",
@@ -5232,7 +5232,7 @@ dependencies = [
 [[package]]
 name = "openmls_memory_storage"
 version = "0.3.0"
-source = "git+ssh://git@github.com/element-hq/openmls-dmls.git?rev=773cb8ac2488d2f4827ac6264dcc65547d48674b#773cb8ac2488d2f4827ac6264dcc65547d48674b"
+source = "git+ssh://git@github.com/element-hq/openmls-dmls.git?rev=6f11d03f8d76d30788b92f9e0143a66c931897ac#6f11d03f8d76d30788b92f9e0143a66c931897ac"
 dependencies = [
  "log",
  "openmls_traits",
@@ -5244,7 +5244,7 @@ dependencies = [
 [[package]]
 name = "openmls_rust_crypto"
 version = "0.3.0"
-source = "git+ssh://git@github.com/element-hq/openmls-dmls.git?rev=773cb8ac2488d2f4827ac6264dcc65547d48674b#773cb8ac2488d2f4827ac6264dcc65547d48674b"
+source = "git+ssh://git@github.com/element-hq/openmls-dmls.git?rev=6f11d03f8d76d30788b92f9e0143a66c931897ac#6f11d03f8d76d30788b92f9e0143a66c931897ac"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305 0.10.1",
@@ -5269,7 +5269,7 @@ dependencies = [
 [[package]]
 name = "openmls_traits"
 version = "0.4.0"
-source = "git+ssh://git@github.com/element-hq/openmls-dmls.git?rev=773cb8ac2488d2f4827ac6264dcc65547d48674b#773cb8ac2488d2f4827ac6264dcc65547d48674b"
+source = "git+ssh://git@github.com/element-hq/openmls-dmls.git?rev=6f11d03f8d76d30788b92f9e0143a66c931897ac#6f11d03f8d76d30788b92f9e0143a66c931897ac"
 dependencies = [
  "serde",
  "tls_codec 0.4.2",

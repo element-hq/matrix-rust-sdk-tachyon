@@ -153,20 +153,10 @@ impl Photon {
                     let mut bundles = Vec::new();
                     for fallback in (0..count).map(|_| false).chain([true]) {
                         let mut builder = KeyPackage::builder()
-                            .key_package_lifetime(Lifetime::new(lifetime_of(fallback)));
+                            .key_package_lifetime(Lifetime::new(lifetime_of(fallback)))
+                            .leaf_node_capabilities(super::capabilities(fallback));
                         if fallback {
-                            // The fork checks a KeyPackage's extensions
-                            // against its leaf's capabilities, which do not
-                            // list LastResort by default.
-                            builder = builder.mark_as_last_resort().leaf_node_capabilities(
-                                Capabilities::new(
-                                    None,
-                                    None,
-                                    Some(&[ExtensionType::LastResort]),
-                                    None,
-                                    None,
-                                ),
-                            );
+                            builder = builder.mark_as_last_resort();
                         }
                         let bundle = builder
                             .build(CIPHERSUITE, provider, signer, credential.clone())
@@ -568,6 +558,7 @@ mod tests {
                     signature_key: signer.public().into(),
                 };
                 let bundle = KeyPackage::builder()
+                    .leaf_node_capabilities(crate::photon::fermion::capabilities(false))
                     .build(CIPHERSUITE, provider, signer, credential)
                     .map_err(mls)?;
                 bundle.key_package().tls_serialize_detached().map_err(mls)

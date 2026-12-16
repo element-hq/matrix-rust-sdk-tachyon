@@ -592,7 +592,8 @@ impl Photon {
         state_key: Option<&str>,
         content: &impl Serialize,
     ) -> Result<(Pdu, Vec<OwnedUserId>)> {
-        let pdu = self.build_event_as(room_id, sender, event_type, state_key, content).await?;
+        let pdu =
+            self.build_event_as(room_id, sender, event_type, state_key, content, None).await?;
         let users = self.accept_built(room_id, &pdu).await?;
         Ok((pdu, users))
     }
@@ -608,7 +609,22 @@ impl Photon {
         content: &impl Serialize,
     ) -> Result<Pdu> {
         let sender = self.member_id().await?;
-        self.build_event_as(room_id, &sender, event_type, state_key, content).await
+        self.build_event_as(room_id, &sender, event_type, state_key, content, None).await
+    }
+
+    /// [`Self::build_event`] for an event with no state key, on the state
+    /// heads `heads` rather than the room's state extremities as they are
+    /// now (a commit, whose seal was fixed before it was built).
+    #[cfg(feature = "experimental-fermion")]
+    pub(crate) async fn build_event_on(
+        &self,
+        room_id: &RoomId,
+        event_type: &str,
+        content: &impl Serialize,
+        heads: Vec<OwnedEventId>,
+    ) -> Result<Pdu> {
+        let sender = self.member_id().await?;
+        self.build_event_as(room_id, &sender, event_type, None, content, Some(heads)).await
     }
 
     async fn build_event_as(
@@ -618,6 +634,7 @@ impl Photon {
         event_type: &str,
         state_key: Option<&str>,
         content: &impl Serialize,
+        heads: Option<Vec<OwnedEventId>>,
     ) -> Result<Pdu> {
         let sender = sender.to_owned();
         let signer = self.signer(Some(room_id), &sender).await?;
@@ -654,6 +671,7 @@ impl Photon {
                     content.clone(),
                     ts,
                     signer.as_ref(),
+                    heads.clone(),
                 )?)
                 .clone()),
         })
@@ -1744,7 +1762,7 @@ pub(crate) fn author_into(
     signer: Option<&identity::Signer>,
 ) -> Result<Pdu> {
     let now = MilliSecondsSinceUnixEpoch::now();
-    let pdu = build(dag, sender, event_type, state_key, content, now, signer)?;
+    let pdu = build(dag, sender, event_type, state_key, content, now, signer, None)?;
     submit(dag, pdu)
 }
 
@@ -1757,6 +1775,7 @@ fn build(
     mut content: Box<serde_json::value::RawValue>,
     origin_server_ts: MilliSecondsSinceUnixEpoch,
     signer: Option<&identity::Signer>,
+    heads: Option<Vec<OwnedEventId>>,
 ) -> Result<Pdu> {
     // Our own member event carries the delegation to our signing key. Any
     // other event carries it itself for as long as our member event in the
@@ -1778,7 +1797,7 @@ fn build(
         origin_server_ts,
         room_id: Some(dag.room_id().to_owned()),
         prev_events: dag.event_extremities(),
-        prev_state_events: dag.state_extremities(),
+        prev_state_events: heads.unwrap_or_else(|| dag.state_extremities()),
         hashes: None,
         signatures: None,
     }

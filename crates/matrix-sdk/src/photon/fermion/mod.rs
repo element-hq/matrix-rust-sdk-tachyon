@@ -244,8 +244,8 @@ pub(crate) struct Epochs {
     pub(crate) unaccepted: Vec<Vec<u8>>,
     /// Hadron: the recent epochs that external commits started. A device
     /// adding itself changes nothing else and may know little of the room,
-    /// so its commit does not move the seal: such an epoch is sealed as its
-    /// parent is (see [`Epochs::sealed_by`]).
+    /// so its commit does not move the seal: an external commit cannot
+    /// change the group's context, which holds it (see [`sealed`]).
     #[serde(default)]
     pub(crate) external: Vec<DmlsEpoch>,
     /// Hadron, one leaf per user: the recent epochs whose commit moved its
@@ -422,9 +422,11 @@ impl Epochs {
         self.opened.iter().find(|(e, _)| e == epoch).map(|(_, id)| id)
     }
 
-    /// The commit event whose state heads seal the room while `epoch` is
-    /// the winner: the one that opened it, or, past any external commits,
-    /// its nearest ancestor a member's commit opened.
+    /// The models' stand-in for the seal a group's context holds at `epoch`
+    /// ([`sealed`]; they have no MLS group): the commit event that opened
+    /// it, or, past any external commits (which cannot change the
+    /// context), its nearest ancestor a member's commit opened.
+    #[cfg(test)]
     pub(crate) fn sealed_by<'a>(&'a self, mut epoch: &'a DmlsEpoch) -> Option<&'a OwnedEventId> {
         for _ in 0..APPLIED {
             if !self.external.contains(epoch) {
@@ -1325,6 +1327,8 @@ pub(crate) struct State {
     /// A test's: replace our user's leaf by external commit whatever key
     /// it is under.
     pub(crate) usurper: std::sync::atomic::AtomicBool,
+    /// A test switch: our commits name a seal their events do not have.
+    pub(crate) misseal: std::sync::atomic::AtomicBool,
     /// Our succession key as secret storage holds it, while it is
     /// unlocked ([`Photon::unlock_succession_key`]). Never stored.
     pub(crate) succession: std::sync::Mutex<Option<String>>,
@@ -1417,6 +1421,7 @@ impl Default for State {
             device_replies: Default::default(),
             slot_taking: Default::default(),
             usurper: Default::default(),
+            misseal: Default::default(),
             succession: Default::default(),
             line: Default::default(),
             inbox_refreshing: Default::default(),
@@ -2119,6 +2124,43 @@ fn sender_ratchet() -> SenderRatchetConfiguration {
         .with_past_secret_ttl_ms(RATCHET_TTL_MS)
 }
 
+/// The group context extension that holds the room's seal: the state heads
+/// of the last commit a member made (`docs/hadron/INVARIANTS.md` G11).
+/// The group agrees on it as on the rest of its context, an external
+/// commit cannot change it, and a GroupInfo is signed over it, so whoever
+/// is on an epoch, however it came there, seals the room where the others
+/// on it do.
+pub(crate) const SEAL: u16 = 0xf5ea;
+
+/// What a leaf of ours says it supports: the seal, and for a last-resort
+/// KeyPackage that extension too (the fork checks a KeyPackage's
+/// extensions against its leaf's capabilities).
+pub(crate) fn capabilities(last_resort: bool) -> Capabilities {
+    let extensions = [ExtensionType::Unknown(SEAL), ExtensionType::LastResort];
+    let extensions = &extensions[..if last_resort { 2 } else { 1 }];
+    Capabilities::new(None, None, Some(extensions), None, None)
+}
+
+/// The group context's extensions after a member's commit whose event has
+/// the state heads `heads`: all of them, so two members make the same.
+pub(crate) fn seal_context(heads: &[OwnedEventId]) -> Extensions {
+    let seal = serde_json::to_vec(heads).expect("event ids serialise");
+    Extensions::from_vec(vec![
+        Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+            &[ExtensionType::Unknown(SEAL)],
+            &[],
+            &[],
+        )),
+        Extension::Unknown(SEAL, UnknownExtension(seal)),
+    ])
+    .expect("two kinds of extension")
+}
+
+/// The seal the group's context holds: none before a member's first commit.
+pub(crate) fn sealed(group: &MlsGroup) -> Option<Vec<OwnedEventId>> {
+    serde_json::from_slice(&group.extensions().unknown(SEAL)?.0).ok()
+}
+
 /// Group settings: handshake messages in the clear (they ride inside
 /// encrypted PDUs anyway, and a member past that epoch can still parse one),
 /// the tree in Welcomes, no past epochs kept inside the group state (see
@@ -2126,6 +2168,7 @@ fn sender_ratchet() -> SenderRatchetConfiguration {
 pub(crate) fn create_config() -> MlsGroupCreateConfig {
     MlsGroupCreateConfig::builder()
         .ciphersuite(CIPHERSUITE)
+        .capabilities(capabilities(false))
         .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
         .use_ratchet_tree_extension(true)
         .max_past_epochs(PAST_EPOCHS)

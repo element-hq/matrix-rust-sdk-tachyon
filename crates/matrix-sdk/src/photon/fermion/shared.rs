@@ -254,9 +254,9 @@ pub struct LeafState {
     pub name: String,
     /// Who committed it.
     pub author: OwnedUserId,
-    /// The commit event whose state heads are the room's seal at it.
+    /// The commit event that opened it, if the giver remembers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sealed_by: Option<OwnedEventId>,
+    pub opened_by: Option<OwnedEventId>,
     /// The epoch's storage rows, the arbiter's rulings the giver holds (so
     /// the taker knows which ruled commits are behind it and which are on
     /// their way) and the key the leaf signs with, as MessagePack, packed.
@@ -1608,7 +1608,7 @@ impl Photon {
             epoch: Base64::new(epoch.0.clone()),
             name: name.to_owned(),
             author,
-            sealed_by: held.sealed_by(&epoch).cloned(),
+            opened_by: held.opened_by(&epoch).cloned(),
             rows: self.pack(&rows).await?,
         };
         info!(%room_id, to = %device, bytes = rows.len(), "hadron: handing our leaf to a device of ours");
@@ -1675,7 +1675,7 @@ impl Photon {
                     .and_then(|basic| own_identity(basic.identity(), &device_id))
                     .unwrap_or_default();
                 mls.adopt_leaf_key(signer, identity);
-                mls.track(room_id, group, &leaf.author, &leaf.name, leaf.sealed_by.as_deref())?;
+                mls.track(room_id, group, &leaf.author, &leaf.name, leaf.opened_by.as_deref())?;
                 // Shortcut: the rulings are taken unverified, from a device
                 // that proved it is ours; they only say which commits not
                 // to wait for.

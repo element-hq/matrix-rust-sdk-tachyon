@@ -1199,6 +1199,12 @@ impl RoomDag {
         Ok(seen)
     }
 
+    /// The seal, if one was set (a test probe).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn seal(&self) -> Option<&Vec<OwnedEventId>> {
+        self.seal.as_ref()
+    }
+
     /// Move the seal (see the module docs) to `seal`. If that changes
     /// whether any state event counts, the seal is left as it is and the
     /// [`Reseal`] that [`Self::rebuild_sealed`] needs is returned.
