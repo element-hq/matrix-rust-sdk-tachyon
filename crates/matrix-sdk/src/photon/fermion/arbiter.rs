@@ -36,11 +36,7 @@
 //! members apply the log's entries in order and never fork. See
 //! `docs/boson/DESIGN.md` §3.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::atomic::Ordering,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::atomic::Ordering, time::Duration};
 
 use matrix_sdk_common::{executor::spawn, sleep::sleep};
 use openmls::prelude::*;
@@ -55,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, instrument, warn};
 use vodozemac::{Ed25519PublicKey, Ed25519Signature};
 
-use super::{Wanted, blob::Blob, device_of, mls_err, now_ms};
+use super::{Wanted, blob::Blob, device_of, member::LeafDevice, mls_err, now_ms};
 use crate::{
     encryption::identities::Device,
     photon::{Photon, Result, event::PduWire, members},
@@ -814,7 +810,7 @@ impl Photon {
         // which is what makes commits grow with the room). One commit of
         // ours fills them. (A leaf per device adds itself by a commit.)
         let shared = ours.is_some();
-        let Some((present, removals, removed_users, rank, among_ours, behind, unfilled)) = self
+        let Some((leaves, removed_users, rank, among_ours, behind, unfilled)) = self
             .with_group_at(room_id, &base, |group, _, _| {
                 let own = group.own_leaf_index();
                 let unfilled = shared
@@ -831,8 +827,7 @@ impl Photon {
                         leaf.signature_key != key && super::succeeds(&leaf.credential, &ours)
                     })
                 });
-                let mut present = BTreeSet::new();
-                let mut removals = Vec::new();
+                let mut leaves = Vec::new();
                 let mut removed_users = Vec::new();
                 let mut rank = 0u32;
                 // Our place among our own user's devices here: the slot we
@@ -858,17 +853,18 @@ impl Photon {
                     // vouched for it, or belongs to a member whose devices we
                     // cannot see yet; anything else (a kicked device, a leaf
                     // nobody's device signed) goes.
-                    match wanted.bound(&member.credential, &member.signature_key) {
-                        Some(device) => {
-                            present.insert(device);
+                    let standing = match wanted.bound(&member.credential, &member.signature_key) {
+                        Some(device) => Standing::Bound(device),
+                        None if wanted.accepts(&member.credential, &member.signature_key) => {
+                            Standing::Accepted
                         }
-                        None if wanted.accepts(&member.credential, &member.signature_key) => {}
                         None => {
-                            removals.push(member.index);
                             removed_users
                                 .extend(device_of(&member.credential).map(|(user, _)| user));
+                            Standing::Unwanted
                         }
-                    }
+                    };
+                    leaves.push((member.index.u32(), standing));
                 }
                 // A leaf's devices share its rank: those not first among
                 // them wait their turn behind it.
@@ -876,19 +872,18 @@ impl Photon {
                 if group.configuration().sibling_slot().is_some() {
                     rank += among_ours;
                 }
-                Ok((present, removals, removed_users, rank, among_ours, behind, unfilled))
+                Ok((leaves, removed_users, rank, among_ours, behind, unfilled))
             })
             .await?
         else {
             return Ok(());
         };
-        let mut missing: Vec<super::Adding> = wanted
-            .devices
-            .iter()
-            .filter(|(k, _)| **k != wanted.leaf_of(me, own_device))
-            .filter(|(k, _)| !present.contains(*k))
-            .map(|(_, d)| d.clone())
-            .collect();
+        let own_leaf = wanted.leaf_of(me, own_device);
+        let Difference { missing, removals } =
+            difference(&leaves, wanted.devices.keys(), &own_leaf);
+        let removals: Vec<LeafNodeIndex> = removals.into_iter().map(LeafNodeIndex::new).collect();
+        let mut missing: Vec<super::Adding> =
+            missing.iter().filter_map(|device| wanted.devices.get(device).cloned()).collect();
         let forked = !self.siblings(room_id).await?.is_empty();
         // Hadron: a device adds itself, so nobody adds anybody, but for a
         // fork: devices that added themselves at once sit on sibling epochs
@@ -1334,20 +1329,11 @@ impl Photon {
                 return Ok(());
             }
         }
-        let mut resolves: Vec<DmlsEpoch> = std::iter::once(&held.current)
-            .chain(&held.siblings)
-            .filter(|e| **e != base)
-            .cloned()
-            .collect();
         // Commits we refused a while ago (long enough for the state they
         // wanted to have reached us): whoever holds one moves to us.
         let delay = self.state().fermion.commit_delay_ms.load(Ordering::Relaxed);
         let cutoff = u64::from(ruma::MilliSecondsSinceUnixEpoch::now().0).saturating_sub(delay);
-        let refused: Vec<_> = held.refused.iter().filter(|r| r.at <= cutoff).collect();
-        resolves.extend(refused.iter().filter_map(|r| r.epoch.clone()));
-        let mut resolve_names: Vec<String> =
-            resolves.iter().filter_map(|e| held.name_of(e).map(str::to_owned)).collect();
-        resolve_names.extend(refused.iter().map(|r| r.name.clone()).filter(|n| !n.is_empty()));
+        let (resolves, resolve_names) = held.resolved_from(&base, cutoff);
         // One leaf per user: a commit of ours gives this device a slot to
         // send from, if it has none.
         let slot_for = match self.shared_in(room_id).await {
@@ -2092,6 +2078,45 @@ impl Photon {
 }
 
 /// The raw content of the arbiter event for genesis.
+/// How a leaf of the group stands with the room, to a reconcile: bound to
+/// a device the room wants, taken on trust (its user's devices cannot be
+/// seen yet), or neither.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Standing {
+    Bound(LeafDevice),
+    Accepted,
+    Unwanted,
+}
+
+/// What a reconcile changes: the wanted devices with no leaf, and the
+/// leaves, by index, that are not wanted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Difference {
+    pub(crate) missing: Vec<LeafDevice>,
+    pub(crate) removals: Vec<u32>,
+}
+
+/// The difference between a group's leaves other than our own (`leaves`,
+/// by index) and the devices the room wants (`wanted`, of which
+/// `own_leaf` is ours).
+pub(crate) fn difference<'a>(
+    leaves: &[(u32, Standing)],
+    wanted: impl Iterator<Item = &'a LeafDevice>,
+    own_leaf: &LeafDevice,
+) -> Difference {
+    let present = |device: &LeafDevice| {
+        leaves.iter().any(|(_, standing)| matches!(standing, Standing::Bound(d) if d == device))
+    };
+    Difference {
+        missing: wanted.filter(|d| *d != own_leaf && !present(d)).cloned().collect(),
+        removals: leaves
+            .iter()
+            .filter(|(_, standing)| *standing == Standing::Unwanted)
+            .map(|(index, _)| *index)
+            .collect(),
+    }
+}
+
 pub(crate) fn arbiter_content(
     server_name: &ServerName,
     vanilla_mls: bool,

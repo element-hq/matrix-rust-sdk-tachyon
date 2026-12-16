@@ -375,6 +375,28 @@ impl Epochs {
             .expect("the current epoch is always an extremity")
     }
 
+    /// What a commit of ours on `base` resolves, and the names the arbiter
+    /// knows it by: every other extremity, and the epochs of the commits
+    /// we refused at or before `cutoff` (ms since the Unix epoch), named
+    /// even where we could not stage them.
+    pub(crate) fn resolved_from(
+        &self,
+        base: &DmlsEpoch,
+        cutoff: u64,
+    ) -> (Vec<DmlsEpoch>, Vec<String>) {
+        let mut resolves: Vec<DmlsEpoch> = std::iter::once(&self.current)
+            .chain(&self.siblings)
+            .filter(|e| *e != base)
+            .cloned()
+            .collect();
+        let refused: Vec<_> = self.refused.iter().filter(|r| r.at <= cutoff).collect();
+        resolves.extend(refused.iter().filter_map(|r| r.epoch.clone()));
+        let mut names: Vec<String> =
+            resolves.iter().filter_map(|e| self.name_of(e).map(str::to_owned)).collect();
+        names.extend(refused.iter().map(|r| r.name.clone()).filter(|n| !n.is_empty()));
+        (resolves, names)
+    }
+
     /// `epoch` and its ancestors, nearest first, as far as we remember.
     fn ancestry<'a>(&'a self, mut epoch: &'a DmlsEpoch) -> Vec<&'a DmlsEpoch> {
         let mut out = vec![epoch];
