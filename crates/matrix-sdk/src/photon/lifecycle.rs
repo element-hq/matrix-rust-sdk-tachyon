@@ -170,7 +170,8 @@ impl Photon {
             author_into(&mut dag, me.clone(), "m.room.name", Some(""), content, signer)?;
         }
         #[cfg(feature = "experimental-fermion")]
-        if self.arbiter_rooms() {
+        // A sequenced (vanilla MLS) room cannot do without one.
+        if vanilla_mls || self.arbiter_rooms() {
             let content = super::fermion::arbiter::arbiter_content(&server, vanilla_mls)?;
             let event_type = super::fermion::arbiter::ARBITER_TYPE;
             author_into(&mut dag, me.clone(), event_type, Some(""), content, signer)?;
@@ -507,6 +508,9 @@ fn raw(value: &impl serde::Serialize) -> serde_json::Result<Box<serde_json::valu
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
+    // Some of these are for a leaf per device, which hadron has not.
+    #![cfg_attr(feature = "experimental-hadron", allow(unused_imports, dead_code))]
+
     use matrix_sdk_test::async_test;
     #[cfg(not(feature = "experimental-fermion"))]
     use ruma::OwnedUserId;
@@ -557,6 +561,8 @@ mod tests {
             .await;
     }
 
+    // A leaf per device and Olm: what photon and fermion do without hadron.
+    #[cfg(not(feature = "experimental-hadron"))]
     #[async_test]
     async fn test_create_room_and_invite() {
         let (client, server) = logged_in_client_with_server().await;
@@ -572,9 +578,8 @@ mod tests {
         assert_eq!(room.name().as_deref(), Some("photon"));
         assert!(room.is_state_fully_synced() || room.are_members_synced());
         let (cache, _) = client.event_cache().unwrap().room(&room_id).await.unwrap();
-        // Create, join, power levels, join rules, name (and fermion's arbiter).
-        let genesis = 5 + cfg!(feature = "experimental-fermion") as usize;
-        assert_eq!(cache.subscribe().await.unwrap().0.len(), genesis);
+        // Create, join, power levels, join rules, name.
+        assert_eq!(cache.subscribe().await.unwrap().0.len(), 5);
 
         let bob = user_id!("@bob:example.org");
         room.invite_user_by_id(bob).await.unwrap();

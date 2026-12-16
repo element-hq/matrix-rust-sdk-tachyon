@@ -99,15 +99,13 @@ impl Client {
         Ok(())
     }
 
-    /// Hadron: one MLS leaf per user, shared by their devices. Call before
-    /// [`Self::photon_enable`], then set recovery up
-    /// (`Encryption::enable_recovery`) before creating or joining a room:
-    /// a user's leaf goes into no room without a succession key. A no-op
-    /// without hadron.
-    pub fn photon_share_leaf(&self) {
-        #[cfg(feature = "experimental-hadron")]
-        self.inner.photon().share_leaf();
-    }
+    /// Does nothing: with hadron a user's devices always share one MLS
+    /// leaf. (Set recovery up, `Encryption::enable_recovery`, before
+    /// creating or joining a room: a user's leaf goes into no room
+    /// without a succession key.)
+    // Shortcut: kept so that applications that call it still build;
+    // remove with their call.
+    pub fn photon_share_leaf(&self) {}
 
     /// Announce our extremities of every photon room to its members, so
     /// peers that are behind (or new devices) fetch what they lack. Call once
@@ -132,6 +130,18 @@ impl Client {
         }
         #[cfg(not(feature = "experimental-hadron"))]
         Ok(0)
+    }
+
+    /// Debugging: the room whose MLS group holds this user's devices (its
+    /// tree is drawn with [`Self::photon_export_mls`]). `None` before the
+    /// device has one, and in a build without hadron.
+    pub async fn photon_device_group(&self) -> Option<String> {
+        #[cfg(feature = "experimental-hadron")]
+        {
+            self.inner.photon().export_device_group().await.map(|id| id.to_string())
+        }
+        #[cfg(not(feature = "experimental-hadron"))]
+        None
     }
 
     /// Debugging: a photon room's whole DAG and resolved current state, as

@@ -945,16 +945,19 @@ impl Photon {
         // may be long in coming (`docs/hadron/INVARIANTS.md` G8).
         let stale = if forked { stale } else { Vec::new() };
         missing.extend(stale.iter().filter_map(|(_, device)| wanted.devices.get(device).cloned()));
-        // Hadron: a device adds itself, so nobody adds anybody, but for a
-        // fork: devices that added themselves at once sit on sibling epochs
-        // none of them can read (a joiner holds no base), and whoever does
-        // hold the base brings the rest over with a Welcome.
+        // Hadron: whoever invites a user adds their leaf, so a leaf the
+        // room's state wants and the tree lacks is on its way, or was lost
+        // (taken out by a kick that crossed the invite or the join, or
+        // its inviter went away before adding it). The tree is a copy of
+        // the room's state, so a member puts it there, but late: after
+        // the inviter has had every chance to.
         // Shortcut: never in our device group, where the KeyPackages we
         // publish are our shared leaf's; a device of ours left on a losing
         // branch there has to join again.
-        if (!forked && self.hadron(room_id).await) || self.is_device_group(room_id).await {
+        if self.is_device_group(room_id).await {
             missing.clear();
         }
+        let late = !forked && !missing.is_empty() && self.hadron(room_id).await;
         let lowest = self
             .with_loaded(|mls| {
                 Ok(mls.epochs.get(room_id).and_then(|h| {
@@ -1032,6 +1035,14 @@ impl Photon {
         // The author is named as the room knows us.
         let member = self.member_id().await?;
         let ours = lowest.as_deref().is_some_and(|author| author == me || author == member);
+        if late && !elected {
+            if removals.is_empty() && !seal_mine {
+                self.reconcile_delayed(room_id, rank + 2).await;
+                return Ok(());
+            }
+            // What cannot wait goes first; its commit brings us back here.
+            missing.clear();
+        }
         if !elected {
             if forked && ours && among_ours == 0 {
                 // Resolve now.

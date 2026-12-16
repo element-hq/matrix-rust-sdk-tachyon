@@ -90,6 +90,8 @@ async fn test_arbiter_adds_invited_devices_and_removes_kicked_ones() {
     let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
     for client in [&alice, &bob] {
         client.photon().set_require_cross_signed_devices(false);
+        // These rooms name the mock arbiter (a room names none by default).
+        client.photon().set_arbiter_rooms(true);
     }
     // Alice (the lowest leaf) commits in these tests; bob never gets to.
     bob.photon().set_commit_delay_ms(u64::MAX / 2);
@@ -273,6 +275,8 @@ async fn test_join_waits_for_the_welcome() {
     let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
     for client in [&alice, &bob] {
         client.photon().set_require_cross_signed_devices(false);
+        // These rooms name the mock arbiter (a room names none by default).
+        client.photon().set_arbiter_rooms(true);
     }
     // Alice (the lowest leaf) commits in these tests; bob never gets to.
     bob.photon().set_commit_delay_ms(u64::MAX / 2);
@@ -343,6 +347,8 @@ pub(crate) async fn joined_pair_in(
     let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
     for client in [&alice, &bob] {
         client.photon().set_require_cross_signed_devices(false);
+        // These rooms name the mock arbiter (a room names none by default).
+        client.photon().set_arbiter_rooms(true);
     }
     // Alice (the lowest leaf) commits in these tests; bob never gets to.
     bob.photon().set_commit_delay_ms(u64::MAX / 2);
@@ -1003,6 +1009,8 @@ async fn test_an_oversized_commit_and_welcome_travel_as_encrypted_media() {
     let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
     for client in [&alice, &bob] {
         client.photon().set_require_cross_signed_devices(false);
+        // These rooms name the mock arbiter (a room names none by default).
+        client.photon().set_arbiter_rooms(true);
     }
     // Alice (the lowest leaf) commits in these tests; bob never gets to.
     bob.photon().set_commit_delay_ms(u64::MAX / 2);
@@ -1065,6 +1073,8 @@ async fn test_a_welcome_not_from_the_rooms_group_is_dropped() {
     let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
     for client in [&alice, &bob] {
         client.photon().set_require_cross_signed_devices(false);
+        // These rooms name the mock arbiter (a room names none by default).
+        client.photon().set_arbiter_rooms(true);
     }
     // Alice (the lowest leaf) commits in these tests; bob never gets to.
     bob.photon().set_commit_delay_ms(u64::MAX / 2);

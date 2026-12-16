@@ -1304,8 +1304,6 @@ pub(crate) struct State {
     /// deciding whether it needs an external commit. A join that decided
     /// while its Welcome was half applied would add itself a second time.
     pub(crate) joining: Mutex<()>,
-    /// One leaf per user was asked for at run time ([`Photon::share_leaf`]).
-    shared_leaf: std::sync::atomic::AtomicBool,
     /// A test asked to take any device of ours into our device group, as a
     /// client that does not care to check would.
     pub(crate) unvetted: std::sync::atomic::AtomicBool,
@@ -1411,7 +1409,6 @@ impl Default for State {
             mls: Default::default(),
             reconciling: Default::default(),
             joining: Default::default(),
-            shared_leaf: Default::default(),
             unvetted: Default::default(),
             admitted: Default::default(),
             rekeying: Default::default(),
@@ -2344,23 +2341,32 @@ impl Photon {
             return Ok(None);
         };
         let hex = |e: &DmlsEpoch| e.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let leaves_of = |group: &mut DmlsGroup| -> Vec<serde_json::Value> {
+            group
+                .members()
+                .map(|m| {
+                    let (user, device) = device_of(&m.credential)
+                        .map(|(u, d)| (u.to_string(), d.to_string()))
+                        .unwrap_or_default();
+                    serde_json::json!({ "index": m.index.u32(), "user": user, "device": device })
+                })
+                .collect()
+        };
         let Some((epoch, leaves)) = self
-            .with_group(room_id, |group, _, _| {
-                let leaves: Vec<_> = group
-                    .members()
-                    .map(|m| {
-                        let (user, device) = device_of(&m.credential)
-                            .map(|(u, d)| (u.to_string(), d.to_string()))
-                            .unwrap_or_default();
-                        serde_json::json!({ "index": m.index.u32(), "user": user, "device": device })
-                    })
-                    .collect();
-                Ok((group.epoch().as_u64(), leaves))
-            })
+            .with_group(room_id, |group, _, _| Ok((group.epoch().as_u64(), leaves_of(group))))
             .await?
         else {
             return Ok(None);
         };
+        // The tree of each fork we hold beside the current epoch.
+        let mut forks = Vec::new();
+        for sibling in &epochs.siblings {
+            if let Some(leaves) =
+                self.with_group_at(room_id, sibling, |group, _, _| Ok(leaves_of(group))).await?
+            {
+                forks.push(serde_json::json!({ "epoch": hex(sibling), "leaves": leaves }));
+            }
+        }
         Ok(Some(serde_json::json!({
             "epoch": epoch,
             "vanilla_mls": epochs.vanilla || self.vanilla_mls(room_id).await,
@@ -2381,6 +2387,7 @@ impl Photon {
                 })).collect::<Vec<_>>(),
             },
             "leaves": leaves,
+            "forks": forks,
         })))
     }
 
@@ -2707,10 +2714,10 @@ impl Photon {
     }
 
     /// Whether a user's devices share one leaf in each room's group
-    /// (`docs/hadron/VIRTUAL_CLIENTS.md`), rather than holding one each.
+    /// (`docs/hadron/VIRTUAL_CLIENTS.md`), rather than holding one each:
+    /// with hadron, always; without it (fermion alone), never.
     pub(crate) fn shared_leaf(&self) -> bool {
-        cfg!(feature = "experimental-hadron-shared")
-            || self.state().fermion.shared_leaf.load(Ordering::Relaxed)
+        cfg!(feature = "experimental-hadron")
     }
 
     /// Whether the room is our device group
@@ -2744,20 +2751,6 @@ impl Photon {
     #[cfg(any(test, feature = "testing"))]
     pub fn set_unvetted_device_group_for_testing(&self) {
         self.state().fermion.unvetted.store(true, Ordering::Relaxed);
-    }
-
-    /// One leaf per user, shared by their devices
-    /// (`docs/hadron/DESIGN.md` §6), as the `experimental-hadron-shared`
-    /// feature sets for every client. Before anything touches MLS, and
-    /// the same on every device of the user and every member of a room.
-    pub fn share_leaf(&self) {
-        self.state().fermion.shared_leaf.store(true, Ordering::Relaxed);
-    }
-
-    /// Test access: [`Self::share_leaf`].
-    #[cfg(any(test, feature = "testing"))]
-    pub fn set_shared_leaf_for_testing(&self) {
-        self.share_leaf();
     }
 
     /// A new key for our user's shared leaf to sign with, and the identity
@@ -2844,6 +2837,9 @@ impl Photon {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
+    // Some of these are for a leaf per device, which hadron has not.
+    #![cfg_attr(feature = "experimental-hadron", allow(unused_imports, dead_code))]
+
     use matrix_sdk_test::async_test;
     use ruma::{device_id, owned_room_id, user_id};
 
@@ -3069,6 +3065,8 @@ mod tests {
         assert_eq!(held.winner(), &ep(9));
     }
 
+    // A leaf per device and Olm: what photon and fermion do without hadron.
+    #[cfg(not(feature = "experimental-hadron"))]
     #[async_test]
     async fn test_groups_and_signing_key_survive_a_reload() {
         let client = logged_in_client(None).await;

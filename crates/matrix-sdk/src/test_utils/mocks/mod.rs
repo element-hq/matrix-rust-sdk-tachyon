@@ -114,6 +114,9 @@ struct Keys {
     /// A field and value to set on every KeyPackage served by a claim, if
     /// any, to imitate a server that tampers with them.
     key_package_meddling: Option<(String, Value)>,
+    /// A claim for device `*` is answered with nothing, as a homeserver
+    /// that does not know of shared leaves answers it.
+    claims_by_device_only: bool,
 }
 
 /// A [`wiremock`] [`MockServer`] along with useful methods to help mocking

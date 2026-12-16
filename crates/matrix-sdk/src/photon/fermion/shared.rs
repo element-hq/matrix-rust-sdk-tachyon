@@ -690,7 +690,7 @@ impl Photon {
         &self,
         store: &crate::encryption::secret_storage::SecretStore,
     ) {
-        if !cfg!(feature = "experimental-hadron") || !self.shared_leaf() {
+        if !self.shared_leaf() {
             return;
         }
         let held = self.state().fermion.succession.lock().unwrap().clone();
@@ -940,7 +940,7 @@ impl Photon {
         store: &crate::encryption::secret_storage::SecretStore,
         keep: bool,
     ) {
-        if !cfg!(feature = "experimental-hadron") || !self.shared_leaf() {
+        if !self.shared_leaf() {
             return;
         }
         match store.get_secret(Self::SUCCESSION_SECRET).await {
@@ -1004,7 +1004,7 @@ impl Photon {
     // Shortcut: local trust is taken as "verified from here"; an app that
     // sets it for another reason lets that device in.
     pub(crate) async fn admit_verified(&self) -> Result<()> {
-        if !cfg!(feature = "experimental-hadron") || !self.shared_leaf() {
+        if !self.shared_leaf() {
             return Ok(());
         }
         let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
@@ -1389,6 +1389,12 @@ impl Photon {
     #[cfg(any(test, feature = "testing"))]
     pub async fn line_for_testing(&self) -> Option<String> {
         self.with_loaded(|mls| Ok(mls.line_key())).await.ok().flatten()
+    }
+
+    /// Debugging: the room whose group holds our user's devices, for a
+    /// playground to draw beside the rooms'.
+    pub async fn export_device_group(&self) -> Option<OwnedRoomId> {
+        self.device_group().await
     }
 
     /// Test access: [`Self::device_group`].

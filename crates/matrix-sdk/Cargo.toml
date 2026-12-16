@@ -90,13 +90,9 @@ experimental-fermion = [
 ]
 # Hadron: fermion rooms whose devices add themselves to the room's group by
 # MLS external commit, so that joining needs no other member online, and
-# whose rooms are saved encrypted in the user's account data. See
-# docs/hadron/DESIGN.md.
+# whose rooms are saved encrypted in the user's account data. A user's
+# devices share one MLS leaf. See docs/hadron/DESIGN.md.
 experimental-hadron = ["experimental-fermion"]
-# Hadron with one MLS leaf per user, shared by that user's devices, for
-# every client (without this feature a client opts in at run time). See
-# docs/hadron/VIRTUAL_CLIENTS.md.
-experimental-hadron-shared = ["experimental-hadron"]
 # Hadron on the X-Wing ciphersuite (ML-KEM-768 with X25519) and libcrux, to
 # measure what post-quantum key agreement costs. Not wire compatible with
 # the default ciphersuite.

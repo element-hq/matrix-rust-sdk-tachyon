@@ -46,17 +46,7 @@ async fn leaf_key(client: &Client, room_id: &RoomId, of: &Client) -> Vec<u8> {
 /// Alice and bob, each with a shared leaf, a succession key and published
 /// KeyPackages.
 pub(crate) async fn shared_pair(server: &MatrixMockServer, queue: &Queue) -> (Client, Client) {
-    let (alice, bob) = pair(server, queue).await;
-    for client in [&alice, &bob] {
-        client.photon().set_shared_leaf_for_testing();
-        // Setting up recovery does this in an application. A user has no
-        // leaf without a succession key.
-        client.photon().make_succession_key().await.unwrap();
-        // A client does this when it starts. An inviter adds a user's leaf
-        // by one of their KeyPackages.
-        client.photon().top_up_key_packages().await.unwrap();
-    }
-    (alice, bob)
+    pair(server, queue).await
 }
 
 /// A user has no leaf until they have a succession key (that is, until
@@ -67,10 +57,7 @@ pub(crate) async fn shared_pair(server: &MatrixMockServer, queue: &Queue) -> (Cl
 async fn test_a_leaf_needs_a_succession_key() {
     let server = MatrixMockServer::new().await;
     let queue: Queue = Default::default();
-    let (alice, bob) = pair(&server, &queue).await;
-    for client in [&alice, &bob] {
-        client.photon().set_shared_leaf_for_testing();
-    }
+    let (alice, bob) = crate::hadron::pair_without_recovery(&server, &queue).await;
     alice.photon().create_room(Some("shared")).await.unwrap_err();
     alice.photon().make_succession_key().await.unwrap();
     let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
@@ -122,6 +109,24 @@ async fn test_an_invite_is_sealed_to_a_key_package() {
     assert_eq!(group(&bob, &room_id).await, group(&alice, &room_id).await);
 }
 
+/// On a homeserver that does not answer a claim for device `*` (one that
+/// knows nothing of shared leaves), the inviter claims the invitee's
+/// KeyPackage from one of their cross-signed devices by name.
+#[async_test]
+async fn test_an_invite_works_where_the_server_claims_by_device_only() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    server.claim_key_packages_by_device_only();
+    let room_id = alice.photon().create_room(Some("stock")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    assert!(in_group(&bob, &room_id).await);
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    assert_eq!(group(&bob, &room_id).await, group(&alice, &room_id).await);
+}
+
 /// An invitee whose server cannot be reached still has a leaf in the tree,
 /// because the inviter added it. A second invitee that can fetch none of
 /// the first one's devices validates that leaf against the master key the
@@ -133,7 +138,6 @@ async fn test_an_invitee_out_of_reach_costs_nobody_their_welcome() {
     let (alice, bob) = shared_pair(&server, &queue).await;
     let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
     set_up(&carl).await;
-    carl.photon().set_shared_leaf_for_testing();
     carl.photon().make_succession_key().await.unwrap();
     carl.photon().top_up_key_packages().await.unwrap();
     let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
@@ -261,7 +265,6 @@ async fn test_every_device_opens_the_welcome() {
     let queue: Queue = Default::default();
     let (alice, bob) = pair(&server, &queue).await;
     for client in [&alice, &bob] {
-        client.photon().set_shared_leaf_for_testing();
         client.photon().make_succession_key().await.unwrap();
     }
     // Bob's two devices meet in his device group, then publish KeyPackages:
@@ -315,7 +318,6 @@ async fn test_two_devices_take_a_slot_at_once() {
     let queue: Queue = Default::default();
     let (alice, bob, arbiter) = pair_and_arbiter(&server, &queue).await;
     for client in [&alice, &bob] {
-        client.photon().set_shared_leaf_for_testing();
         client.photon().make_succession_key().await.unwrap();
     }
     bob.photon().save_snapshots().await.unwrap();
@@ -630,7 +632,6 @@ async fn keyed_device(
 ) -> Client {
     let new = server.set_up_new_device_for_encryption(of, id.into(), others).await;
     tune(&new);
-    new.photon().set_shared_leaf_for_testing();
     let keys = of
         .olm_machine_for_testing()
         .await
@@ -689,6 +690,11 @@ async fn test_a_second_device_takes_the_leaf_from_the_first() {
     let mut bobs = vec![(me.clone(), bob.device_id().unwrap().to_owned()), (me, "D3V2".into())];
     bobs.sort();
     assert_eq!(group(&bob, &devices).await, (1, bobs.clone()));
+    // What a playground draws: the device group's tree has a leaf per device.
+    assert_eq!(bob2.photon().export_device_group().await, Some(devices.clone()));
+    let drawn = bob2.photon().export_mls(&devices).await.unwrap().unwrap();
+    assert_eq!(drawn["leaves"].as_array().unwrap().len(), 2);
+    assert!(drawn["forks"].as_array().unwrap().is_empty());
     assert_eq!(group(&bob2, &devices).await, (1, bobs));
     assert!(alice.get_room(&devices).is_none());
     for client in all {
@@ -858,7 +864,6 @@ async fn test_saved_rooms_open_with_the_leafs_key_or_the_succession_key() {
     // (The other tests save rooms under a fixed test key.)
     bob.photon().clear_snapshot_key_for_testing();
     for client in [&alice, &bob] {
-        client.photon().set_shared_leaf_for_testing();
         client.photon().make_succession_key().await.unwrap();
         client.photon().top_up_key_packages().await.unwrap();
     }
@@ -1138,7 +1143,6 @@ async fn test_a_device_that_left_cannot_move_the_leaf_from_before() {
     // (The mock arbiter is also the homeserver that witnesses.)
     let (alice, bob, homeserver) = pair_and_arbiter(&server, &queue).await;
     for client in [&alice, &bob] {
-        client.photon().set_shared_leaf_for_testing();
         client.photon().make_succession_key().await.unwrap();
         client.photon().top_up_key_packages().await.unwrap();
     }
@@ -1331,7 +1335,6 @@ async fn thief_takes_the_invite(knows_bob: bool) -> bool {
     let queue: Queue = Default::default();
     let (alice, bob) = pair(&server, &queue).await;
     for client in [&alice, &bob] {
-        client.photon().set_shared_leaf_for_testing();
         client.photon().make_succession_key().await.unwrap();
     }
     if knows_bob {
@@ -1417,7 +1420,6 @@ async fn test_a_device_the_server_added_is_given_nothing() {
     // it cannot read what it is sent.
     let ghost = server.set_up_new_device_for_encryption(&bob, "GH0ST".into(), vec![&alice]).await;
     tune(&ghost);
-    ghost.photon().set_shared_leaf_for_testing();
     let _ = ghost.photon().restore_rooms().await;
     assert!(ghost.photon().export_mls(&room_id).await.is_err());
 
@@ -1721,7 +1723,6 @@ async fn late_welcome(moved: bool, third: bool) -> (usize, usize, bool, bool) {
     let queue: Queue = Default::default();
     let (alice, bob) = pair(&server, &queue).await;
     for client in [&alice, &bob] {
-        client.photon().set_shared_leaf_for_testing();
         client.photon().make_succession_key().await.unwrap();
     }
     bob.photon().save_snapshots().await.unwrap();
@@ -1737,7 +1738,6 @@ async fn late_welcome(moved: bool, third: bool) -> (usize, usize, bool, bool) {
     let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
     if third {
         set_up(&carl).await;
-        carl.photon().set_shared_leaf_for_testing();
         carl.photon().make_succession_key().await.unwrap();
         carl.photon().top_up_key_packages().await.unwrap();
         alice.get_room(&room_id).unwrap().invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
@@ -1851,7 +1851,6 @@ async fn late_invite(moved: bool) -> (usize, bool) {
     let queue: Queue = Default::default();
     let (alice, bob) = pair(&server, &queue).await;
     for client in [&alice, &bob] {
-        client.photon().set_shared_leaf_for_testing();
         client.photon().make_succession_key().await.unwrap();
         client.photon().top_up_key_packages().await.unwrap();
     }
@@ -1933,7 +1932,6 @@ async fn leaf_move_undone(packages: bool) {
     let queue: Queue = Default::default();
     let (alice, bob, homeserver) = pair_and_arbiter(&server, &queue).await;
     for client in [&alice, &bob] {
-        client.photon().set_shared_leaf_for_testing();
         client.photon().make_succession_key().await.unwrap();
         client.photon().top_up_key_packages().await.unwrap();
     }
@@ -1944,7 +1942,6 @@ async fn leaf_move_undone(packages: bool) {
     // in his leaf's line, the branch his move is on outranks the other.
     homeserver.logged_out.lock().unwrap().push(carl.access_token().unwrap());
     set_up(&carl).await;
-    carl.photon().set_shared_leaf_for_testing();
     carl.photon().make_succession_key().await.unwrap();
     carl.photon().top_up_key_packages().await.unwrap();
     for user in [&carl, &bob] {
