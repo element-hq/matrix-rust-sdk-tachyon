@@ -1,7 +1,8 @@
 # Hadron: one leaf per user (virtual clients)
 
 Why hadron puts one MLS leaf per user in a room's group, shared by that
-user's devices (`experimental-hadron-shared`), and how that relates to
+user's devices (always, since 2026-12-15: hadron has no rooms of a
+leaf per device), and how that relates to
 the IETF virtual-clients draft. It adds reasoning to the model in
 `DESIGN.md` §6 and §7, which is the description of what is built; it
 does not restate the guarantees (`INVARIANTS.md`) or the open issues
@@ -16,7 +17,7 @@ device in by external commit. That costs:
   epoch each, and a new login in 500 rooms is 500 of them;
 - external commits get no puncturing, need old epochs kept so that they
   can be forked from, land joiners on sibling epochs, and are authorised
-  by a static key (`KNOWN_ISSUES.md` §1 and §2).
+  by a static key (`KNOWN_ISSUES.md` §1).
 
 With one leaf per **user**, the user's devices share that leaf and
 coordinate in a small private MLS group of their own. A device joining or
@@ -137,15 +138,16 @@ else. There are 16 slots per user and they are never freed
 
 ### 3.5 Invites and joins
 
-The inviter, and only the inviter, claims one of the invitee's
+The inviter claims one of the invitee's
 KeyPackages and adds the user by an ordinary commit and a Welcome. Any of
 the invitee's devices can open it, since the private halves are shared in
 their device group; joining is then no commit. KeyPackages are per user,
 so far fewer are needed than with a leaf per device. The invitee holds
 the group's keys from the invite on, before accepting.
 
-Only the inviter adds, because members racing to add the same user is a
-commit storm. With nothing to claim there is no invite (`DESIGN.md`
+The inviter adds first, because members racing to add the same user is
+a commit storm. A member adds a leaf the room's state wants and the
+tree still lacks only after waiting (`INVARIANTS.md` G12). With nothing to claim there is no invite (`DESIGN.md`
 §6.5).
 
 A room that a device joins while a sibling is already in it (an invite
