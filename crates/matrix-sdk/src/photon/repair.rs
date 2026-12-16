@@ -253,7 +253,7 @@ impl Photon {
             #[cfg(feature = "experimental-fermion")]
             SyncBody::Group { group } => self.on_group(&room_id, &sender, &device, group).await,
             #[cfg(feature = "experimental-fermion")]
-            SyncBody::Return { proofs } => self.on_return(&sender, &device, proofs).await,
+            SyncBody::Return => self.on_return(&sender, &device).await,
             #[cfg(feature = "experimental-fermion")]
             SyncBody::Returned { identity, signature, events, group } => {
                 self.on_returned(&room_id, &sender, &device, identity, signature, events, group)

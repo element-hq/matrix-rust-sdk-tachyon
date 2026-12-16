@@ -172,15 +172,12 @@ pub enum SyncBody {
         payload: crate::photon::fermion::blob::Blob,
     },
     /// Hadron, one leaf per user: "a device of ours replaced our leaf in
-    /// this room and I share no device group with it; I held the leaf."
-    /// To the sender's own devices.
-    Return {
-        /// A leaf key held (raw ed25519) and its signature over the
-        /// sender's device and device key, for each key held.
-        proofs: Vec<(ruma::serde::Base64, ruma::serde::Base64)>,
-    },
-    /// The answer, from the device that replaced the leaf: its device
-    /// group (the message's room), which it has let the asker into.
+    /// this room and I share no device group with it: let me into
+    /// yours." To the sender's own devices.
+    Return,
+    /// The answer, from the device that replaced the leaf, once the user
+    /// has verified the asker from it: its device group (the message's
+    /// room), which it has let the asker into.
     Returned {
         /// The identity of the leaf as it is now (JSON).
         identity: String,
@@ -229,7 +226,7 @@ impl SyncBody {
             Self::Welcome { .. } => "welcome",
             Self::GetGroup => "get_group",
             Self::Group { .. } => "group",
-            Self::Return { .. } => "return",
+            Self::Return => "return",
             Self::Returned { .. } => "returned",
             Self::Enter { .. } => "enter",
             Self::Entered { .. } => "entered",

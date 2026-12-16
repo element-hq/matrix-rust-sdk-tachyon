@@ -812,15 +812,11 @@ async fn test_a_sequenced_room_works_beside_hadrons() {
 }
 
 /// A homeserver gives bob another identity and a device signed by it.
-/// Alice, who requires cross-signed devices, should take the room's word
-/// for who bob is (his member key), not the server's: bob's leaf stays and
-/// the new device is no device of his.
-///
-/// Fails: where each device has a leaf, alice takes a device for bob's by
-/// the identity the server serves. She removes bob's own device, and the
-/// new one is wanted (`docs/hadron/KNOWN_ISSUES.md`).
+/// Alice, who requires cross-signed devices, takes the room's word for
+/// who bob is (his member key), not the server's: bob's leaf stays (it
+/// carries his self-signing key's certificate under that key) and the
+/// new device is no device of his (`docs/hadron/INVARIANTS.md` G1).
 #[async_test]
-#[ignore = "fails: a served identity unseats a member's devices, see docs/hadron/KNOWN_ISSUES.md"]
 async fn test_a_device_under_an_identity_the_server_swapped_in_gets_no_leaf() {
     let server = MatrixMockServer::new().await;
     let queue: Queue = Default::default();

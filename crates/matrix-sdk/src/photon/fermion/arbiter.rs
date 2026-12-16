@@ -755,7 +755,21 @@ impl Photon {
                 );
                 continue;
             }
-            if (eligible.devices.is_empty() || shared) && user != me {
+            // A leaf per device, cross-signing required: a user's devices
+            // are those their self-signing key certified under the master
+            // key the room names them by (G1), so every device listed is
+            // looked at, not only those the served identity signed.
+            let roots = match !shared && self.require_cross_signed() {
+                true => self.masters_named(room_id, user).await?,
+                false => Vec::new(),
+            };
+            let rooted = !roots.is_empty();
+            if rooted {
+                wanted.roots.insert(user.clone(), roots);
+            }
+            let none =
+                if rooted { eligible.listed.is_empty() } else { eligible.devices.is_empty() };
+            if (none || shared) && user != me {
                 // Nothing known (their server is unreachable, or they have
                 // not uploaded keys yet): their leaves are taken on trust
                 // until the list arrives, and we ask again next time.
@@ -765,12 +779,20 @@ impl Photon {
                 self.forget_queried(user).await;
                 // Never where leaves are shared: the room names each
                 // member's master key, and a leaf not under it is nobody's.
-                if joined.contains(user) && !shared {
+                // Nor, where cross-signing is required, for a member the
+                // room names by no key: they have no cross-signing
+                // identity, so no device of theirs is one we talk to
+                // (MSC4153).
+                if joined.contains(user) && !shared && (rooted || !self.require_cross_signed()) {
                     wanted.unknown.insert(user.clone());
                 }
             }
             let vetted = |d: &Device| !signed_only || d.is_cross_signed_by_owner();
-            for device in eligible.devices(&self.client).filter(|d| !shared && vetted(d)) {
+            let devices: Vec<Device> = match rooted {
+                true => eligible.listed(&self.client).collect(),
+                false => eligible.devices(&self.client).collect(),
+            };
+            for device in devices.into_iter().filter(|d| !shared && vetted(d)) {
                 wanted.devices.insert(
                     (device.user_id().to_owned(), device.device_id().to_owned()),
                     super::Adding::Device(device),
@@ -1197,7 +1219,8 @@ impl Photon {
         let key = forged.public().to_vec();
         let signable = super::Identity::signable(device.user_id(), device.device_id(), &key);
         let signatures = self.sign(&signable).await?;
-        let identity = super::identity(device.user_id(), device.device_id(), &key, signatures);
+        let identity =
+            super::identity(device.user_id(), device.device_id(), &key, signatures, None);
         let package = self
             .with_mls(|provider, _, _| {
                 let credential = CredentialWithKey {
