@@ -17,10 +17,11 @@ HPKE output opened with a key derived from the base epoch, so anyone
 holding the base epoch's partition can derive the epoch the joiner
 started. That partition is kept until an hour after the epoch leaves the
 extremity set, indefinitely for an offline member. Inherent to MLS
-external joins, and hadron makes them the common way in for rooms of a
-leaf per device. With a shared leaf they are only the fallback for a
-recovery with nobody to ask. A follow-up path update by a member would
-narrow it; none is made.
+every later commit whose path it can open as the member it was, which
+is every commit but that member's own: only a member's own path update
+ends it for a later dump of that member's device. One follow-up commit
+by some other member therefore closes it for that member alone, and
+closing it for all takes a commit from each.
 
 **Saved rooms can be rolled back (R8).** A server can serve an old copy,
 and a new device then starts from old membership until it hears from a
@@ -89,13 +90,6 @@ device starting one too would make two lines at one generation, which
 only a witness orders.) A device counts as removed when the server's
 device list says so: a server that keeps listing it prevents the removal.
 The weekly change of key (S19) has the same single starter.
-
-**A commit replayed late is judged by who the room wants now.** The set of
-wanted leaves is read from the receiver's current room state (G2), so a
-member that catches up after a user was removed refuses the old commit
-that added them, where members who saw it in time accepted it. This is
-against `INVARIANTS.md` §1 and can leave a late joiner on an epoch of its
-own until it joins again.
 
 **Handshakes between a user's devices.**
 - `Returned` is not gated on having asked; it is taken only on a line the

@@ -288,8 +288,8 @@ the rooms the inviter holds). The invited user's first leaf, the
 KeyPackage the inviter adds them by, and their first member event must
 each be one that leaf may give way to, by the rule above. It is in the
 room's state, so every member judges alike: a leaf new to the group is
-held to what the user's member event said in the state the commit was
-made on (the invite's leaf, or the leaf their own event delegates by,
+held to the leaf the member events name for its user in the state the
+commit was made on (the invite's leaf, or the leaf their own event delegates by,
 once they have joined), not to the receiver's state when it arrives. A
 member event whose content is not what its id commits to is refused
 (taken as redacted, it would name nothing), and an invite does not
@@ -496,9 +496,11 @@ are HMACs of the room id. **built**
 A device does not write over saved rooms it cannot open. The snapshot key is
 wrapped for the succession key and nothing else, so the cross-signing
 keys open no room. The wrap is signed by the leaf key of the device
-that made it, and a recovering device opens it only if that leaf is of
-the line its succession key is pinned on (account data is the server's
-to write, and the seal key is public). The saved device group is whoever's
+that made it, and a recovering device opens it only if that leaf
+verifies, is pinned to its succession key and is of the line secret
+storage names (account data is the server's to write, the seal key is
+public, and the self-signing key can make a line pinned to any
+succession key). The saved device group is whoever's
 wrote it last (the pointer key is on every device), so nothing trusts
 it: a device joins only a group a device it trusts named, and a
 recovery starts its own.
