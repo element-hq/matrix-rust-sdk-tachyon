@@ -119,6 +119,11 @@ resolution of the state after each of its `prev_state_events`, selection of
 and ruma's crate covers only the rules and the resolver. Why a copy and not
 a dependency: neutrino is built against a different ruma.
 
+The resolver is model checked through `RoomDag`
+(`tests/photon_model.rs`): rooms are driven through every order of a few
+concurrent state events, and checked for agreement between members who
+hold the same.
+
 Two points of the resolver matter to every layer above: rejected events are
 excluded from resolution, and the conflicted subgraph is the spec's set of
 events on auth paths between conflicted events.
