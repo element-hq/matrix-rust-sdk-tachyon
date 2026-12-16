@@ -1,0 +1,196 @@
+/*
+ * Saved rooms (docs/hadron/INVARIANTS.md R5, R6; `hadron.rs`:
+ * `snapshot_key`, `wrap_snapshot_key`, `unwrap_snapshot_key`,
+ * `restore_rooms`).
+ *
+ * A user's devices save each room sealed under a key derived from their
+ * leaf's key, and wrap that key for the succession key (signed by the
+ * leaf). A sibling, given the leaf key, opens the rooms; a device that
+ * recovers opens the wrap. The network is whoever can write account
+ * data: the homeserver.
+ *
+ * Asked: who reads a saved room; and whose key a recovering device
+ * opens, so whose rooms it restores.
+ *
+ * A recovering device takes a wrap signed by a leaf that verifies, is
+ * pinned to its succession key and is of the line secret storage names
+ * (as `on_entered` asks, S14). With -DUNLINED the line is not asked,
+ * as the code was: the self-signing key or the master key then has it
+ * open a thief's key.
+ *
+ * The model's own: a line is at most three keys (the first, the one
+ * that pins it, one more); one succession key a user; a wrap is one
+ * public-key encryption (HPKE, no associated data, as the code).
+ * Not modelled: rollback (R8, accepted), the device group as saved
+ * (under a key from the self-signing key; composed.spthy says who is
+ * let into the group), lockers, what a restored room is then used for.
+ */
+theory HadronSavedRooms
+begin
+
+builtins: signing, symmetric-encryption, asymmetric-encryption
+functions: nxt/1, snap/1, sealk/1
+
+rule User:
+    [ Fr(~msk), Fr(~ssk), Fr(~suc) ]
+  --[ OnlyOnce($U) ]->
+    [ !Master($U, ~msk), !MasterPub($U, pk(~msk)), !SelfSigning($U, ~ssk), !Succession($U, ~suc),
+      Out(<pk(~msk), pk(~ssk), pk(~suc), pk(sealk(~suc))>),
+      Out(sign(<'ssk', $U, pk(~ssk)>, ~msk)),
+      Out(sign(<'succession', $U, pk(~suc)>, ~msk)) ]
+
+/* The user's leaf: a first key, the key that pins the line to the
+   succession key, and one more (a device left). */
+rule First:
+    [ !SelfSigning(U, ssk), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)), OnlyOnce(<'first', U>) ]->
+    [ Line1(U, ~k), !Leaf(U, ~k), !UnpinnedLeaf(U, ~k), Out(pk(~k)),
+      Out(sign(<'leaf', '0', U, pk(~k)>, ssk)) ]
+
+rule Pin1:
+    [ Line1(U, k0), !Succession(U, suc), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)) ]->
+    [ Line2(U, ~k), !Leaf(U, ~k), !PinnedLeaf(U, ~k, suc), !LineName(U, pk(k0)), Out(pk(~k)),
+      Out(sign(<'pinned_link', U, '0', '1', pk(~k), 'pin', pk(suc)>, k0)) ]
+
+rule Move:
+    [ Line2(U, k1), !Succession(U, suc), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)) ]->
+    [ !Leaf(U, ~k), !PinnedLeaf(U, ~k, suc), Out(pk(~k)),
+      Out(sign(<'link', U, '0', '2', pk(~k)>, k1)) ]
+
+/* A device saves a room under its leaf's key and wraps the key for the
+   succession key its leaf is pinned to (`save_snapshots`). */
+rule Save:
+    [ !PinnedLeaf(U, k, suc), Fr(~r) ]
+  --[ Saved(U, pk(k), ~r), Wrapped(U, snap(k)) ]->
+    [ Out(senc(<'room', ~r>, snap(k))),
+      Out(<aenc(snap(k), pk(sealk(suc))), pk(k), sign(<'wrap', aenc(snap(k), pk(sealk(suc)))>, k)>) ]
+
+/* A device whose leaf has no pin yet, with the succession key unlocked:
+   the succession key signs the wrap. */
+rule Save_unpinned:
+    [ !UnpinnedLeaf(U, k), !Succession(U, suc), Fr(~r) ]
+  --[ Saved(U, pk(k), ~r), Wrapped(U, snap(k)) ]->
+    [ Out(senc(<'room', ~r>, snap(k))),
+      Out(<aenc(snap(k), pk(sealk(suc))), sign(<'wrap', aenc(snap(k), pk(sealk(suc)))>, suc)>) ]
+
+/* A sibling, given the leaf key, opens what is saved under it. */
+rule Restore_sibling:
+    [ !Leaf(U, k), In(senc(<'room', r>, snap(k))) ]
+  --[ Restored(U, r) ]-> [ ]
+
+/* A device that recovers opens a wrap signed by a leaf that verifies,
+   is pinned to the succession key it holds and is of the line secret
+   storage names (`unwrap_snapshot_key`). */
+#ifdef UNLINED
+rule Unwrap_by_leaf:
+    [ !Succession(U, suc), !Valid(U, rec, k0, key, pk(suc)), In(<aenc(x, pk(sealk(suc))), key, s>) ]
+  --[ Eq(verify(s, <'wrap', aenc(x, pk(sealk(suc)))>, key), true), Unwrapped(U, x), ByLine(U, k0, key) ]->
+    [ !Opened(U, x) ]
+#else
+rule Unwrap_by_leaf:
+    [ !Succession(U, suc), !Valid(U, rec, k0, key, pk(suc)), In(<aenc(x, pk(sealk(suc))), key, s>),
+      !LineName(U, k0) ]
+  --[ Eq(verify(s, <'wrap', aenc(x, pk(sealk(suc)))>, key), true), Unwrapped(U, x), ByLine(U, k0, key) ]->
+    [ !Opened(U, x) ]
+#endif
+
+rule Unwrap_by_succession:
+    [ !Succession(U, suc), In(<aenc(x, pk(sealk(suc))), s>) ]
+  --[ Eq(verify(s, <'wrap', aenc(x, pk(sealk(suc)))>, pk(suc)), true), Unwrapped(U, x) ]->
+    [ !Opened(U, x) ]
+
+rule Restore_recovered:
+    [ !Opened(U, x), In(senc(<'room', r>, x)) ]
+  --[ Restored(U, r), RestoredUnder(U, r, x) ]-> [ ]
+
+/* What a thief may take. */
+rule RevealLeaf:        [ !Leaf(U, k) ]        --[ RevLeaf(U, pk(k)) ]->    [ Out(k) ]
+rule RevealMaster:      [ !Master(U, k) ]      --[ RevMaster(U) ]->         [ Out(k) ]
+rule RevealSelfSigning: [ !SelfSigning(U, k) ] --[ RevSelfSigning(U) ]->    [ Out(k) ]
+rule RevealSuccession:  [ !Succession(U, k) ]  --[ RevSuccession(U) ]->     [ Out(k) ]
+
+/* `verify_shared`: !Valid(user, recovery, first key, last key, pin). */
+rule Valid_first_zero:
+    [ !MasterPub(U, mpk), In(<ssk, s1, k0, s2>) ]
+  --[ Eq(verify(s1, <'ssk', U, ssk>, mpk), true), Eq(verify(s2, <'leaf', '0', U, k0>, ssk), true) ]->
+    [ !Valid0(U, '0', k0, 'none') ]
+
+rule Valid_first_recovery:
+    [ !MasterPub(U, mpk), In(<suc, s1, r, k0, s2>) ]
+  --[ Eq(verify(s1, <'succession', U, suc>, mpk), true),
+      Eq(verify(s2, <'leaf', nxt(r), U, k0>, suc), true) ]->
+    [ !Valid0(U, nxt(r), k0, suc), !Valid(U, nxt(r), k0, k0, suc) ]
+
+rule Valid_link1:
+    [ !Valid0(U, r, k0, pin), In(<k1, s>) ]
+  --[ Eq(verify(s, <'link', U, r, '1', k1>, k0), true), Neq(pin, 'none') ]->
+    [ !Valid1(U, r, k0, k1, pin), !Valid(U, r, k0, k1, pin) ]
+
+rule Valid_link1_pin:
+    [ !Valid0(U, r, k0, pin), !MasterPub(U, mpk), In(<k1, s, suc, s1>) ]
+  --[ Eq(verify(s, <'pinned_link', U, r, '1', k1, 'pin', suc>, k0), true),
+      Eq(verify(s1, <'succession', U, suc>, mpk), true) ]->
+    [ !Valid1(U, r, k0, k1, suc), !Valid(U, r, k0, k1, suc) ]
+
+rule Valid_link2:
+    [ !Valid1(U, r, k0, k1, pin), In(<k2, s>) ]
+  --[ Eq(verify(s, <'link', U, r, '2', k2>, k1), true) ]->
+    [ !Valid(U, r, k0, k2, pin) ]
+
+restriction equal:  "All x y #i. Eq(x, y)@i ==> x = y"
+restriction differ: "All x y #i. Neq(x, y)@i ==> not (x = y)"
+restriction once:   "All x #i #j. OnlyOnce(x)@i & OnlyOnce(x)@j ==> #i = #j"
+
+/* The model runs: a device that recovers restores a room a device of
+   the user's saved, with nothing stolen. */
+lemma a_recovering_device_restores_a_saved_room: exists-trace
+  "Ex U key r x #i #j. Saved(U, key, r)@i & RestoredUnder(U, r, x)@j
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSelfSigning(X)@k) & not (Ex X #k. RevSuccession(X)@k)"
+
+/* R5, R6. A saved room is read only with the leaf key it was saved
+   under, or the succession key: the cross-signing keys open no room,
+   nor does a leaf key from before or after. */
+lemma a_saved_room_is_read_with_its_leaf_key_or_the_succession_key:
+  "All U key r #i #j. Saved(U, key, r)@i & K(r)@j
+    ==> (Ex #k. RevLeaf(U, key)@k) | (Ex #k. RevSuccession(U)@k)"
+
+/* R6. The key a recovering device opens is one a device of the user's
+   wrapped: unless a thief holds the succession key or a key of the
+   user's leaf. */
+lemma a_recovering_device_opens_a_key_the_users_devices_wrapped:
+  "All U x #i. Unwrapped(U, x)@i
+    ==> (Ex #j. Wrapped(U, x)@j)
+      | (Ex #k. RevSuccession(U)@k) | (Ex y #k. RevLeaf(U, y)@k)"
+
+/* So what it restores is what they saved. */
+lemma a_recovering_device_restores_what_the_users_devices_saved:
+  "All U r x #i. RestoredUnder(U, r, x)@i
+    ==> (Ex key #j. Saved(U, key, r)@j)
+      | (Ex #k. RevSuccession(U)@k) | (Ex y #k. RevLeaf(U, y)@k)"
+
+/* The table: can a thief with only this have a recovering device open a
+   key of the thief's? */
+lemma with_the_self_signing_key_a_recovering_device_opens_a_thiefs_key: exists-trace
+  "Ex U x #i #j. Unwrapped(U, x)@i & K(x)@j & not (Ex #w. Wrapped(U, x)@w)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_the_master_key_a_recovering_device_opens_a_thiefs_key: exists-trace
+  "Ex U x #i #j. Unwrapped(U, x)@i & K(x)@j & not (Ex #w. Wrapped(U, x)@w)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevSelfSigning(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_nothing_a_recovering_device_opens_a_thiefs_key: exists-trace
+  "Ex U x #i #j. Unwrapped(U, x)@i & K(x)@j & not (Ex #w. Wrapped(U, x)@w)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSelfSigning(X)@k) & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_a_leaf_key_a_recovering_device_opens_a_thiefs_key: exists-trace
+  "Ex U x #i #j. Unwrapped(U, x)@i & K(x)@j & not (Ex #w. Wrapped(U, x)@w)
+    & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSelfSigning(X)@k) & not (Ex X #k. RevSuccession(X)@k)"
+
+end

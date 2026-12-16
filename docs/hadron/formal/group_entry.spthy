@@ -1,0 +1,315 @@
+/*
+ * Whose leaf gets into a room's group (docs/hadron/INVARIANTS.md G6;
+ * `member.rs`: `apply_commit`, `judge`; `mod.rs`: `Wanted::chained`,
+ * `Wanted::follows_named_leaf`, `Wanted::accepts`; `hadron.rs`:
+ * `external_commit_with`; `member.rs`: `join_group`).
+ *
+ * A leaf for a user is put into a group in two ways. A member judges a
+ * commit that adds it, or by which it joins (an external commit with
+ * no leaf of theirs before): the leaf must verify under the master key
+ * the room names the user by, and follow the leaf their member events
+ * name for them (`follows_named_leaf`). And a device that joins takes
+ * the tree it is given whole (a ticket's, a Welcome's, a sibling's):
+ * each leaf must verify under that master key (`accepts`) and follow
+ * the leaf the member events of the joiner's state name
+ * (`accepts_in_tree`), as a commit's must. With -DUNNAMED a joined
+ * user's leaf in a tree need only verify, as the code was.
+ *
+ * Asked, of a user who has joined, their member event naming a key of
+ * their leaf: whose leaf is added for them, and whose leaf is in a tree
+ * a joiner takes?
+ *
+ * The model's own: a line is at most three keys; a recovery replaces
+ * only a first line. Not modelled: who can hand a joiner a ticket (a
+ * member asked for one, an inviter, the saved room: saved_rooms.spthy),
+ * the signature on the group info, a leaf replacing one already in the
+ * tree (leaf_succession.spthy), first contact (no leaf named: any line
+ * the master key chains to, accepted), the device list, MLS.
+ */
+theory HadronGroupEntry
+begin
+
+builtins: signing
+functions: nxt/1
+
+rule User:
+    [ Fr(~msk), Fr(~ssk), Fr(~suc) ]
+  --[ OnlyOnce($U), HonestPin($U, pk(~suc)) ]->
+    [ !Master($U, ~msk), !MasterPub($U, pk(~msk)), !SelfSigning($U, ~ssk), !Succession($U, ~suc),
+      Out(<pk(~msk), pk(~ssk), pk(~suc)>),
+      Out(sign(<'ssk', $U, pk(~ssk)>, ~msk)),
+      Out(sign(<'succession', $U, pk(~suc)>, ~msk)) ]
+
+/* The user's leaf: a first key, the key that pins the line, one more;
+   and recoveries. !Joins(user, key, recovery, pin): a key their devices
+   may write a member event under. */
+rule First:
+    [ !SelfSigning(U, ssk), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)), OnlyOnce(<'first', U>) ]->
+    [ Line1(U, ~k), !Leaf(U, ~k), Out(pk(~k)),
+      Out(sign(<'leaf', '0', U, pk(~k)>, ssk)) ]
+
+rule Pin1:
+    [ Line1(U, k0), !Succession(U, suc), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)), Later(U, pk(k0), pk(~k)) ]->
+    [ Line2(U, k0, ~k, suc), !Leaf(U, ~k), Out(pk(~k)), !Joins(U, pk(~k), '0', pk(suc)),
+      Out(sign(<'pinned_link', U, '0', '1', pk(~k), 'pin', pk(suc)>, k0)) ]
+
+rule Move:
+    [ Line2(U, k0, k1, suc), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)), Later(U, pk(k1), pk(~k)), Later(U, pk(k0), pk(~k)) ]->
+    [ !Leaf(U, ~k), Out(pk(~k)), !Joins(U, pk(~k), '0', pk(suc)),
+      Out(sign(<'link', U, '0', '2', pk(~k)>, k1)) ]
+
+rule Recover:
+    [ !Succession(U, suc), Fr(~k), In(r) ]
+  --[ HonestKey(U, pk(~k)), Recovery(U, pk(~k)) ]->
+    [ !Leaf(U, ~k), Out(pk(~k)), !Joins(U, pk(~k), nxt(r), pk(suc)),
+      Out(sign(<'leaf', nxt(r), U, pk(~k)>, suc)) ]
+
+/* The user's member event in some state of the room, naming their leaf
+   as it then was (event_authorship.spthy says whose it is). */
+rule Join:
+    [ !Joins(U, key, rec, pin) ]
+  --[ Says(U, key, pin) ]->
+    [ !Named(U, key, rec, pin) ]
+
+/* A member judges a commit that adds a leaf for the user, or by which
+   one joins: it follows what their member event says. */
+rule Add_on_line:
+    [ !Named(U, ok, orec, opin), !OnLine(U, ok, rec, k0, k1, k2, key, pin, by) ]
+  --[ UsesLine(U, ok, key), Added(U, ok, key), Followed(U, ok, key) ]-> [ ]
+
+rule Add_recovery:
+    [ !Named(U, ok, '0', opin), !Recovered(U, rec, k0, k1, k2, key, pin, by) ]
+  --[ NoneOr(opin, by), UsesRec(U, by, key), NamedPin(U, opin), Added(U, ok, key), Followed(U, ok, key) ]-> [ ]
+
+/* A joiner takes a tree with a leaf for the user. */
+#ifdef UNNAMED
+rule Tree:
+    [ !Named(U, ok, orec, opin), !Valid(U, rec, k0, k1, k2, key, pin, by) ]
+  --[ Took(U, ok, key) ]-> [ ]
+#else
+rule Tree_on_line:
+    [ !Named(U, ok, orec, opin), !OnLine(U, ok, rec, k0, k1, k2, key, pin, by) ]
+  --[ UsesLine(U, ok, key), Took(U, ok, key), Followed(U, ok, key) ]-> [ ]
+
+rule Tree_recovery:
+    [ !Named(U, ok, '0', opin), !Recovered(U, rec, k0, k1, k2, key, pin, by) ]
+  --[ NoneOr(opin, by), UsesRec(U, by, key), NamedPin(U, opin), Took(U, ok, key), Followed(U, ok, key) ]-> [ ]
+#endif
+
+/* `succeeds`, apart from whose slot it is asked of: a line a key is on,
+   and a line a recovery made. */
+rule On_line:
+    [ !Valid(U, rec, k0, k1, k2, key, pin, by), In(ok) ]
+  --[ OneOf(ok, k0, k1, k2), LineStep(U, ok, key) ]->
+    [ !OnLine(U, ok, rec, k0, k1, k2, key, pin, by) ]
+
+rule A_recovery:
+    [ !Valid(U, rec, k0, k1, k2, key, pin, by) ]
+  --[ Neq(rec, '0'), RecLine(U, by, key) ]->
+    [ !Recovered(U, rec, k0, k1, k2, key, pin, by) ]
+
+/* What a thief may take. */
+rule RevealLeaf:        [ !Leaf(U, k) ]        --[ RevLeaf(U, pk(k)) ]->    [ Out(k) ]
+rule RevealMaster:      [ !Master(U, k) ]      --[ RevMaster(U) ]->         [ Out(k) ]
+rule RevealSelfSigning: [ !SelfSigning(U, k) ] --[ RevSelfSigning(U) ]->    [ Out(k) ]
+rule RevealSuccession:  [ !Succession(U, k) ]  --[ RevSuccession(U) ]->     [ Out(k) ]
+
+/* `verify_shared`: !Valid(user, recovery, first key, second, third,
+   last key, pin, voucher). A leaf with no pin does not verify. */
+rule Valid_first_zero:
+    [ !MasterPub(U, mpk), In(<ssk, s1, k0, s2>) ]
+  --[ Eq(verify(s1, <'ssk', U, ssk>, mpk), true), Eq(verify(s2, <'leaf', '0', U, k0>, ssk), true), IsValid(U, k0) ]->
+    [ !Valid0(U, '0', k0, 'none', 'ssk') ]
+
+rule Valid_first_recovery:
+    [ !MasterPub(U, mpk), In(<suc, s1, r, k0, s2>) ]
+  --[ Eq(verify(s1, <'succession', U, suc>, mpk), true),
+      Eq(verify(s2, <'leaf', nxt(r), U, k0>, suc), true), Vouch(U, suc, k0), IsValid(U, k0) ]->
+    [ !Valid0(U, nxt(r), k0, suc, suc), !Valid(U, nxt(r), k0, 'none', 'none', k0, suc, suc) ]
+
+rule Valid_link1:
+    [ !Valid0(U, r, k0, pin, by), In(<k1, s>) ]
+  --[ Eq(verify(s, <'link', U, r, '1', k1>, k0), true), Neq(pin, 'none'), Link(U, k0, k1), IsValid(U, k1) ]->
+    [ !Valid1(U, r, k0, k1, pin, by), !Valid(U, r, k0, k1, 'none', k1, pin, by) ]
+
+rule Valid_link1_pin:
+    [ !Valid0(U, r, k0, pin, by), !MasterPub(U, mpk), In(<k1, s, suc, s1>) ]
+  --[ Eq(verify(s, <'pinned_link', U, r, '1', k1, 'pin', suc>, k0), true),
+      Eq(verify(s1, <'succession', U, suc>, mpk), true), Link(U, k0, k1), IsValid(U, k1) ]->
+    [ !Valid1(U, r, k0, k1, suc, by), !Valid(U, r, k0, k1, 'none', k1, suc, by) ]
+
+rule Valid_link2:
+    [ !Valid1(U, r, k0, k1, pin, by), In(<k2, s>) ]
+  --[ Eq(verify(s, <'link', U, r, '2', k2>, k1), true), Link(U, k1, k2), IsValid(U, k2) ]->
+    [ !Valid(U, r, k0, k1, k2, k2, pin, by) ]
+
+restriction equal:   "All x y #i. Eq(x, y)@i ==> x = y"
+restriction differ:  "All x y #i. Neq(x, y)@i ==> not (x = y)"
+restriction once:    "All x #i #j. OnlyOnce(x)@i & OnlyOnce(x)@j ==> #i = #j"
+restriction one_of:  "All x a b c #i. OneOf(x, a, b, c)@i ==> x = a | x = b | x = c"
+restriction none_or: "All x y #i. NoneOr(x, y)@i ==> x = 'none' | x = y"
+
+/* The model runs: a leaf under a later key of the user's is added, and
+   taken in a tree, with nothing stolen. */
+lemma a_leaf_of_the_users_is_added: exists-trace
+  "Ex U ok key #i #l. Added(U, ok, key)@i & Later(U, ok, key)@l
+    & not (Ex X y #k. Recovery(X, y)@k)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSelfSigning(X)@k) & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma a_leaf_of_the_users_is_taken_in_a_tree: exists-trace
+  "Ex U ok key #i #l. Took(U, ok, key)@i & Later(U, ok, key)@l
+    & not (Ex X y #k. Recovery(X, y)@k)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSelfSigning(X)@k) & not (Ex X #k. RevSuccession(X)@k)"
+
+/* Where each signature came from, and what the user's devices do. */
+lemma a_link_is_signed_by_the_key_before [reuse]:
+  "All U a b #i #j. Link(U, a, b)@i & HonestKey(U, a)@j
+    ==> (Ex #k #l. Later(U, a, b)@k & HonestKey(U, b)@l) | (Ex #k. RevLeaf(U, a)@k)"
+
+lemma a_recovery_is_signed_by_the_succession_key [reuse]:
+  "All U suc key #i #j. Vouch(U, suc, key)@i & HonestPin(U, suc)@j
+    ==> (Ex #k. Recovery(U, key)@k & HonestKey(U, key)@k) | (Ex #k. RevSuccession(U)@k)"
+
+lemma a_line_that_verifies_ends_in_a_key_of_the_users [reuse]:
+  "All U key #i. IsValid(U, key)@i
+    ==> (Ex #j. HonestKey(U, key)@j) | (Ex y #k. RevLeaf(U, y)@k)
+      | (Ex #k. RevMaster(U)@k) | (Ex #k. RevSelfSigning(U)@k) | (Ex #k. RevSuccession(U)@k)"
+
+lemma a_later_key_is_the_users [reuse]:
+  "All U a b #i. Later(U, a, b)@i ==> (Ex #j #k. HonestKey(U, a)@j & HonestKey(U, b)@k)"
+
+lemma later_is_one_way [reuse]:
+  "All U a b #i #j. Later(U, a, b)@i & Later(U, b, a)@j ==> F"
+
+lemma a_recoverys_key_does_not_move [reuse]:
+  "All U a b #i #j. Recovery(U, a)@i & Later(U, a, b)@j ==> F"
+
+lemma what_a_member_event_says_is_the_users [reuse]:
+  "All U key pin #i. Says(U, key, pin)@i ==> (Ex #j #k. HonestKey(U, key)@j & HonestPin(U, pin)@k)"
+
+lemma a_leaf_followed_was_named [reuse]:
+  "All U ok key #i. Followed(U, ok, key)@i ==> (Ex pin #j. Says(U, ok, pin)@j)"
+
+lemma a_pin_followed_was_named [reuse]:
+  "All U pin #i. NamedPin(U, pin)@i ==> (Ex ok #j. Says(U, ok, pin)@j)"
+
+lemma a_line_followed_was_judged [reuse]:
+  "All U ok key #i. UsesLine(U, ok, key)@i ==> (Ex #j. LineStep(U, ok, key)@j)"
+
+lemma a_recovery_followed_was_judged [reuse]:
+  "All U by key #i. UsesRec(U, by, key)@i ==> (Ex #j. RecLine(U, by, key)@j)"
+
+lemma along_a_line_from_a_key_of_the_users [reuse,
+    hide_lemma=a_line_that_verifies_ends_in_a_key_of_the_users,
+    hide_lemma=a_later_key_is_the_users,
+    hide_lemma=later_is_one_way,
+    hide_lemma=a_recoverys_key_does_not_move,
+    hide_lemma=what_a_member_event_says_is_the_users,
+    hide_lemma=a_leaf_followed_was_named,
+    hide_lemma=a_pin_followed_was_named,
+    hide_lemma=a_line_followed_was_judged,
+    hide_lemma=a_recovery_followed_was_judged]:
+  "All U ok key #i #h. LineStep(U, ok, key)@i & HonestKey(U, ok)@h
+    ==> (key = ok)
+      | (Ex #j #l. HonestKey(U, key)@j & Later(U, ok, key)@l)
+      | (Ex #k. RevLeaf(U, ok)@k)
+      | (Ex y #k #l. RevLeaf(U, y)@k & Later(U, ok, y)@l)"
+
+lemma a_recoverys_line_is_the_users [reuse]:
+  "All U by key #i #j. RecLine(U, by, key)@i & HonestPin(U, by)@j
+    ==> (Ex #k. HonestKey(U, key)@k & Recovery(U, key)@k)
+      | (Ex y #k #l. RevLeaf(U, y)@k & Recovery(U, y)@l)
+      | (Ex #k. RevSuccession(U)@k)"
+
+/*
+ * G6. A leaf that follows what a user's member event says of their leaf
+ * (one a member adds, or in a tree a joiner takes) is
+ * under a key their devices made: unless a thief holds the key the
+ * event names, a later key of the leaf's, a key a recovery made, or the
+ * succession key. The self-signing key, the master key and a key the
+ * leaf moved on from add nothing.
+ */
+lemma a_leaf_that_follows_the_named_leaf_is_the_users [reuse]:
+  "All U ok key #i. Followed(U, ok, key)@i
+    ==> (Ex #j. HonestKey(U, key)@j)
+      | (Ex #k. RevLeaf(U, ok)@k)
+      | (Ex y #k #l. RevLeaf(U, y)@k & Later(U, ok, y)@l)
+      | (Ex y #k #l. RevLeaf(U, y)@k & Recovery(U, y)@l)
+      | (Ex #k. RevSuccession(U)@k)"
+
+lemma a_leaf_added_follows_the_named_leaf [reuse]:
+  "All U ok key #i. Added(U, ok, key)@i ==> Followed(U, ok, key)@i"
+
+#ifdef UNNAMED
+#else
+lemma a_leaf_taken_in_a_tree_follows_the_named_leaf [reuse]:
+  "All U ok key #i. Took(U, ok, key)@i ==> Followed(U, ok, key)@i"
+#endif
+
+/* The table: can a thief with only this have a leaf of its own added
+   for the user by a member (first four), or taken in a tree by a
+   joiner (the rest)? */
+lemma with_nothing_a_thiefs_leaf_is_added: exists-trace
+  "Ex U ok key #i. Added(U, ok, key)@i & not (Ex #h. HonestKey(U, key)@h)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSelfSigning(X)@k) & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_the_self_signing_key_a_thiefs_leaf_is_added: exists-trace
+  "Ex U ok key #i. Added(U, ok, key)@i & not (Ex #h. HonestKey(U, key)@h)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_the_master_key_a_thiefs_leaf_is_added: exists-trace
+  "Ex U ok key #i. Added(U, ok, key)@i & not (Ex #h. HonestKey(U, key)@h)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevSelfSigning(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_a_key_the_leaf_moved_on_from_a_thiefs_leaf_is_added: exists-trace
+  "Ex U ok key y #i #c #l. Added(U, ok, key)@i & not (Ex #h. HonestKey(U, key)@h)
+    & RevLeaf(U, y)@c & Later(U, y, ok)@l & (All X z #k. RevLeaf(X, z)@k ==> #k = #c)
+    & not (Ex X #k. RevMaster(X)@k) & not (Ex X #k. RevSelfSigning(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_nothing_a_thiefs_leaf_is_taken_in_a_tree: exists-trace
+  "Ex U ok key #i. Took(U, ok, key)@i & not (Ex #h. HonestKey(U, key)@h)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSelfSigning(X)@k) & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_the_self_signing_key_a_thiefs_leaf_is_taken_in_a_tree: exists-trace
+  "Ex U ok key #i. Took(U, ok, key)@i & not (Ex #h. HonestKey(U, key)@h)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_the_master_key_a_thiefs_leaf_is_taken_in_a_tree: exists-trace
+  "Ex U ok key #i. Took(U, ok, key)@i & not (Ex #h. HonestKey(U, key)@h)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevSelfSigning(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_a_key_the_leaf_moved_on_from_a_thiefs_leaf_is_taken_in_a_tree [hide_lemma=a_link_is_signed_by_the_key_before,
+    hide_lemma=a_recovery_is_signed_by_the_succession_key,
+    hide_lemma=a_line_that_verifies_ends_in_a_key_of_the_users,
+    hide_lemma=a_later_key_is_the_users,
+    hide_lemma=later_is_one_way,
+    hide_lemma=a_recoverys_key_does_not_move,
+    hide_lemma=what_a_member_event_says_is_the_users,
+    hide_lemma=a_leaf_followed_was_named,
+    hide_lemma=a_pin_followed_was_named,
+    hide_lemma=a_line_followed_was_judged,
+    hide_lemma=a_recovery_followed_was_judged,
+    hide_lemma=along_a_line_from_a_key_of_the_users,
+    hide_lemma=a_recoverys_line_is_the_users,
+    hide_lemma=a_leaf_that_follows_the_named_leaf_is_the_users,
+    hide_lemma=a_leaf_added_follows_the_named_leaf,
+    hide_lemma=a_leaf_taken_in_a_tree_follows_the_named_leaf]: exists-trace
+  "Ex U ok key y #i #c #l. Took(U, ok, key)@i & not (Ex #h. HonestKey(U, key)@h)
+    & RevLeaf(U, y)@c & Later(U, y, ok)@l & (All X z #k. RevLeaf(X, z)@k ==> #k = #c)
+    & (All X a c #k. Later(X, a, c)@k ==> c = ok) & not (Ex X z #k. Recovery(X, z)@k)
+    & not (Ex X #k. RevMaster(X)@k) & not (Ex X #k. RevSelfSigning(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+end

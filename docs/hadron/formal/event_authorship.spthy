@@ -1,0 +1,490 @@
+/*
+ * Who wrote an event (docs/hadron/INVARIANTS.md E1, E2, E3, E6, E7;
+ * `dag.rs`: `RoomDag::authentic`; `identity.rs`: `delegated_key`,
+ * `follows`; `fermion`: `leaf_delegated`, `verify_shared`, `succeeds`).
+ *
+ * An event is its sender's if a key signed it that a delegation chains
+ * to their master key: by the self-signing key, or by their shared
+ * leaf's key. The delegation is the one in their member event in the
+ * state before the event, or one the event brings (its own content, if
+ * it is their member event; or carried beside the signature), which
+ * must follow from that member event: where it names a leaf, only a
+ * leaf that one gives way to follows.
+ *
+ * What is asked is by position: at a place where the member's slot
+ * names a leaf key, whose events are accepted?
+ *
+ * The slot is one of: free (no member event of theirs, or one another
+ * member wrote that names no leaf: a kick, a ban, an invite naming
+ * none; or their own by the self-signing key), or bound to a leaf (their
+ * own member event delegating by it, or an invite naming it).
+ *
+ * The model's own: a line is at most three keys; a leaf gives way to the
+ * same key, a later key of its line, or a recovery under the succession
+ * key it is pinned to (the witness rule is leaf_witness.spthy's); an
+ * invite may name any leaf, with any pin or none (what it says of the
+ * leaf is not checked). A member event binds the slot and its signature
+ * covers the leaf's identity; a delegation carried beside a signature is
+ * covered by nothing and binds nothing. Not modelled: the auth rules, state
+ * resolution, E8.
+ */
+theory HadronEventAuthorship
+begin
+
+builtins: signing
+functions: nxt/1, sigk/1
+
+rule User:
+    [ Fr(~msk), Fr(~ssk), Fr(~suc) ]
+  --[ OnlyOnce($U), HonestPin($U, pk(~suc)) ]->
+    [ !Master($U, ~msk), !MasterPub($U, pk(~msk)), !SelfSigning($U, ~ssk), !Succession($U, ~suc),
+      !Free($U),
+      Out(<pk(~msk), pk(~ssk), pk(~suc)>),
+      Out(sign(<'ssk', $U, pk(~ssk)>, ~msk)),
+      Out(sign(<'succession', $U, pk(~suc)>, ~msk)) ]
+
+/* The user's leaf: a first key, the key that pins the line, one more.
+   !Writes(user, key, the leaf's identity under that key). */
+rule First:
+    [ !SelfSigning(U, ssk), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)), OnlyOnce(<'first', U>) ]->
+    [ Line1(U, ~k), !Leaf(U, ~k), Out(pk(~k)),
+      Out(sign(<'leaf', '0', U, pk(~k)>, ssk)) ]
+
+rule Pin1:
+    [ Line1(U, k0), !Succession(U, suc), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)), Later(U, pk(k0), pk(~k)) ]->
+    [ Line2(U, k0, ~k, suc), !Leaf(U, ~k), Out(pk(~k)),
+      !Writes(U, ~k, <'0', pk(k0), pk(~k), 'none', pk(~k), pk(suc), 'ssk'>),
+      Out(sign(<'pinned_link', U, '0', '1', pk(~k), 'pin', pk(suc)>, k0)) ]
+
+rule Move:
+    [ Line2(U, k0, k1, suc), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)), Later(U, pk(k1), pk(~k)), Later(U, pk(k0), pk(~k)) ]->
+    [ !Leaf(U, ~k), Out(pk(~k)),
+      !Writes(U, ~k, <'0', pk(k0), pk(k1), pk(~k), pk(~k), pk(suc), 'ssk'>),
+      Out(sign(<'link', U, '0', '2', pk(~k)>, k1)) ]
+
+/* A recovery: a line the succession key vouches for. */
+rule Recover:
+    [ !Succession(U, suc), Fr(~k), In(r) ]
+  --[ HonestKey(U, pk(~k)), Recovery(U, pk(~k)) ]->
+    [ !Leaf(U, ~k), Out(pk(~k)),
+      !Writes(U, ~k, <nxt(r), pk(~k), 'none', 'none', pk(~k), pk(suc), pk(suc)>),
+      Out(sign(<'leaf', nxt(r), U, pk(~k)>, suc)) ]
+
+/* A device writes an event, or a member event of the user's, signed
+   with the key its leaf delegates, and the delegation with it. In a
+   room of a leaf per device the self-signing key delegates. */
+rule Write:
+    let view = <rec, k0, k1, k2, key, pin, by> in
+    [ !Writes(U, k, view), Fr(~ev) ]
+  --[ Wrote(U, ~ev), HonestDeleg(U, pk(k), pk(sigk(k))) ]->
+    [ Out(<~ev, sign(<'event', ~ev>, sigk(k)), pk(sigk(k)), sign(<'signing', U, pk(sigk(k))>, k)>) ]
+
+rule Write_member:
+    let view = <rec, k0, k1, k2, key, pin, by> in
+    [ !Writes(U, k, view), Fr(~ev) ]
+  --[ Wrote(U, ~ev), WroteMember(U, ~ev, view, pin), HonestDeleg(U, pk(k), pk(sigk(k))) ]->
+    [ Out(<~ev, sign(<'member', ~ev, view>, sigk(k)), pk(sigk(k)), sign(<'signing', U, pk(sigk(k))>, k)>) ]
+
+rule Write_by_self_signing:
+    [ !SelfSigning(U, ssk), Fr(~ev) ]
+  --[ Wrote(U, ~ev), HonestSskDeleg(U, pk(sigk(ssk))) ]->
+    [ Out(<~ev, sign(<'event', ~ev>, sigk(ssk)), sign(<'member', ~ev, 'ssk'>, sigk(ssk)),
+           pk(sigk(ssk)), sign(<'signing', U, pk(sigk(ssk))>, ssk)>) ]
+
+/* Another member writes the user's slot: a kick, a ban or an invite
+   naming no leaf frees it; an invite may name a leaf. */
+rule Kick:
+    [ !Bound(U, kind, ok, orec, opin) ] --[ Kicked(U) ]-> [ !Free(U) ]
+
+/* An invite that names the leaf as it is. */
+rule Invite_naming_truly:
+    let view = <rec, k0, k1, k2, key, pin, by> in
+    [ !Free(U)[-], !Writes(U, k, view) ]
+  --[ Binds(U, key, rec, pin), NamedTruly(U, key) ]->
+    [ !Bound(U, 'own', key, rec, pin) ]
+
+/* One that does not: whatever its writer likes. */
+rule Invite_naming:
+    [ !Free(U), In(<ok, orec, opin>) ] --[ Named(U, ok) ]-> [ !Bound(U, 'named', ok, orec, opin) ]
+
+/*
+ * `authentic`. !Free(user): a place where the slot names no leaf.
+ * !Bound(user, 'own' or 'named', leaf key, recovery, pin): one where
+ * it names a leaf: 'own' by their own member event or an invite that
+ * names the leaf as it is, 'named' by an invite that may not.
+ * !Bare(user, signing key, leaf key or 'none'): one where their member
+ * event delegates that signing key.
+ */
+/* An event that brings no delegation: the member event's. */
+rule Accept_bare:
+    [ !Bare(U, K, ok)[-], In(<ev, s>) ]
+  --[ Eq(verify(s, <'event', ev>, K), true), Accepted(U, ev), At(U, ev, 'own', ok),
+      SignedBy(U, ev, K), BareAt(U, K, ok) ]-> [ ]
+
+/* Bringing the self-signing key's delegation: only where no leaf is
+   named. A member event, then any other. */
+rule Member_by_self_signing:
+    [ !Free(U)[-], !MasterPub(U, mpk), In(<ev, s, K, sd, ssk, s1>) ]
+  --[ Eq(verify(s1, <'ssk', U, ssk>, mpk), true), Eq(verify(sd, <'signing', U, K>, ssk), true),
+      Eq(verify(s, <'member', ev, 'ssk'>, K), true), SskDelegated(U, K), SskMemberSigned(U, ev, K),
+      Accepted(U, ev), AtFree(U, ev) ]->
+    [ !Bare(U, K, 'none') ]
+
+rule Carried_by_self_signing:
+    [ !Free(U)[-], !MasterPub(U, mpk), In(<ev, s, K, sd, ssk, s1>) ]
+  --[ Eq(verify(s1, <'ssk', U, ssk>, mpk), true), Eq(verify(sd, <'signing', U, K>, ssk), true),
+      Eq(verify(s, <'event', ev>, K), true), SskDelegated(U, K), SignedBy(U, ev, K),
+      Accepted(U, ev), AtFree(U, ev) ]->
+    [ ]
+
+/* Bringing a leaf's delegation: where no leaf is named; where one is,
+   the same key or a later one of its line; or a recovery under the
+   succession key the named leaf is pinned to (or it names no pin).
+   A member event of the user's: */
+
+rule Member_leaf_free:
+    let view = <rec, k0, k1, k2, key, pin, by> in
+    [ !Free(U)[-], !Valid(U, rec, k0, k1, k2, key, pin, by)[-], In(<ev, s, K, sd>) ]
+  --[ Eq(verify(sd, <'signing', U, K>, key), true), Eq(verify(s, <'member', ev, view>, K), true),
+      Delegated(U, key, K), Accepted(U, ev), AtFree(U, ev), Binds(U, key, rec, pin), MemberSigned(U, ev, view, K) ]->
+    [ !Bare(U, K, key), !Bound(U, 'own', key, rec, pin) ]
+
+rule Member_leaf_on_line:
+    let view = <rec, k0, k1, k2, key, pin, by> in
+    [ !Bound(U, kind, ok, orec, opin)[-], !OnLine(U, ok, rec, k0, k1, k2, key, pin, by)[-], In(<ev, s, K, sd>) ]
+  --[ Eq(verify(sd, <'signing', U, K>, key), true), Eq(verify(s, <'member', ev, view>, K), true),
+      UsesLine(U, ok, key), UsedBound(U, kind, ok, orec, opin),
+      Delegated(U, key, K), Accepted(U, ev), At(U, ev, kind, ok), Binds(U, key, rec, pin), MemberSigned(U, ev, view, K) ]->
+    [ !Bare(U, K, key), !Bound(U, 'own', key, rec, pin) ]
+
+rule Member_leaf_recovery:
+    let view = <rec, k0, k1, k2, key, pin, by> in
+    [ !Bound(U, kind, ok, '0', opin)[-], !Recovered(U, rec, k0, k1, k2, key, pin, by)[-], In(<ev, s, K, sd>) ]
+  --[ Eq(verify(sd, <'signing', U, K>, key), true), Eq(verify(s, <'member', ev, view>, K), true),
+      NoneOr(opin, by), UsesRec(U, kind, by, key), UsedBound(U, kind, ok, '0', opin),
+      Delegated(U, key, K), Accepted(U, ev), At(U, ev, kind, ok), Binds(U, key, rec, pin), MemberSigned(U, ev, view, K) ]->
+    [ !Bare(U, K, key), !Bound(U, 'own', key, rec, pin) ]
+
+/* Any other event, carrying the delegation: */
+
+rule Carried_leaf_free:
+    let view = <rec, k0, k1, k2, key, pin, by> in
+    [ !Free(U)[-], !Valid(U, rec, k0, k1, k2, key, pin, by)[-], In(<ev, s, K, sd>) ]
+  --[ Eq(verify(sd, <'signing', U, K>, key), true), Eq(verify(s, <'event', ev>, K), true),
+      Delegated(U, key, K), Accepted(U, ev), AtFree(U, ev), SignedBy(U, ev, K) ]->
+    [ ]
+
+rule Carried_leaf_on_line:
+    let view = <rec, k0, k1, k2, key, pin, by> in
+    [ !Bound(U, kind, ok, orec, opin)[-], !OnLine(U, ok, rec, k0, k1, k2, key, pin, by)[-], In(<ev, s, K, sd>) ]
+  --[ Eq(verify(sd, <'signing', U, K>, key), true), Eq(verify(s, <'event', ev>, K), true),
+      UsesLine(U, ok, key), UsedBound(U, kind, ok, orec, opin),
+      Delegated(U, key, K), Accepted(U, ev), At(U, ev, kind, ok), SignedBy(U, ev, K) ]->
+    [ ]
+
+rule Carried_leaf_recovery:
+    let view = <rec, k0, k1, k2, key, pin, by> in
+    [ !Bound(U, kind, ok, '0', opin)[-], !Recovered(U, rec, k0, k1, k2, key, pin, by)[-], In(<ev, s, K, sd>) ]
+  --[ Eq(verify(sd, <'signing', U, K>, key), true), Eq(verify(s, <'event', ev>, K), true),
+      NoneOr(opin, by), UsesRec(U, kind, by, key), UsedBound(U, kind, ok, '0', opin),
+      Delegated(U, key, K), Accepted(U, ev), At(U, ev, kind, ok), SignedBy(U, ev, K) ]->
+    [ ]
+
+/* `succeeds`, apart from whose slot it is asked of: a line a key is on,
+   and a line a recovery made. */
+rule On_line:
+    [ !Valid(U, rec, k0, k1, k2, key, pin, by), In(ok) ]
+  --[ OneOf(ok, k0, k1, k2), LineStep(U, ok, key) ]->
+    [ !OnLine(U, ok, rec, k0, k1, k2, key, pin, by) ]
+
+rule A_recovery:
+    [ !Valid(U, rec, k0, k1, k2, key, pin, by) ]
+  --[ Neq(rec, '0'), RecLine(U, by, key) ]->
+    [ !Recovered(U, rec, k0, k1, k2, key, pin, by) ]
+
+/* What a thief may take. */
+rule RevealLeaf:        [ !Leaf(U, k) ]        --[ RevLeaf(U, pk(k)) ]->    [ Out(k) ]
+rule RevealMaster:      [ !Master(U, k) ]      --[ RevMaster(U) ]->         [ Out(k) ]
+rule RevealSelfSigning: [ !SelfSigning(U, k) ] --[ RevSelfSigning(U) ]->    [ Out(k) ]
+rule RevealSuccession:  [ !Succession(U, k) ]  --[ RevSuccession(U) ]->     [ Out(k) ]
+
+/* `verify_shared`: !Valid(user, recovery, first key, second, third,
+   last key, pin, voucher). A leaf with no pin does not verify. */
+rule Valid_first_zero:
+    [ !MasterPub(U, mpk), In(<ssk, s1, k0, s2>) ]
+  --[ Eq(verify(s1, <'ssk', U, ssk>, mpk), true), Eq(verify(s2, <'leaf', '0', U, k0>, ssk), true), IsValid(U, k0) ]->
+    [ !Valid0(U, '0', k0, 'none', 'ssk') ]
+
+rule Valid_first_recovery:
+    [ !MasterPub(U, mpk), In(<suc, s1, r, k0, s2>) ]
+  --[ Eq(verify(s1, <'succession', U, suc>, mpk), true),
+      Eq(verify(s2, <'leaf', nxt(r), U, k0>, suc), true), Vouch(U, suc, k0), IsValid(U, k0) ]->
+    [ !Valid0(U, nxt(r), k0, suc, suc), !Valid(U, nxt(r), k0, 'none', 'none', k0, suc, suc) ]
+
+rule Valid_link1:
+    [ !Valid0(U, r, k0, pin, by), In(<k1, s>) ]
+  --[ Eq(verify(s, <'link', U, r, '1', k1>, k0), true), Neq(pin, 'none'), Link(U, k0, k1), IsValid(U, k1) ]->
+    [ !Valid1(U, r, k0, k1, pin, by), !Valid(U, r, k0, k1, 'none', k1, pin, by) ]
+
+rule Valid_link1_pin:
+    [ !Valid0(U, r, k0, pin, by), !MasterPub(U, mpk), In(<k1, s, suc, s1>) ]
+  --[ Eq(verify(s, <'pinned_link', U, r, '1', k1, 'pin', suc>, k0), true),
+      Eq(verify(s1, <'succession', U, suc>, mpk), true), Link(U, k0, k1), IsValid(U, k1) ]->
+    [ !Valid1(U, r, k0, k1, suc, by), !Valid(U, r, k0, k1, 'none', k1, suc, by) ]
+
+rule Valid_link2:
+    [ !Valid1(U, r, k0, k1, pin, by), In(<k2, s>) ]
+  --[ Eq(verify(s, <'link', U, r, '2', k2>, k1), true), Link(U, k1, k2), IsValid(U, k2) ]->
+    [ !Valid(U, r, k0, k1, k2, k2, pin, by) ]
+
+restriction equal:   "All x y #i. Eq(x, y)@i ==> x = y"
+restriction differ:  "All x y #i. Neq(x, y)@i ==> not (x = y)"
+restriction once:    "All x #i #j. OnlyOnce(x)@i & OnlyOnce(x)@j ==> #i = #j"
+restriction one_of:  "All x a b c #i. OneOf(x, a, b, c)@i ==> x = a | x = b | x = c"
+restriction none_or: "All x y #i. NoneOr(x, y)@i ==> x = 'none' | x = y"
+
+/* The model runs: a member event of the user's binds their slot to
+   their leaf's key, and an event of theirs is accepted there, with
+   nothing stolen. */
+lemma an_event_of_the_users_is_accepted_where_their_leaf_is_named: exists-trace
+  "Ex U m ev ok view pin K #w1 #b #w #i.
+      WroteMember(U, m, view, pin)@w1 & Binds(U, ok, '0', pin)@b & MemberSigned(U, m, view, K)@b
+    & Wrote(U, ev)@w & At(U, ev, 'own', ok)@i & UsesLine(U, ok, ok)@i
+    & (All X e #a. Accepted(X, e)@a ==> #a = #b | #a = #i)
+    & (All X a c #a. Later(X, a, c)@a ==> c = ok)
+    & not (Ex X y #k. Recovery(X, y)@k) & not (Ex X #k. Kicked(X)@k) & not (Ex X y #k. Named(X, y)@k)
+    & not (Ex X y #k. NamedTruly(X, y)@k)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSelfSigning(X)@k) & not (Ex X #k. RevSuccession(X)@k)"
+
+/* Where each signature came from. */
+lemma a_delegation_is_signed_by_the_leaf [reuse]:
+  "All U key K #i #j. Delegated(U, key, K)@i & HonestKey(U, key)@j
+    ==> (Ex #k. HonestDeleg(U, key, K)@k) | (Ex #k. RevLeaf(U, key)@k)"
+
+lemma an_event_is_signed_with_the_key_delegated [reuse]:
+  "All U ev key K #i #j. SignedBy(U, ev, K)@i & HonestDeleg(U, key, K)@j
+    ==> (Ex #k. Wrote(U, ev)@k) | (Ex #k. RevLeaf(U, key)@k)"
+
+lemma a_member_event_is_signed_with_the_key_delegated [reuse]:
+  "All U ev view key K #i #j. MemberSigned(U, ev, view, K)@i & HonestDeleg(U, key, K)@j
+    ==> (Ex pin #k. WroteMember(U, ev, view, pin)@k & Wrote(U, ev)@k) | (Ex #k. RevLeaf(U, key)@k)"
+
+lemma a_link_is_signed_by_the_key_before [reuse]:
+  "All U a b #i #j. Link(U, a, b)@i & HonestKey(U, a)@j
+    ==> (Ex #k #l. Later(U, a, b)@k & HonestKey(U, b)@l) | (Ex #k. RevLeaf(U, a)@k)"
+
+lemma a_recovery_is_signed_by_the_succession_key [reuse]:
+  "All U suc key #i #j. Vouch(U, suc, key)@i & HonestPin(U, suc)@j
+    ==> (Ex #k. Recovery(U, key)@k & HonestKey(U, key)@k) | (Ex #k. RevSuccession(U)@k)"
+
+lemma a_member_event_the_user_wrote_names_their_pin [reuse]:
+  "All U ev rec k0 k1 k2 key pin by p #i. WroteMember(U, ev, <rec, k0, k1, k2, key, pin, by>, p)@i
+    ==> (Ex #j. HonestPin(U, pin)@j)"
+
+/* Where a slot is bound to a key of the user's leaf by their own member
+   event, the pin it names is theirs. */
+lemma a_slot_bound_to_the_users_key_names_their_pin [reuse]:
+  "All U key rec pin #i #j. Binds(U, key, rec, pin)@i & HonestKey(U, key)@j
+    ==> (Ex #k. HonestPin(U, pin)@k) | (Ex #k. RevLeaf(U, key)@k)"
+
+lemma a_slot_of_their_own_was_bound_by_a_member_event [reuse, heuristic=C]:
+  "All U ok orec opin #i. UsedBound(U, 'own', ok, orec, opin)@i
+    ==> (Ex #j. Binds(U, ok, orec, opin)@j & #j < #i)"
+
+lemma a_bare_event_is_under_the_key_the_slot_delegates [reuse]:
+  "All U K ok #i. BareAt(U, K, ok)@i
+    ==> (Ex #k. Delegated(U, ok, K)@k) | (ok = 'none' & (Ex #k. SskDelegated(U, K)@k))"
+
+/* With nothing stolen, every signature is the user's. */
+lemma a_line_that_verifies_ends_in_a_key_of_the_users [reuse]:
+  "All U key #i. IsValid(U, key)@i
+    ==> (Ex #j. HonestKey(U, key)@j) | (Ex y #k. RevLeaf(U, y)@k)
+      | (Ex #k. RevMaster(U)@k) | (Ex #k. RevSelfSigning(U)@k) | (Ex #k. RevSuccession(U)@k)"
+
+lemma a_delegating_leaf_verified [reuse, heuristic=C]:
+  "All U key K #i. Delegated(U, key, K)@i ==> (Ex #j. IsValid(U, key)@j)"
+
+lemma the_self_signing_keys_delegation_is_the_users [reuse]:
+  "All U K #i. SskDelegated(U, K)@i
+    ==> (Ex #j. HonestSskDeleg(U, K)@j) | (Ex #k. RevMaster(U)@k) | (Ex #k. RevSelfSigning(U)@k)"
+
+lemma an_event_under_the_self_signing_key_is_the_users [reuse,
+    hide_lemma=a_delegation_is_signed_by_the_leaf,
+    hide_lemma=an_event_is_signed_with_the_key_delegated,
+    hide_lemma=a_member_event_is_signed_with_the_key_delegated,
+    hide_lemma=a_link_is_signed_by_the_key_before,
+    hide_lemma=a_recovery_is_signed_by_the_succession_key,
+    hide_lemma=a_member_event_the_user_wrote_names_their_pin,
+    hide_lemma=a_slot_bound_to_the_users_key_names_their_pin,
+    hide_lemma=a_slot_of_their_own_was_bound_by_a_member_event,
+    hide_lemma=a_bare_event_is_under_the_key_the_slot_delegates,
+    hide_lemma=a_line_that_verifies_ends_in_a_key_of_the_users,
+    hide_lemma=a_delegating_leaf_verified,
+    hide_lemma=the_self_signing_keys_delegation_is_the_users]:
+  "All U ev K #i #j. SignedBy(U, ev, K)@i & HonestSskDeleg(U, K)@j
+    ==> (Ex #k. Wrote(U, ev)@k) | (Ex #k. RevSelfSigning(U)@k)"
+
+lemma a_member_event_under_the_self_signing_key_is_the_users [reuse]:
+  "All U ev K #i #j. SskMemberSigned(U, ev, K)@i & HonestSskDeleg(U, K)@j
+    ==> (Ex #k. Wrote(U, ev)@k) | (Ex #k. RevSelfSigning(U)@k)"
+
+/* What the user's devices do with a key. */
+lemma a_later_key_is_the_users [reuse]:
+  "All U a b #i. Later(U, a, b)@i ==> (Ex #j #k. HonestKey(U, a)@j & HonestKey(U, b)@k)"
+
+lemma later_is_one_way [reuse]:
+  "All U a b #i #j. Later(U, a, b)@i & Later(U, b, a)@j ==> F"
+
+lemma a_recoverys_key_does_not_move [reuse]:
+  "All U a b #i #j. Recovery(U, a)@i & Later(U, a, b)@j ==> F"
+
+/* S1, a step at a time (as leaf_succession.spthy). */
+lemma along_a_line_from_a_key_of_the_users [reuse,
+    hide_lemma=a_line_that_verifies_ends_in_a_key_of_the_users,
+    hide_lemma=a_delegating_leaf_verified,
+    hide_lemma=the_self_signing_keys_delegation_is_the_users,
+    hide_lemma=an_event_under_the_self_signing_key_is_the_users,
+    hide_lemma=a_member_event_under_the_self_signing_key_is_the_users,
+    hide_lemma=a_later_key_is_the_users,
+    hide_lemma=later_is_one_way,
+    hide_lemma=a_recoverys_key_does_not_move]:
+  "All U ok key #i #h. LineStep(U, ok, key)@i & HonestKey(U, ok)@h
+    ==> (key = ok)
+      | (Ex #j #l. HonestKey(U, key)@j & Later(U, ok, key)@l)
+      | (Ex #k. RevLeaf(U, ok)@k)
+      | (Ex y #k #l. RevLeaf(U, y)@k & Later(U, ok, y)@l)"
+
+lemma a_recoverys_line_is_the_users [reuse]:
+  "All U by key #i #j. RecLine(U, by, key)@i & HonestPin(U, by)@j
+    ==> (Ex #k. HonestKey(U, key)@k & Recovery(U, key)@k)
+      | (Ex y #k #l. RevLeaf(U, y)@k & Recovery(U, y)@l)
+      | (Ex #k. RevSuccession(U)@k)"
+
+lemma a_line_followed_was_judged [reuse, heuristic=C]:
+  "All U ok key #i. UsesLine(U, ok, key)@i ==> (Ex #j. LineStep(U, ok, key)@j)"
+
+lemma a_recovery_followed_was_judged [reuse, heuristic=C]:
+  "All U kind by key #i. UsesRec(U, kind, by, key)@i ==> (Ex #j. RecLine(U, by, key)@j)"
+
+/*
+ * E1, E3. Where a member's slot names a key of their leaf (by their own
+ * member event), an event accepted as theirs is one their devices
+ * wrote: unless a thief holds that key, a later key of the leaf's, a
+ * key a recovery made, or the succession key. A key the leaf moved on
+ * from signs nothing there, nor does the self-signing key, nor the
+ * master key.
+ */
+lemma an_event_where_a_leaf_is_named_is_the_users [reuse]:
+  "All U ev ok #i #h. At(U, ev, 'own', ok)@i & HonestKey(U, ok)@h
+    ==> (Ex #w. Wrote(U, ev)@w)
+      | (Ex #k. RevLeaf(U, ok)@k)
+      | (Ex y #k #l. RevLeaf(U, y)@k & Later(U, ok, y)@l)
+      | (Ex y #k #l. RevLeaf(U, y)@k & Recovery(U, y)@l)
+      | (Ex #k. RevSuccession(U)@k)"
+
+/* The same where an invite names the key, if what it says of the pin
+   is true: along the line. */
+lemma an_event_along_the_line_an_invite_names_is_the_users [hide_lemma=a_line_that_verifies_ends_in_a_key_of_the_users,
+    hide_lemma=a_delegating_leaf_verified,
+    hide_lemma=the_self_signing_keys_delegation_is_the_users,
+    hide_lemma=an_event_under_the_self_signing_key_is_the_users,
+    hide_lemma=a_member_event_under_the_self_signing_key_is_the_users,
+    hide_lemma=a_later_key_is_the_users,
+    hide_lemma=later_is_one_way,
+    hide_lemma=a_recoverys_key_does_not_move,
+    hide_lemma=an_event_where_a_leaf_is_named_is_the_users]:
+  "All U ev ok key #i #h. At(U, ev, 'named', ok)@i & UsesLine(U, ok, key)@i & HonestKey(U, ok)@h
+    ==> (Ex #w. Wrote(U, ev)@w)
+      | (Ex #k. RevLeaf(U, ok)@k)
+      | (Ex y #k #l. RevLeaf(U, y)@k & Later(U, ok, y)@l)"
+
+/* The table: can a thief with only this have an event of its own
+   accepted as the user's, where their slot names a key of their leaf
+   (first row), and where it names none (second)? */
+lemma with_the_self_signing_key_a_thiefs_event_is_the_users_where_a_leaf_is_named: exists-trace
+  "Ex U ev ok #i #h. At(U, ev, 'own', ok)@i & HonestKey(U, ok)@h & not (Ex #w. Wrote(U, ev)@w)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_the_master_key_a_thiefs_event_is_the_users_where_a_leaf_is_named: exists-trace
+  "Ex U ev ok #i #h. At(U, ev, 'own', ok)@i & HonestKey(U, ok)@h & not (Ex #w. Wrote(U, ev)@w)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevSelfSigning(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_a_key_the_leaf_moved_on_from_a_thiefs_event_is_the_users_after_the_move: exists-trace
+  "Ex U ev ok y #i #c #l. At(U, ev, 'own', ok)@i & RevLeaf(U, y)@c & Later(U, y, ok)@l
+    & not (Ex #w. Wrote(U, ev)@w)
+    & (All X z #k. RevLeaf(X, z)@k ==> #k = #c)
+    & not (Ex X #k. RevMaster(X)@k) & not (Ex X #k. RevSelfSigning(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_the_succession_key_a_thiefs_event_is_the_users_where_a_leaf_is_named [hide_lemma=a_delegation_is_signed_by_the_leaf,
+    hide_lemma=an_event_is_signed_with_the_key_delegated,
+    hide_lemma=a_member_event_is_signed_with_the_key_delegated,
+    hide_lemma=a_link_is_signed_by_the_key_before,
+    hide_lemma=a_recovery_is_signed_by_the_succession_key,
+    hide_lemma=a_member_event_the_user_wrote_names_their_pin,
+    hide_lemma=a_slot_bound_to_the_users_key_names_their_pin,
+    hide_lemma=a_slot_of_their_own_was_bound_by_a_member_event,
+    hide_lemma=a_bare_event_is_under_the_key_the_slot_delegates,
+    hide_lemma=a_line_that_verifies_ends_in_a_key_of_the_users,
+    hide_lemma=a_delegating_leaf_verified,
+    hide_lemma=the_self_signing_keys_delegation_is_the_users,
+    hide_lemma=an_event_under_the_self_signing_key_is_the_users,
+    hide_lemma=a_member_event_under_the_self_signing_key_is_the_users,
+    hide_lemma=a_later_key_is_the_users,
+    hide_lemma=later_is_one_way,
+    hide_lemma=a_recoverys_key_does_not_move,
+    hide_lemma=along_a_line_from_a_key_of_the_users,
+    hide_lemma=a_recoverys_line_is_the_users,
+    hide_lemma=a_line_followed_was_judged,
+    hide_lemma=a_recovery_followed_was_judged,
+    hide_lemma=an_event_where_a_leaf_is_named_is_the_users]: exists-trace
+  "Ex U m ev ok by key view pin K #w1 #b #i.
+      WroteMember(U, m, view, pin)@w1 & Binds(U, ok, '0', pin)@b & MemberSigned(U, m, view, K)@b
+    & At(U, ev, 'own', ok)@i & UsesRec(U, 'own', by, key)@i & not (Ex #w. Wrote(U, ev)@w)
+    & (All X e #a. Accepted(X, e)@a ==> #a = #b | #a = #i)
+    & not (Ex X a c #k. LineStep(X, a, c)@k)
+    & (All X a c #k. Later(X, a, c)@k ==> c = ok)
+    & not (Ex X y #k. Recovery(X, y)@k) & not (Ex X #k. Kicked(X)@k) & not (Ex X y #k. Named(X, y)@k)
+    & not (Ex X y #k. NamedTruly(X, y)@k)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSelfSigning(X)@k)"
+
+lemma with_the_self_signing_key_a_thiefs_event_is_the_users_where_no_leaf_is_named: exists-trace
+  "Ex U ev #i. AtFree(U, ev)@i & not (Ex #w. Wrote(U, ev)@w)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_the_master_key_a_thiefs_event_is_the_users_where_no_leaf_is_named: exists-trace
+  "Ex U ev #i. AtFree(U, ev)@i & not (Ex #w. Wrote(U, ev)@w)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevSelfSigning(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+/* Where an invite names the leaf but need not say true (one that names
+   it with no pin lets a recovery under any succession key follow, so
+   to the master key it is a place that names none): the self-signing
+   key still signs nothing there. */
+lemma with_the_self_signing_key_a_thiefs_event_is_the_users_where_an_invite_names_the_leaf [hide_lemma=a_line_that_verifies_ends_in_a_key_of_the_users,
+    hide_lemma=a_delegating_leaf_verified,
+    hide_lemma=the_self_signing_keys_delegation_is_the_users,
+    hide_lemma=an_event_under_the_self_signing_key_is_the_users,
+    hide_lemma=a_member_event_under_the_self_signing_key_is_the_users,
+    hide_lemma=a_later_key_is_the_users,
+    hide_lemma=later_is_one_way,
+    hide_lemma=a_recoverys_key_does_not_move,
+    hide_lemma=an_event_where_a_leaf_is_named_is_the_users]: exists-trace
+  "Ex U ev ok #i #h. At(U, ev, 'named', ok)@i & HonestKey(U, ok)@h & not (Ex #w. Wrote(U, ev)@w)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSuccession(X)@k)"
+
+lemma with_nothing_a_thiefs_event_is_the_users: exists-trace
+  "Ex U ev #i. Accepted(U, ev)@i & not (Ex #w. Wrote(U, ev)@w)
+    & not (Ex X y #k. RevLeaf(X, y)@k) & not (Ex X #k. RevMaster(X)@k)
+    & not (Ex X #k. RevSelfSigning(X)@k) & not (Ex X #k. RevSuccession(X)@k)"
+
+end
