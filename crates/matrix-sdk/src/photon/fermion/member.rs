@@ -466,9 +466,9 @@ impl Photon {
         // keep us off the very epoch that moves it (when a kick and a
         // re-invite cross, say). Whoever is removed wrongly this way is
         // added back by the next reconcile.
-        // And what their member events said there of each user's leaf: a
-        // leaf new to the group must follow from it.
-        let (seen, said) = self
+        // And the leaf their member events name there for each user: a
+        // leaf new to the group must follow it.
+        let (seen, named) = self
             .with_dag(room_id, |dag| {
                 let state = dag.state_at(&pdu.prev_state_events)?;
                 Ok((
@@ -480,7 +480,7 @@ impl Photon {
                             ruma::events::room::member::MembershipState::Invite,
                         ],
                     )?,
-                    identity::leaves_said_in(dag, &state)?,
+                    identity::named_leaves_in(dag, &state)?,
                 ))
             })
             .await?
@@ -639,7 +639,7 @@ impl Photon {
                             usurps,
                             strays: was.is_none()
                                 && staged.update_path_leaf_node().is_some_and(|leaf| {
-                                    !wanted.follows_said(&said, leaf.credential())
+                                    !wanted.follows_named_leaf(&named, leaf.credential())
                                 }),
                             uninspected,
                             signer: signer.clone(),
@@ -663,7 +663,7 @@ impl Photon {
                                     AddFacts {
                                         device: device_of(leaf.credential()),
                                         wanted: wanted.accepts(leaf.credential(), key)
-                                            && wanted.follows_said(&said, leaf.credential()),
+                                            && wanted.follows_named_leaf(&named, leaf.credential()),
                                     }
                                 })
                                 .collect(),
@@ -846,8 +846,8 @@ pub(crate) struct LeafFacts {
 }
 
 /// A leaf a commit adds: the device its credential names, and whether it
-/// is bound to a device the room wants and follows from what that user's
-/// member event said.
+/// is bound to a device the room wants and follows the leaf that user's
+/// member events name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct AddFacts {
     pub(crate) device: Option<LeafDevice>,

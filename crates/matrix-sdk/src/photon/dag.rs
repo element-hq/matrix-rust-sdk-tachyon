@@ -726,7 +726,7 @@ impl RoomDag {
         if !identity::is_member_key(&pdu.sender) {
             return Ok(!self.strict);
         }
-        let said = match before.get(&("m.room.member".to_owned(), pdu.sender.to_string())) {
+        let standing = match before.get(&("m.room.member".to_owned(), pdu.sender.to_string())) {
             Some(id) => self.get(id)?.map(|member| member.content.get()),
             None => None,
         };
@@ -734,8 +734,8 @@ impl RoomDag {
         // event's own content if it is the sender's member event; the one
         // the event carries (for when the sender's member event does not
         // yet delegate the key they sign with); else the one in the
-        // sender's member event in `before` (`said`). A delegation taken
-        // from the event must be one that `said` may be followed by
+        // sender's member event in `before` (`standing`). A delegation taken
+        // from the event must be one that `standing` may be followed by
         // (`identity::follows`), so a key the sender has moved on from
         // signs nothing after the move. All of this is judged in the state
         // before the event, not the current state.
@@ -754,11 +754,12 @@ impl RoomDag {
         {
             return Ok(false);
         }
-        Ok(match (&carried, said) {
-            (Some(carried), said) => {
-                signed(pdu, carried) && said.is_none_or(|said| identity::follows(said, carried))
+        Ok(match (&carried, standing) {
+            (Some(carried), standing) => {
+                signed(pdu, carried)
+                    && standing.is_none_or(|standing| identity::follows(standing, carried))
             }
-            (None, Some(said)) => signed(pdu, said),
+            (None, Some(standing)) => signed(pdu, standing),
             (None, None) => false,
         })
     }
@@ -1757,7 +1758,7 @@ mod tests {
     /// state the commit cites.
     #[cfg(feature = "experimental-fermion")]
     #[test]
-    fn a_new_leaf_follows_what_the_member_event_said() {
+    fn a_new_leaf_follows_the_named_leaf() {
         use std::collections::BTreeMap;
 
         use openmls::prelude::{BasicCredential, Credential};
@@ -1770,19 +1771,19 @@ mod tests {
         let master = vodozemac::Ed25519SecretKey::from_slice(&[2; 32]).public_key();
         let wanted =
             Wanted { masters: Some([(user.clone(), master)].into()), ..Default::default() };
-        let said = |leaves: &[String]| BTreeMap::from([(user.clone(), leaves.to_vec())]);
+        let named = |leaves: &[String]| BTreeMap::from([(user.clone(), leaves.to_vec())]);
 
-        assert!(wanted.follows_said(&said(&[leaf(1)]), &credential(&leaf(1))));
-        assert!(wanted.follows_said(&said(&[leaf(0)]), &credential(&leaf(1))));
+        assert!(wanted.follows_named_leaf(&named(&[leaf(1)]), &credential(&leaf(1))));
+        assert!(wanted.follows_named_leaf(&named(&[leaf(0)]), &credential(&leaf(1))));
         assert!(
-            !wanted.follows_said(&said(&[leaf(1)]), &credential(&leaf(0))),
+            !wanted.follows_named_leaf(&named(&[leaf(1)]), &credential(&leaf(0))),
             "the leaf they left"
         );
-        // Nothing said, or only by another user's leaf (which says nothing).
-        assert!(wanted.follows_said(&BTreeMap::new(), &credential(&leaf(0))));
+        // No leaf named, or only by another user's leaf (which says nothing).
+        assert!(wanted.follows_named_leaf(&BTreeMap::new(), &credential(&leaf(0))));
         let stranger = leaf_signer(3, 1).1.delegation().leaf.clone().unwrap();
-        assert!(wanted.follows_said(&said(&[stranger.clone()]), &credential(&leaf(0))));
-        assert!(!wanted.follows_said(&said(&[stranger, leaf(1)]), &credential(&leaf(0))));
+        assert!(wanted.follows_named_leaf(&named(&[stranger.clone()]), &credential(&leaf(0))));
+        assert!(!wanted.follows_named_leaf(&named(&[stranger, leaf(1)]), &credential(&leaf(0))));
     }
 
     fn ts(n: u64) -> MilliSecondsSinceUnixEpoch {

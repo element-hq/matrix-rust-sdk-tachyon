@@ -10,6 +10,7 @@ use std::{
 
 use matrix_sdk::{
     Client, RoomState,
+    room::power_levels::RoomPowerLevelChanges,
     photon::{fermion::arbiter::COMMIT_TYPE, identity::is_member_key},
     ruma::{OwnedRoomId, events::room::message::RoomMessageEventContent, int, user_id},
     test_utils::mocks::{MatrixMockServer, encryption::PendingToDeviceMessages},
@@ -17,7 +18,7 @@ use matrix_sdk::{
 use matrix_sdk_test::async_test;
 use wiremock::{Mock, Request, ResponseTemplate, matchers::path_regex};
 
-use crate::fermion::{device, group, relay};
+use crate::fermion::{device, group, hold, relay, release};
 
 type Queue = Arc<Mutex<PendingToDeviceMessages>>;
 
@@ -657,4 +658,176 @@ async fn test_a_sequenced_room_works_beside_hadrons() {
         assert_eq!(seen, ["a", "b"]);
     }
     assert_eq!(alice.photon().refusals_for_testing(), 0);
+}
+
+/// A homeserver gives bob another identity and a device signed by it.
+/// Alice, who requires cross-signed devices, should take the room's word
+/// for who bob is (his member key), not the server's: bob's leaf stays and
+/// the new device is no device of his.
+///
+/// Fails: where each device has a leaf, alice takes a device for bob's by
+/// the identity the server serves. She removes bob's own device, and the
+/// new one is wanted (`docs/hadron/KNOWN_ISSUES.md`).
+#[async_test]
+#[ignore = "fails: a served identity unseats a member's devices, see docs/hadron/KNOWN_ISSUES.md"]
+async fn test_a_device_under_an_identity_the_server_swapped_in_gets_no_leaf() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id) = joined(&server, &queue).await;
+    alice.photon().set_require_cross_signed_devices(true);
+    let before = group(&alice, &room_id).await;
+
+    let ghost = server.set_up_new_device_for_encryption(&bob, "GH0ST".into(), vec![&alice]).await;
+    ghost.photon().set_commit_delay_ms(0);
+    ghost.encryption().bootstrap_cross_signing(None).await.unwrap();
+    assert_ne!(ghost.photon().member_id().await.unwrap(), bob.photon().member_id().await.unwrap());
+    alice.encryption().request_user_identity(bob.user_id().unwrap()).await.unwrap();
+
+    alice.get_room(&room_id).unwrap().send(RoomMessageEventContent::text_plain("x")).await.unwrap();
+    alice.photon().reconcile_now_for_testing(&room_id).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob, &ghost]).await;
+    assert_eq!(group(&alice, &room_id).await.1, before.1);
+    assert!(!ghost.photon().holds_room_for_testing(&room_id).await);
+}
+
+/// Who `client`'s copy of the room says is joined, among `all`.
+async fn joined_in(client: &Client, room_id: &OwnedRoomId, all: &[&Client]) -> Vec<usize> {
+    let mut ids = Vec::new();
+    for other in all {
+        ids.push(other.photon().member_id().await.unwrap());
+    }
+    client
+        .photon()
+        .with_dag_for_testing(room_id, |dag| {
+            let mut dag = dag.clone();
+            let state = dag.current_state().unwrap();
+            let joined = |id: &matrix_sdk::ruma::OwnedUserId| {
+                state.get(&("m.room.member".to_owned(), id.to_string())).is_some_and(|event| {
+                    let pdu = dag.get(event).unwrap().unwrap();
+                    let content: serde_json::Value =
+                        serde_json::from_str(pdu.wire.content.get()).unwrap();
+                    content["membership"] == "join"
+                })
+            };
+            (0..ids.len()).filter(|&i| joined(&ids[i])).collect()
+        })
+        .await
+}
+
+/// The MLS group follows the room, whatever the order things happen in
+/// (`docs/hadron/INVARIANTS.md` M1). Three users invite, join, leave and
+/// kick at random while traffic reaches a random few of them; then
+/// everything is delivered. Every client the room says is joined then
+/// holds the same group, its leaves are the devices of exactly the users
+/// its copy of the room says are joined, it reads what is sent next, and
+/// nobody else does.
+///
+/// `HADRON_SYNC_SEEDS=a..b` picks the schedules (default 0..4).
+#[async_test]
+async fn test_the_group_follows_the_room_under_any_schedule() {
+    let seeds = std::env::var("HADRON_SYNC_SEEDS").unwrap_or_else(|_| "0..4".into());
+    let (from, to) = seeds.split_once("..").unwrap();
+    for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
+        let server = MatrixMockServer::new().await;
+        let queue: Queue = Default::default();
+        let (alice, bob, room_id) = joined(&server, &queue).await;
+        let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+        set_up(&carl).await;
+        let all = [&alice, &bob, &carl];
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n) as usize
+        };
+        let mut log = Vec::new();
+        let mut held: [Option<Vec<_>>; 3] = [None, None, None];
+        for step in 0..16 {
+            let (who, whom) = (next(3), 1 + next(2));
+            let op = next(12);
+            let room = all[who].get_room(&room_id);
+            let target = all[whom].user_id().unwrap();
+            let done = match (op, room) {
+                (0 | 1, Some(room)) => room.invite_user_by_id(target).await.is_ok(),
+                (2..=4, Some(room)) if who != 0 => room.join().await.is_ok(),
+                (5, Some(room)) if who != 0 => room.leave().await.is_ok(),
+                (6, Some(room)) if who != whom => room.kick_user(target, None).await.is_ok(),
+                (7, Some(room)) => room
+                    .send(RoomMessageEventContent::text_plain(format!("m{step}")))
+                    .await
+                    .is_ok(),
+                // The right to invite is taken from, or given back to, whoever
+                // is no admin; and the target is made one, or unmade.
+                (8, Some(room)) => {
+                    let invite = Some(100 * next(2) as i64);
+                    let changes = RoomPowerLevelChanges { invite, ..Default::default() };
+                    room.apply_power_level_changes(changes).await.is_ok()
+                }
+                (9, Some(room)) => {
+                    let level = int!(50) * (next(3) as i32).into();
+                    room.update_power_levels(vec![(target, level)]).await.is_ok()
+                }
+                // Traffic to someone is held back, and let through later,
+                // after whatever was sent meanwhile.
+                (10 | 11, _) => {
+                    match held[whom].take() {
+                        Some(old) => {
+                            relay(&server, &queue, all[whom]).await;
+                            release(&queue, all[whom], old);
+                        }
+                        None => held[whom] = Some(hold(&queue, all[whom])),
+                    }
+                    true
+                }
+                _ => false,
+            };
+            log.push(format!("{step}: {who} op {op} on {whom}: {done}"));
+            // Traffic reaches a random few.
+            for client in all {
+                if next(3) == 0 {
+                    relay(&server, &queue, client).await;
+                }
+            }
+        }
+        for (i, old) in held.into_iter().enumerate() {
+            if let Some(old) = old {
+                relay(&server, &queue, all[i]).await;
+                release(&queue, all[i], old);
+            }
+        }
+        // Everything is delivered, and whoever has to commits.
+        for _ in 0..4 {
+            settle(&server, &queue, &all).await;
+            for client in all {
+                if in_group(client, &room_id).await {
+                    drop(client.photon().reconcile_now_for_testing(&room_id).await);
+                }
+            }
+            // Heads announcements, which a client otherwise makes on a
+            // timer: whoever is behind learns of it.
+            for client in all {
+                drop(client.photon().resync().await);
+            }
+        }
+        settle(&server, &queue, &all).await;
+
+        let truth = joined_in(&alice, &room_id, &all).await;
+        let context = format!("seed {seed}, alice's room has {truth:?} joined, after {log:#?}");
+        let mut leaves: Vec<_> = truth.iter().map(|&i| device(all[i])).collect();
+        leaves.sort();
+        let epoch = group(&alice, &room_id).await.0;
+        println!("SCHEDULE seed {seed}: joined {truth:?}, epoch {epoch}");
+        for &i in &truth {
+            assert_eq!(joined_in(all[i], &room_id, &all).await, truth, "{i}: {context}");
+            assert_eq!(group(all[i], &room_id).await, (epoch, leaves.clone()), "{i}: {context}");
+        }
+        alice.get_room(&room_id).unwrap().send(RoomMessageEventContent::text_plain("after")).await.unwrap();
+        settle(&server, &queue, &all).await;
+        for (i, client) in all.iter().enumerate() {
+            let reads = client.photon().holds_room_for_testing(&room_id).await
+                && bodies(client, &room_id).await.contains(&"after".to_owned());
+            assert_eq!(reads, truth.contains(&i), "{i} reads: {context}");
+        }
+    }
 }

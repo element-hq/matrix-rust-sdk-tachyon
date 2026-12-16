@@ -1238,6 +1238,9 @@ pub(crate) struct State {
     /// Our succession key as secret storage holds it, while it is
     /// unlocked ([`Photon::unlock_succession_key`]). Never stored.
     pub(crate) succession: std::sync::Mutex<Option<String>>,
+    /// The first key of our leaf's line as secret storage names it
+    /// ([`Photon::LEAF_SECRET`]), while the succession key is unlocked.
+    pub(crate) line: std::sync::Mutex<Option<String>>,
     /// Held while a device takes a slot in its user's leaf
     /// (`Photon::ensure_slot`).
     slot_taking: Mutex<()>,
@@ -1325,6 +1328,7 @@ impl Default for State {
             slot_taking: Default::default(),
             usurper: Default::default(),
             succession: Default::default(),
+            line: Default::default(),
             inbox_refreshing: Default::default(),
             #[cfg(feature = "experimental-axion")]
             mailboxes: Default::default(),
@@ -1913,40 +1917,44 @@ impl Wanted {
         let user = device_of(credential)?.0;
         let master = masters.get(&user)?;
         let bound = verify_shared(credential, signature_key, master)?;
-        let named = self.invited.get(&user).and_then(|identity| self.named(master, identity));
+        let named = self.invited.get(&user).and_then(|identity| self.verified(master, identity));
         named.is_none_or(|named| succeeds(&named, credential)).then_some(bound)
     }
 
     /// A leaf identity as a credential, if it is the user's at all. One
     /// that is not says nothing (whoever named it was wrong, and is no
     /// worse than silent).
-    fn named(&self, master: &vodozemac::Ed25519PublicKey, identity: &[u8]) -> Option<Credential> {
+    fn verified(
+        &self,
+        master: &vodozemac::Ed25519PublicKey,
+        identity: &[u8],
+    ) -> Option<Credential> {
         let key = serde_json::from_slice::<Identity>(identity).ok()?.key;
         let named: Credential = BasicCredential::new(identity.to_vec()).into();
         verify_shared(&named, key.as_bytes(), master).map(|_| named)
     }
 
-    /// Whether a leaf new to the group may follow from what the room's
-    /// member events said of its user where the commit sits (`said`: an
-    /// invite's named leaf, their own event's): from one of them, if any
-    /// is theirs. Judged there and not on our state now, so that every
+    /// Whether a leaf new to the group follows a leaf the room's member
+    /// events name for its user where the commit sits (`named`: the leaf
+    /// an invite names, the leaf their own event delegates by): one of
+    /// them, if any is theirs. Judged there and not on our state now, so that every
     /// member judges it alike.
-    pub(crate) fn follows_said(
+    pub(crate) fn follows_named_leaf(
         &self,
-        said: &BTreeMap<OwnedUserId, Vec<String>>,
+        named: &BTreeMap<OwnedUserId, Vec<String>>,
         credential: &Credential,
     ) -> bool {
         let (Some(masters), Some((user, _))) = (&self.masters, device_of(credential)) else {
             return true;
         };
         let Some(master) = masters.get(&user) else { return true };
-        let mut named = said
+        let mut verified = named
             .get(&user)
             .into_iter()
             .flatten()
-            .filter_map(|identity| self.named(master, identity.as_bytes()))
+            .filter_map(|identity| self.verified(master, identity.as_bytes()))
             .peekable();
-        named.peek().is_none() || named.any(|named| succeeds(&named, credential))
+        verified.peek().is_none() || verified.any(|leaf| succeeds(&leaf, credential))
     }
 
     /// The leaf that stands for `device` in `devices`.

@@ -716,12 +716,12 @@ impl Photon {
         let mut wanted = Wanted { masters: shared.then(BTreeMap::new), ..Default::default() };
         for user in users.iter().filter(|user| shared && !joined.contains(*user)) {
             let member = self.member_in(room_id, user).await?;
-            let said = self
-                .with_dag(room_id, |dag| crate::photon::identity::leaf_said(dag, &member))
+            let named = self
+                .with_dag(room_id, |dag| crate::photon::identity::named_leaf(dag, &member))
                 .await?
                 .flatten();
-            if let Some(said) = said {
-                wanted.invited.insert(user.clone(), said.into_bytes());
+            if let Some(named) = named {
+                wanted.invited.insert(user.clone(), named.into_bytes());
             }
         }
         for user in &users {

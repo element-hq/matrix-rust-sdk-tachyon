@@ -390,7 +390,8 @@ impl Photon {
         let signer = self
             .with_loaded(|mls| rmp_serde::to_vec(&(&mls.signer, &mls.identity)).map_err(mls_err))
             .await?;
-        let body = LeafBody::Key { key: Base64::new(Vec::new()), signer: Some(Base64::new(signer)) };
+        let body =
+            LeafBody::Key { key: Base64::new(Vec::new()), signer: Some(Base64::new(signer)) };
         self.tell_devices(room_id, body).await
     }
 
@@ -587,11 +588,13 @@ impl Photon {
         let mut known: Option<String> = None;
         let leaf = (user.to_owned(), OwnedDeviceId::from(super::SHARED));
         for room in self.client.rooms().into_iter().filter(|r| r.is_photon()) {
-            let said = self
+            let named = self
                 .with_dag(room.room_id(), |dag| {
-                    // Only what they said themselves, not what another
+                    // Only the leaf they named themselves, not what another
                     // invite says of them.
-                    Ok(dag.delegated(member)?.and(crate::photon::identity::leaf_said(dag, member)?))
+                    Ok(dag
+                        .delegated(member)?
+                        .and(crate::photon::identity::named_leaf(dag, member)?))
                 })
                 .await?
                 .flatten();
@@ -607,9 +610,9 @@ impl Photon {
                 })
                 .await?
                 .flatten();
-            for said in said.into_iter().chain(held) {
-                if known.as_ref().is_none_or(|known| super::leaf_follows(known, &said)) {
-                    known = Some(said);
+            for named in named.into_iter().chain(held) {
+                if known.as_ref().is_none_or(|known| super::leaf_follows(known, &named)) {
+                    known = Some(named);
                 }
             }
         }
@@ -707,7 +710,8 @@ impl Photon {
         // Held until it is stored: our leaves are pinned to it already, and
         // a key nobody has is the account lost at the next recovery.
         if let Ok(secret) = &secret {
-            self.unlock_succession_key(secret);
+            let line = self.with_loaded(|mls| Ok(mls.line_key())).await.ok().flatten();
+            self.unlock_succession_key(secret, line.as_deref());
         }
         self.say_device_group(store).await;
         let stored = match secret {
@@ -770,7 +774,7 @@ impl Photon {
             return;
         }
         info!("hadron: no device of ours answered; replacing our leaf");
-        self.unlock_succession_key(&entering.secret);
+        self.unlock_succession_key(&entering.secret, Some(&entering.line));
         let storage = self.client.encryption().secret_storage();
         match self.restore_rooms().await {
             Ok(_) => match storage.open_secret_store(&entering.storage_key).await {
@@ -908,7 +912,9 @@ impl Photon {
             || super::verify_shared(&theirs, &leaf_key, &master).is_none()
             || !verifies_raw(&leaf_key, &word, signature.as_bytes())
         {
-            return Ok(Ingested::Dropped("not by a leaf of our line that our succession key is pinned on".into()));
+            return Ok(Ingested::Dropped(
+                "not by a leaf of our line that our succession key is pinned on".into(),
+            ));
         }
         // Take the request, so that we act on it once: if the timer
         // (`enter_step`) took it first, we have stopped asking.
@@ -962,7 +968,9 @@ impl Photon {
                 // (With no line named, nobody's answer could be told from
                 // a thief's: there is nobody to ask.)
                 let line = store.get_secret(Self::LEAF_SECRET).await.ok().flatten();
-                if let (Some(group), Some(line), false, true) = (group, line, keep, wait > 0) {
+                if let (Some(group), Some(line), false, true) =
+                    (group, line.clone(), keep, wait > 0)
+                {
                     *self.state().fermion.entering.lock().unwrap() = Some(Entering {
                         secret,
                         storage_key: store.secret_storage_key(),
@@ -981,7 +989,7 @@ impl Photon {
                     });
                     return;
                 }
-                self.unlock_succession_key(&secret);
+                self.unlock_succession_key(&secret, line.as_deref());
                 match self.restore_rooms().await {
                     Ok(_) => self.say_device_group(store).await,
                     Err(error) => {
@@ -1042,7 +1050,13 @@ impl Photon {
     /// [`Self::SUCCESSION_SECRET`]) so this device can replace a leaf of
     /// ours it was not given the key of. In memory only: call
     /// [`Self::lock_succession_key`] when the rooms have been taken up.
-    pub fn unlock_succession_key(&self, secret: &str) {
+    ///
+    /// `line` is the first key of our leaf's line as secret storage names
+    /// it ([`Self::LEAF_SECRET`]). The key of our saved rooms is taken only
+    /// from a leaf of that line; with none named, only from the succession
+    /// key itself (`docs/hadron/INVARIANTS.md` R6).
+    pub fn unlock_succession_key(&self, secret: &str, line: Option<&str>) {
+        *self.state().fermion.line.lock().unwrap() = line.map(ToOwned::to_owned);
         *self.state().fermion.succession.lock().unwrap() = Some(secret.to_owned());
         // It also unwraps the key of our saved rooms: look for them again.
         self.restore_rooms_again();
@@ -1051,6 +1065,7 @@ impl Photon {
     /// Forget the succession key.
     pub fn lock_succession_key(&self) {
         *self.state().fermion.succession.lock().unwrap() = None;
+        *self.state().fermion.line.lock().unwrap() = None;
     }
 
     /// If `room_id` is our device group: notice a device gone from it
@@ -1410,6 +1425,12 @@ impl Photon {
             }
         }
         found.map(|(.., room_id)| room_id)
+    }
+
+    /// Test access: the first key of our leaf's line.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn line_for_testing(&self) -> Option<String> {
+        self.with_loaded(|mls| Ok(mls.line_key())).await.ok().flatten()
     }
 
     /// Test access: [`Self::device_group`].
