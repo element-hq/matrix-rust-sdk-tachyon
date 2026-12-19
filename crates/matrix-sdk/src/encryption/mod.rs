@@ -1332,6 +1332,14 @@ impl Encryption {
         })
     }
 
+    /// maser: send what the crypto machine has queued now, not at the next
+    /// e2ee sync. An in-room verification's replies are queued while the
+    /// room sync is processed, and nothing else sends them until the e2ee
+    /// sync's long poll comes back.
+    pub async fn send_queued_requests(&self) -> Result<()> {
+        self.client.send_outgoing_requests().await
+    }
+
     /// Get a `VerificationRequest` object for the given user with the given
     /// flow id.
     pub async fn get_verification_request(
