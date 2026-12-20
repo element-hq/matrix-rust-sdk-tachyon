@@ -1954,6 +1954,12 @@ impl Photon {
     // the same key that a device got witnessed while it was still logged
     // in; witness the link again at resync if that bites.
     pub(crate) async fn witnessed(&self, identity: Vec<u8>) -> Vec<u8> {
+        // A portable transport has no homeserver to witness anything
+        // (`docs/hadron/TRANSPORTS.md`).
+        #[cfg(feature = "experimental-portable")]
+        if self.is_portable() {
+            return identity;
+        }
         let Ok(mut parsed) = serde_json::from_slice::<super::Identity>(&identity) else {
             return identity;
         };

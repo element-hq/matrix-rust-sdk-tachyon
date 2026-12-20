@@ -208,6 +208,22 @@ pub enum SyncBody {
         /// The way into its group.
         group: GroupTicket,
     },
+    /// "This device can be reached directly at this address"
+    /// (`portable::direct`). To the members of a room and to the sender's
+    /// own devices.
+    Direct {
+        /// The sender's iroh endpoint address, as JSON.
+        addr: String,
+        /// The sending device's key's signature over the address
+        /// (`portable::route::direct_statement`): the message itself is
+        /// signed by a key all the user's devices hold, which says nothing
+        /// of which of them sent it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+        /// Set on the answer, so it isn't answered again.
+        #[serde(default)]
+        reply: bool,
+    },
 }
 
 impl SyncBody {
@@ -230,6 +246,7 @@ impl SyncBody {
             Self::Returned { .. } => "returned",
             Self::Enter { .. } => "enter",
             Self::Entered { .. } => "entered",
+            Self::Direct { .. } => "direct",
         }
     }
 }

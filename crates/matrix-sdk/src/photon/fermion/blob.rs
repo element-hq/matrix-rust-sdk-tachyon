@@ -71,7 +71,13 @@ impl Photon {
     // pile up.
     pub(crate) async fn pack(&self, bytes: &[u8]) -> Result<Blob> {
         let deflated = deflate(bytes).map_err(crate::Error::from)?;
-        if deflated.len() <= self.state().fermion.inline_limit.0.load(Ordering::Relaxed) {
+        // A portable transport has no media repository: always inline.
+        #[cfg(feature = "experimental-portable")]
+        let inline = self.is_portable();
+        #[cfg(not(feature = "experimental-portable"))]
+        let inline = false;
+        if inline || deflated.len() <= self.state().fermion.inline_limit.0.load(Ordering::Relaxed)
+        {
             return Ok(Blob::Deflated(Base64::new(deflated)));
         }
         // Encrypted here, so it can be kept as nobody where the server

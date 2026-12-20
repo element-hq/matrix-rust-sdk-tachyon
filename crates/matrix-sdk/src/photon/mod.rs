@@ -31,6 +31,8 @@ pub mod identity;
 pub mod inject;
 pub mod lifecycle;
 pub mod neutrino;
+#[cfg(feature = "experimental-portable")]
+pub mod portable;
 pub mod repair;
 mod store;
 mod time;
@@ -153,6 +155,12 @@ struct Asking {
 /// Per-client photon state, hung off `ClientInner`.
 #[derive(Default)]
 pub(crate) struct PhotonState {
+    /// The transport standing in for the homeserver, if any (`portable`).
+    #[cfg(feature = "experimental-portable")]
+    pub(crate) portable: OnceLock<Arc<dyn portable::Transport>>,
+    /// The route beside the homeserver, if any (`portable::route`).
+    #[cfg(feature = "experimental-portable")]
+    pub(crate) route: OnceLock<portable::route::RouteState>,
     /// Loaded room DAG working sets.
     dags: Mutex<HashMap<OwnedRoomId, RoomDag>>,
     /// Events whose parents haven't arrived yet, per room (see
@@ -163,6 +171,11 @@ pub(crate) struct PhotonState {
     /// just shows nothing.
     // Shortcut: cleared when it reaches EPOCH_OF_CAP entries.
     pub(crate) epoch_of: std::sync::Mutex<HashMap<OwnedEventId, String>>,
+    /// The events that first reached us by the route (`portable::route`),
+    /// not the server: for an application to show.
+    // ponytail: in memory, cleared at EPOCH_OF_CAP entries; keep it with the
+    // stored event if it should outlive a restart.
+    pub(crate) by_route: std::sync::Mutex<HashSet<OwnedEventId>>,
     /// Held from building an event to encrypting it, and across a commit,
     /// so an event is encrypted under the epoch it was built in: a commit's
     /// parents are then all readable before it, and receivers can apply
@@ -252,6 +265,16 @@ impl PhotonState {
     /// The DMLS epoch an event was decrypted under, if we saw it.
     pub(crate) fn epoch_of(&self, event_id: &EventId) -> Option<String> {
         self.epoch_of.lock().expect("not poisoned").get(event_id).cloned()
+    }
+
+    /// Remember that an event first reached us by the route.
+    #[cfg(feature = "experimental-fermion")]
+    pub(crate) fn set_by_route(&self, event_id: OwnedEventId) {
+        let mut set = self.by_route.lock().expect("not poisoned");
+        if set.len() >= EPOCH_OF_CAP {
+            set.clear();
+        }
+        set.insert(event_id);
     }
 
     /// Remember the DMLS epoch an event was decrypted under.
@@ -541,6 +564,17 @@ impl Photon {
 
     #[cfg_attr(not(feature = "experimental-fermion"), allow(dead_code))]
     pub(crate) fn arbiter_rooms(&self) -> bool {
+        // A portable transport has no arbiter.
+        #[cfg(feature = "experimental-portable")]
+        if self.is_portable() {
+            return false;
+        }
+        // A route takes plain to-device requests apart by recipient; the
+        // shared form would pass it by.
+        #[cfg(feature = "experimental-portable")]
+        if self.state().route.get().is_some() {
+            return false;
+        }
         self.state().arbiter_rooms.load(Ordering::Relaxed)
     }
 
@@ -1108,6 +1142,16 @@ impl Photon {
 
     /// Whether the server takes shared to-device content.
     async fn shared_to_device(&self) -> bool {
+        #[cfg(feature = "experimental-portable")]
+        if self.is_portable() {
+            return false;
+        }
+        // A route takes plain to-device requests apart by recipient; the
+        // shared form would pass it by.
+        #[cfg(feature = "experimental-portable")]
+        if self.state().route.get().is_some() {
+            return false;
+        }
         self.client
             .unstable_features()
             .await

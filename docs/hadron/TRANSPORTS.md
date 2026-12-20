@@ -1,0 +1,300 @@
+# Hadron: transports
+
+Hadron needs little of a homeserver, and nothing that only a homeserver
+can do. This file says what it needs, how a *portable transport* supplies
+it in a homeserver's place, how a *route* carries messages and keys
+directly between devices beside either, and what each changes in the
+threat model.
+
+The SDK holds only the seam: two traits in
+`crates/matrix-sdk/src/photon/portable/` (`experimental-portable`).
+Each transport is a crate of its own that implements one of them, so the
+SDK depends on none of their libraries.
+
+| | Crate | Trait | Stands in for the homeserver | Status |
+|---|---|---|---|---|
+| Matrix | n/a: the default | | | **built** |
+| A shared folder | `matrix-sdk-portable-fs` | `Transport` | yes | **built** |
+| atproto spaces | `matrix-sdk-portable-atproto` | `Transport` | yes | **built**, against the spaces alpha |
+| XMPP | `matrix-sdk-portable-xmpp` | `Transport` | yes | **built**, against Prosody |
+| iroh | `matrix-sdk-portable-iroh` | `Route` | no: a second route for messages, key queries and KeyPackage claims | **built**, native only |
+
+## 1. What hadron asks of a homeserver
+
+| Need | Requests | Used for |
+|---|---|---|
+| Device and cross-signing keys | `/keys/upload`, `/keys/query`, signature and signing-key uploads | Who a user is, and Olm where it is still used |
+| One-time keys and KeyPackages | `/keys/upload`, `/keys/claim` (device `*` for a KeyPackage of a user's leaf) | Invites |
+| To-device delivery | `/sendToDevice`, `/sync` | Everything else: MLS messages, sealed control messages |
+| Account data | global account data, get and set | Secret storage and the saved rooms (`DESIGN.md` §7) |
+| Large payloads | the media repository | A payload too big to inline (`fermion/blob.rs`) |
+| A witness | `…/hadron.v1/witness` | Which of two moves of a leaf a logged-out device loses (S15) |
+| An arbiter (optional) | the arbiter's endpoints | Sequenced rooms |
+
+## 2. A portable transport
+
+A transport (`portable::Transport`, given to `Photon::connect_portable`)
+answers the first four itself. `Client::send_inner` hands it each of
+those requests before anything is sent (`portable::intercept`), and what
+the transport receives is fed in as a sync response carrying to-device
+events and device-list changes only (`Photon::portable_receive`).
+The room model, the MLS group and matrix-sdk-crypto are untouched: they
+cannot tell.
+
+What a transport does not supply:
+
+- **Payloads are always inlined.** There is no media repository.
+  **shortcut**: a transport with a size limit per message (an atproto
+  record) limits the size of a Welcome or a saved room.
+- **No arbiter.** A portable room is never sequenced.
+- **No witness.** See §4.
+- **No sync.** An application must not wait for one: no sliding sync, no
+  room list gated on a first sync.
+
+A user is named as on Matrix (`@local:domain`), so identity, member keys
+and locators are unchanged. Rooms spanning transports need something that
+relays between them. The atproto crate has the client's half of such a
+bridge (`../transports/MSC-atproto.md`); no bridge itself is built for
+hadron.
+
+Each transport's wire format is specified in `../transports/`.
+
+### 2.1 A shared folder
+
+A directory every participant can read and write (one disk, a network
+share, a synced folder). Under `users/<local>@<domain>/`: a directory item
+and a key pool per device, an `inbox/` of to-device letters, and
+`account_data/`. Readers watch the folder and poll every 10 s besides. A
+one-time key is claimed by renaming its file, which is atomic on one
+filesystem only (**shortcut**: two replicas of a synced folder can both
+take it).
+
+Nothing authenticates a writer, and anyone who can write the folder can
+delete from it.
+
+### 2.2 atproto spaces
+
+The user's PDS, with spaces (permissioned data) as the pipe. `did:plc:abc`
+is `@abc:plc.atproto.invalid`. Keys are a public record per device in the
+user's repo; a to-device message is a record the sender writes into the
+recipient's inbox space, which anyone may write and only its owner reads;
+account data is a space of the user's own. The inbox is polled every
+second, or long-polled through a notify relay where one is configured.
+
+Nobody can take a key out of someone else's repo, so a claim is
+answered with the last-resort KeyPackage where one is published (a
+client always publishes one), else with a one-time KeyPackage that is
+not consumed and so may be given to several claimers.
+
+### 2.3 XMPP
+
+An XMPP server, reached over its WebSocket. `alice@host` is
+`@alice:host` and the device id is the XMPP resource. What a homeserver
+would store is in PEP (the user's personal pubsub): a node of device and
+cross-signing keys and a node of key pools, one item per device, both
+readable by anyone (as OMEMO's are); and a node of account data, one item
+per type, readable by its owner only (XEP-0223). A to-device message is
+a `<message>` to the user's bare JID naming the device or devices it is
+for, kept by the server's archive (MAM), from which a device catches up
+when it reconnects.
+
+As on atproto, nobody can take a key out of someone else's node, so a
+claim is always answered with the last-resort KeyPackage. **shortcut**:
+a claim for any device (`*`) takes the first device item that has one,
+and an item left by a device that is gone may hold a package of a leaf
+key since replaced: the invite made with it is refused.
+
+The server must offer a WebSocket, SASL PLAIN, PEP nodes that keep many
+items and honour publish-options, an archive of every message, and
+carbons. Federation is the server's: two users on different XMPP servers
+need nothing of hadron.
+
+## 3. A route
+
+A second way to a user's devices (`portable::route::Route`, given to
+`Photon::connect_route`). It replaces nothing: a client has it beside its
+homeserver or its portable transport, and whatever the route cannot do
+goes by the server. The one built is over iroh: QUIC connections dialled
+by public key, hole-punched or relayed.
+
+- **Addresses.** There is no directory of them. A device announces its
+  address in a sealed control message (`SyncBody::Direct`, `DESIGN.md`
+  §6.6) to the members of its rooms and to its user's other devices: at
+  connect, to a member when it first hears from them, and every ten
+  minutes. The route answers only addresses announced to it that way.
+- **Messages.** Each to-device message is offered to the endpoints known
+  for its recipient and must be acknowledged within 5 s. An endpoint that
+  does not answer is left alone for 30 s.
+- **When the server is skipped.** For one named device: when it
+  acknowledges. For all of a user's devices (`*`): when every endpoint
+  known for the user acknowledges *and* they are as many as the user's
+  device group holds, which each acknowledgement states. Otherwise the
+  server is sent the message as well, and a device reached both ways
+  drops the second copy as a duplicate.
+- **Key queries.** A `/keys/query` is split by user. For each user with
+  an endpoint known, a device of theirs is asked and answers with what
+  `/keys/query` would say of its own user, from its own store: every
+  device's keys and the master and self-signing keys. The server is
+  asked only for the users no device answered for, and the two answers
+  are merged.
+- **KeyPackage claims.** A `/keys/claim` is split the same way. The
+  device asked makes a fresh one-time KeyPackage for the asker (and, with
+  one leaf per user, gives its user's other devices the private half as
+  it does for the ones it publishes). At most 20 a minute; past that it
+  answers nothing and the asker goes to the server.
+- **What stays with the server.** Key uploads (so that whoever cannot
+  reach us directly still finds our keys there), queries and claims for
+  our own user, Olm messages (`m.room.encrypted`) and Olm one-time keys,
+  account data.
+
+### 3.1 Finding a device (iroh)
+
+An announced address is an endpoint id and the addresses it had then. A
+device remembers the ones it was told across restarts (in the state
+store). Addresses go stale; the id is looked up again:
+
+- **On the local network, by mDNS, always.** Each endpoint advertises its
+  id and addresses under the service `hadron`. Two devices that have met
+  reach each other on one network with no relay and no server: messages,
+  key queries and claims all work with the homeserver unreachable.
+- **Through n0's DNS and relays**, if the application asks for them
+  (`connect(client, relay)`).
+
+### 3.2 Meeting on the local network (iroh)
+
+A device we share no room with has not told us its endpoint id, so by
+default the first key query, claim and invite to a stranger go by the
+server. *Being discoverable* lifts that on one network, as being
+discoverable does on Bluetooth. It is off until the application turns it
+on (`set_discoverable`), and can be turned off again. While it is on, a
+device:
+
+- advertises its user id with its endpoint;
+- answers a key query or claim from any endpoint, and takes messages
+  from any endpoint under whatever sender it names;
+- for a user none of whose devices has announced itself to it, uses the
+  endpoints advertising that user id (`nearby` lists them), for `*`
+  only: an advert does not say which device it is.
+
+Two discoverable strangers on one network can then query, claim, invite,
+join and talk with no server carrying any of it. Once they share a room
+they announce themselves there, and adverts are no longer used between
+them.
+
+**shortcut**: a device counts its device group every 10 s. For that long
+after a user admits a new device, a message may reach their other devices
+directly and the new one only by repair (the exchange of heads, about
+once a minute). Each time a device announces itself (every ten minutes)
+it forgets the endpoints of users it shares no room with any more and of
+its own user's devices that have left the device group. Another user's
+device that is gone for good is not known to be, so it keeps that user's
+messages going by the server as well.
+
+A route carries hadron's own to-device types only (what it receives goes
+to hadron's handlers, not the crypto machine: a verification or key
+request sent by it would be lost). An address is learnt only from a
+device of ours or a joined member of the room the announcement names.
+Nothing is read from an endpoint nobody announced unless the device is
+discoverable; what arrives is queued up to 256 events, and past that is
+not acknowledged (it goes by the server). At most 32 devices of a user
+are kept, one endpoint to a device, and an endpoint one user announced
+is not taken from another. Once closed, a route announces, learns and
+sends nothing until the client restarts.
+
+## 4. What changes in the threat model
+
+`THREAT_MODEL.md` trusts the user's homeserver for liveness and for one
+thing more: that a session it logged out stays logged out (S15).
+
+**A portable transport is trusted for liveness, as a homeserver is, and
+gives no S15.** It carries ciphertext, serves keys that are checked
+against cross-signing, and holds account data that is sealed. It can
+withhold, delay, replay and delete. What it cannot do is log a device
+out, so nothing witnesses a leaf's move: a device the user removed that
+kept the leaf's old key can move the leaf from the same place to a key of
+its own, and members cannot tell which move is the user's (`DESIGN.md`
+§6.7). On a homeserver the later-witnessed move wins. **accepted**: on a
+portable transport nothing settles it, and the user's remedy is a
+recovery with the succession key.
+
+| | Who can read the pipe | Who can write or delete |
+|---|---|---|
+| Folder | whoever can read the folder | whoever can write it: any participant can delete another's inbox, keys or account data (availability only; forgery is caught as on any transport) |
+| atproto | the user's PDS (their own inbox and account space), and each sender's PDS (what that sender wrote) | each repo's owner and PDS |
+| XMPP | the user's server and each correspondent's server, as with Matrix: who writes to whom, when and how much, the types and sizes of account data | the same servers |
+
+**A route changes who learns what, not who can do what.**
+
+- A room's members, and a user's own devices, learn each other's endpoint
+  ids and through them IP addresses. No server is told an address;
+  with relays on, n0's relay and address lookup learn that an endpoint
+  exists and where it is.
+- A message that goes directly shows the server nothing: no sender, no
+  recipient, no size, no time. A server watching a user sees their
+  traffic thin out, not who it went to.
+- A user's keys come from a device of theirs, not from their server. A
+  device can lie about its own user's keys and nobody else's, which a
+  user's server always could; the checks are the same either way
+  (cross-signing, the pinned identity, the leaf's signature on a
+  KeyPackage). The server no longer sees whose keys we ask for or whom we
+  are about to invite, once we share a room with them.
+- A member can ask a device for KeyPackages, each of which is private key
+  material the device keeps until it expires. The device makes at most
+  20 a minute.
+- mDNS tells the local network that an endpoint with our id is here and
+  on what addresses. It does not say whose it is: only the members of our
+  rooms were told the id is ours, and one of them on the same network
+  learns we are there.
+- The endpoints a device was told are kept in its state store: the IP
+  addresses of the people it talks to, at rest.
+- An event is taken only from the endpoint its sender announced, and a
+  query or claim only from an announced endpoint, so a stranger cannot
+  hand a device to-device events under someone else's name, nor ask it
+  anything. Unless the device is discoverable:
+- **A discoverable device gives whoever is on its network what its
+  homeserver has.** They learn its user id and that it is there. Nothing
+  proves an advert, so any of them can advertise any user id, answer a
+  key query or claim for it, hand the device to-device events under any
+  sender's name, and acknowledge (and so swallow) what the device sends
+  to a user it has not yet met. Those are a homeserver's powers and the
+  same checks stand against them: cross-signing and the pinned identity
+  for keys, the leaf's signature for a KeyPackage, MLS and the sealed
+  envelope for who sent a message. What is new is who holds them: the
+  local network, for as long as the device is discoverable. With relays
+  on, the user id is also published in n0's DNS, to whoever knows the
+  endpoint id. A
+  member can, as the homeserver always could: the sender named on a
+  to-device event is trusted for nothing (MLS and the sealed envelope say
+  who sent a message).
+- An acknowledgement tells the sender how many devices the recipient's
+  user has. A homeserver's device list says as much to anyone.
+- It hides nothing from the other members and is no substitute for axion
+  (`docs/axion/`), whose point is that members' servers do not learn the
+  membership graph. The two have not been combined or tested together,
+  and a room meant to hide its members from each other's servers gains
+  nothing by showing the members each other's addresses.
+
+## 5. Tests
+
+Each transport's tests are in its crate (`tests/`); the atproto ones
+need `PORTABLE_ATPROTO_PDS` and the XMPP ones `PORTABLE_XMPP_WS`. On each transport two users chat and a
+second device typing the recovery key takes up its rooms; on XMPP, another user is refused a user's account data. Over
+iroh,
+with a folder as the server: messages leave nothing in the folder, fall
+back when a route closes, and go both ways to a user with a device off
+the route; a key query is answered by the user's device after their keys
+are deleted from the folder, and an invite takes none of the KeyPackages
+in it; two endpoints find each other by id alone over mDNS, and two
+discoverable strangers meet, invite and talk with the folder holding no
+keys of the invitee and carrying no message (both ignored by default:
+they need multicast). In the SDK,
+`tests/integration/portable_route.rs` runs a route that hands things
+over in memory beside a mock homeserver, and checks the server is sent no
+message and asked for no keys or KeyPackage.
+
+Not covered: XMPP between two servers, or a device catching up from the
+archive after being offline; iroh through relays or across NATs (the tests run on one
+machine), a restart with the server down, wasm for iroh (it is native
+only), a room spanning transports, and none of the formal models has a
+transport in it (they model the network as the adversary, which a
+transport is).

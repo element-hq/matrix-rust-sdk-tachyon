@@ -55,6 +55,10 @@ experimental-push-secrets = ["matrix-sdk/experimental-push-secrets"]
 experimental-photon = ["matrix-sdk/experimental-photon"]
 experimental-fermion = ["experimental-photon", "matrix-sdk/experimental-fermion"]
 experimental-hadron = ["experimental-fermion", "matrix-sdk/experimental-hadron"]
+experimental-portable = [
+    "experimental-hadron",
+    "matrix-sdk/experimental-portable",
+]
 experimental-axion = ["experimental-hadron", "matrix-sdk/experimental-axion"]
 experimental-hadron-pq = ["experimental-hadron", "matrix-sdk/experimental-hadron-pq"]
 experimental-x509-identity-verification = ["matrix-sdk-base/experimental-x509-identity-verification", "matrix-sdk/experimental-x509-identity-verification"]

@@ -259,6 +259,19 @@ impl Photon {
         &self,
         event: ToDeviceEvent<FermionEncryptedContent>,
     ) -> Result<Ingested> {
+        // A member we have not told where to reach us directly.
+        #[cfg(feature = "experimental-portable")]
+        if self.direct_untold(&event.sender) {
+            let epoch = DmlsEpoch(event.content.epoch.clone().into_inner());
+            let room_id = self
+                .with_loaded(|mls| {
+                    Ok(mls.epochs.iter().find(|(_, h)| h.holds(&epoch)).map(|(r, _)| r.clone()))
+                })
+                .await?;
+            if let Some(room_id) = room_id {
+                self.greet_direct(&room_id, &event.sender).await;
+            }
+        }
         self.receive_mls_content(event.content).await
     }
 
@@ -473,6 +486,10 @@ impl Photon {
         if let Some(epoch) = epoch {
             let hex: String = epoch.iter().map(|b| format!("{b:02x}")).collect();
             self.state().set_epoch_of(event_id.clone(), hex);
+        }
+        #[cfg(all(feature = "experimental-portable", not(target_family = "wasm")))]
+        if crate::photon::portable::route::arriving() {
+            self.note_by_route(event_id.clone()).await;
         }
         // A commit's ruling rode beside the ciphertext: kept for
         // `apply_commit`, which may run now or once the event's parents are

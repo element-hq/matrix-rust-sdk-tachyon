@@ -21,6 +21,10 @@ below (§2 to §4), so that it can be read by itself.
 - [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) lists what is open or accepted.
 - [`VIRTUAL_CLIENTS.md`](VIRTUAL_CLIENTS.md) gives the reasoning behind
   one leaf per user and how it relates to the IETF draft.
+- [`TRANSPORTS.md`](TRANSPORTS.md) says what hadron needs of a
+  homeserver, what can stand in for one (a folder, atproto, XMPP) and how
+  devices talk directly (iroh): messages, key queries and KeyPackage
+  claims.
 - [`QOS.md`](QOS.md) is a proposal for delivery priority; none of it is
   built.
 
@@ -689,12 +693,18 @@ a device of the user's speaks there.
 ## 8. What a server sees
 
 Ciphertext, the sender, the recipient set of each envelope, an opaque
-epoch id, and encrypted account data under opaque names. Not the room
+epoch id, and encrypted account data under opaque names (which say
+which ciphersuite the account uses, §1, as its KeyPackages do). Not the room
 id, state, membership events, or (with a shared leaf) which device of a
-user is which in a room. The arbiter also sees who commits, when, and
+user is which in a room. The client sends a server no request that names
+a photon room, whatever part of the SDK or the app makes it (so such a
+room has no tags, reports, per-room push rules or avatar). The arbiter also sees who commits, when, and
 the shape of the commit DAG. The recipient set gives the membership
 graph away, as do invites, key claims and key queries: hiding those is
-axion's business (`docs/axion/DESIGN.md`).
+axion's business (`docs/axion/DESIGN.md`). A message that every recipient
+device takes over a direct route is not shown to a server at all, nor is
+a key query or KeyPackage claim that a device of the user answers
+(`TRANSPORTS.md` §3).
 
 ## 9. Open and accepted
 
