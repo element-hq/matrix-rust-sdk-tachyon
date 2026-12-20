@@ -5356,6 +5356,7 @@ dependencies = [
  "matrix-sdk-common",
  "matrix-sdk-portable-fs",
  "matrix-sdk-test",
+ "matrix-sdk-test-utils",
  "p256",
  "rand 0.10.4",
  "reqwest",
