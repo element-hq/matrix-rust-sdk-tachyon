@@ -88,6 +88,11 @@ experimental-fermion = [
     "dep:rmp-serde",
     "dep:tls_codec",
 ]
+# Hadron: fermion rooms whose devices add themselves to the room's group by
+# MLS external commit, so that joining needs no other member online, and
+# whose rooms are saved encrypted in the user's account data. See
+# docs/hadron/DESIGN.md.
+experimental-hadron = ["experimental-fermion"]
 
 # Enable experimental support for encrypting state events; see
 # https://github.com/matrix-org/matrix-rust-sdk/issues/5397.

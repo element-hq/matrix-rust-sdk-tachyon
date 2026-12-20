@@ -66,8 +66,23 @@ impl Photon {
         let Some(device) = self.sender_device(info.as_ref().expect("authenticated")).await else {
             return Ok(Ingested::Dropped("unknown sender device".into()));
         };
-        let device = Peer::from(device);
         let FermionWelcomeContent { room_id, payload } = event.content;
+        self.on_welcome(&room_id, device.into(), payload).await
+    }
+
+    /// A Welcome from `device`, which authenticated itself: by Olm, or (one
+    /// leaf per user) by its leaf's key in what it sealed to our
+    /// KeyPackage.
+    pub(crate) async fn on_welcome(
+        &self,
+        room_id: &RoomId,
+        device: Peer,
+        payload: super::blob::Blob,
+    ) -> Result<Ingested> {
+        let room_id = room_id.to_owned();
+        // From before the payload is fetched: a join that asks now waits
+        // for us, and does not add itself as well.
+        let _joining = self.state().fermion.joining.lock().await;
         let payload: WelcomePayload = serde_json::from_slice(&self.unpack(payload).await?)?;
         if self.with_dag(&room_id, |_| Ok(())).await?.is_none() {
             debug!(%room_id, "fermion: welcome before the room, parking it");
@@ -90,6 +105,7 @@ impl Photon {
 
     /// Process a Welcome parked for `room_id`, now that we hold the room.
     pub(crate) async fn take_welcome(&self, room_id: &RoomId) -> Result<()> {
+        let _joining = self.state().fermion.joining.lock().await;
         let parked = self.state().fermion.parked.welcomes.lock().await.remove(room_id);
         if let Some((payload, device)) = parked {
             let outcome = self.join_group(room_id, payload, device).await?;
@@ -114,7 +130,31 @@ impl Photon {
         payload: WelcomePayload,
         device: Peer,
     ) -> Result<Ingested> {
-        let WelcomePayload { welcome, commit, history, history_cut, ruling } = payload;
+        let WelcomePayload { welcome, commit, mut history, history_cut, ruling } = payload;
+        // Hadron: a device that added itself is welcomed onto a branch it
+        // could not read, whose members it may never have heard of (their
+        // invites were encrypted to an epoch it does not hold). The history
+        // is events like any a peer hands us, judged by the room's rules,
+        // so it goes in first and the leaves are weighed against it.
+        let early = self.hadron(room_id).await;
+        if early {
+            // The history is the commit's ancestry: its parents are what we
+            // want of it (nothing else of ours points at it yet, and
+            // unasked-for events are dropped).
+            if let Ok(pdu) = Pdu::from_wire(commit.clone()) {
+                let parents: Vec<_> =
+                    pdu.prev_events.iter().chain(&pdu.prev_state_events).cloned().collect();
+                let unknown = self.unknown(room_id, &parents).await?.unwrap_or_default();
+                let mut wanted = self.state().wanted.lock().await;
+                let wanted = wanted.entry(room_id.to_owned()).or_default();
+                for id in unknown {
+                    wanted.entry(id).or_insert_with(|| device.device_id().to_owned());
+                }
+            }
+            self.welcome_history(room_id, &device, std::mem::take(&mut history), history_cut)
+                .await?;
+        }
+        let me = self.my_member_in(room_id).await?;
         let Some(wanted) = self.wanted_devices(room_id).await? else {
             return Ok(Ingested::Dropped("no room".into()));
         };
@@ -142,6 +182,7 @@ impl Photon {
         let base = DmlsEpoch(content.base.into_inner());
         let resolves: Vec<DmlsEpoch> =
             content.resolves.into_iter().map(|e| DmlsEpoch(e.into_inner())).collect();
+        let mut unwanted = false;
         let epoch = self
             .with_loaded(|mls| {
                 let message = MlsMessageIn::tls_deserialize_exact(&welcome).map_err(mls_err)?;
@@ -157,6 +198,7 @@ impl Photon {
                 }
                 if !staged.members().all(|m| wanted.accepts(&m.credential, &m.signature_key)) {
                     debug!(%room_id, "fermion: dropping a welcome: a leaf the room does not want");
+                    unwanted = true;
                     return Ok(None);
                 }
                 let signer = staged.welcome_sender().map_err(mls_err)?;
@@ -193,6 +235,7 @@ impl Photon {
                         &committer,
                         &name,
                         &commit.event_id,
+                        &me,
                     )? {
                         debug!(%room_id, "fermion: dropping a welcome: an epoch we hold");
                         return Ok(None);
@@ -206,6 +249,17 @@ impl Photon {
             })
             .await?;
         let Some(epoch) = epoch else {
+            // OpenMLS has spent the key package, so this Welcome cannot be
+            // retried: ask its sender for a way in by external commit now,
+            // not at the next heads exchange. Only if we are outside the
+            // group or on a branch of our own, which a joiner the Welcome
+            // was meant to bring over is.
+            let outside = !self.in_group(room_id).await?
+                || self.epochs(room_id).await?.is_some_and(|held| held.on_own_external(&me));
+            if unwanted && early && outside {
+                debug!(%room_id, "hadron: asking the welcome's sender for a ticket instead");
+                self.ask_group(room_id, &device).await?;
+            }
             return Ok(Ingested::Dropped("welcome not from the room's group".into()));
         };
         info!(%room_id, epoch, "fermion: joined the group");
@@ -220,7 +274,9 @@ impl Photon {
         }
         // The commit's ancestry the Welcome brought: what our bundle lacks of
         // it is an answer to the parents we just found missing.
-        self.welcome_history(room_id, &device, history, history_cut).await?;
+        if !early {
+            self.welcome_history(room_id, &device, history, history_cut).await?;
+        }
         self.catch_up(room_id).await?;
         // Sequenced: whatever the log holds past our Welcome.
         if vanilla {
@@ -292,7 +348,7 @@ impl Photon {
     pub(crate) async fn reseal(&self, room_id: &RoomId) -> Result<()> {
         let opened = self
             .with_loaded(|mls| {
-                Ok(mls.epochs.get(room_id).and_then(|h| h.opened_by(h.winner()).cloned()))
+                Ok(mls.epochs.get(room_id).and_then(|h| h.sealed_by(h.winner()).cloned()))
             })
             .await?;
         let Some(commit) = opened else { return Ok(()) };
@@ -319,7 +375,7 @@ impl Photon {
     /// branch stays readable and resolvable at any depth) and remembered,
     /// so our next commit resolves it (see [`super::Epochs::refused`]).
     async fn apply_commit(&self, room_id: &RoomId, pdu: &Pdu) -> Result<()> {
-        let Some(wanted) = self.wanted_devices(room_id).await? else { return Ok(()) };
+        let Some(mut wanted) = self.wanted_devices(room_id).await? else { return Ok(()) };
         let content: CommitContent = serde_json::from_str(pdu.wire.content.get())?;
         // Shortcut: a packed commit that cannot be fetched is left for the
         // next look, one request each time; give up on it after a few if
@@ -331,6 +387,20 @@ impl Photon {
                 return Ok(());
             }
         };
+        // Hadron: a device that added itself may be one we have not heard
+        // of (its user just logged in): look again before judging.
+        if let Some(joiner) = &content.joiner
+            && !wanted.devices.contains_key(&(pdu.wire.sender.clone(), joiner.clone()))
+        {
+            self.forget_queried(&pdu.wire.sender).await;
+            let users = [pdu.wire.sender.clone()];
+            if let Err(error) = self.query_keys(&users, true).await {
+                debug!(%room_id, ?error, "hadron: could not look up a joiner's devices");
+            }
+            self.forget_queried(&pdu.wire.sender).await;
+            let Some(again) = self.wanted_devices(room_id).await? else { return Ok(()) };
+            wanted = again;
+        }
         // Sequenced: the ruling rode beside the ciphertext, not in the event.
         let logged = self
             .state()
@@ -417,6 +487,8 @@ impl Photon {
                 }
                 let tainted_base = held.is_tainted(&base);
                 let vanilla = held.vanilla;
+                // Hadron: the epoch an external commit started, if this is one.
+                let mut joined = None;
                 let outcome = mls.apply(
                     room_id,
                     &pdu.event_id,
@@ -436,6 +508,7 @@ impl Photon {
                             }
                         };
                         let signer = device_of(processed.credential());
+                        let external = matches!(processed.sender(), Sender::NewMemberCommit);
                         let bound = match processed.sender() {
                             Sender::Member(index) => group
                                 .member_at(*index)
@@ -457,29 +530,55 @@ impl Photon {
                         else {
                             return Ok((Err(("not a commit".into(), None, Vec::new())), false));
                         };
+                        // Hadron: an external commit is signed by the leaf
+                        // it adds, which must be bound to a wanted device
+                        // like any leaf; it may remove that device's old
+                        // leaf (a resync) and nothing else.
                         // A member's own path leaf must stay bound to the
                         // device it was.
-                        let bound = match staged.update_path_leaf_node() {
-                            Some(leaf) => bound.filter(|was| {
+                        let bound = match (external, staged.update_path_leaf_node()) {
+                            (true, Some(leaf)) => {
+                                wanted.bound(leaf.credential(), leaf.signature_key().as_slice())
+                            }
+                            (false, Some(leaf)) => bound.filter(|was| {
                                 wanted
                                     .bound(leaf.credential(), leaf.signature_key().as_slice())
                                     .as_ref()
                                     == Some(was)
                             }),
-                            None => bound,
+                            _ => bound,
                         };
                         // Only what is inspected below may ride in a commit:
                         // an UpdateOther could roll a leaf back to an old
                         // key, extensions and PSKs are not ours to take.
                         let uninspected = staged.queued_proposals().any(|queued| {
-                            !matches!(queued.proposal(), Proposal::Add(_) | Proposal::Remove(_))
+                            !matches!(
+                                queued.proposal(),
+                                Proposal::Add(_) | Proposal::Remove(_) | Proposal::ExternalInit(_)
+                            )
                         });
+                        let own_old_leaf = |index: LeafNodeIndex| {
+                            external
+                                && group
+                                    .members()
+                                    .find(|m| m.index == index)
+                                    .is_some_and(|m| device_of(&m.credential) == signer)
+                        };
                         let refusal = if tainted_base {
                             Some("continues a branch we refused")
                         } else if bound.is_none() {
                             Some("from a device the room does not want")
                         } else if uninspected {
                             Some("carries a proposal fermion does not use")
+                        } else if external
+                            && group.members().any(|m| {
+                                device_of(&m.credential) == signer
+                                    && !staged
+                                        .remove_proposals()
+                                        .any(|r| r.remove_proposal().removed() == m.index)
+                            })
+                        {
+                            Some("joins as a device already in the group")
                         } else if staged.add_proposals().any(|add| {
                             let leaf = add.add_proposal().key_package().leaf_node();
                             let key = leaf.signature_key().as_slice();
@@ -495,13 +594,14 @@ impl Photon {
                             Some("adds a device already in the group")
                         } else if staged.remove_proposals().any(|remove| {
                             let removed = remove.remove_proposal().removed();
-                            group
-                                .members()
-                                .find(|m| m.index == removed)
-                                .and_then(|m| device_of(&m.credential))
-                                .is_some_and(|d| {
-                                    wanted.devices.contains_key(&d) && seen.contains(&d.0)
-                                })
+                            !own_old_leaf(removed)
+                                && group
+                                    .members()
+                                    .find(|m| m.index == removed)
+                                    .and_then(|m| device_of(&m.credential))
+                                    .is_some_and(|d| {
+                                        wanted.devices.contains_key(&d) && seen.contains(&d.0)
+                                    })
                         }) {
                             Some("removes a device the room wants")
                         } else {
@@ -513,6 +613,9 @@ impl Photon {
                         // `Epochs::unaccepted`): its leaves are not accepted
                         // and the next reconcile removes them.
                         let starts = staged.derive_epoch_id(provider.crypto()).and_then(Result::ok);
+                        if external {
+                            joined = starts.clone();
+                        }
                         let added: Vec<Vec<u8>> = staged
                             .add_proposals()
                             .map(|add| {
@@ -531,6 +634,10 @@ impl Photon {
                         }
                     },
                 )?;
+                if let (Some(epoch), Some(held)) = (joined, mls.epochs.get_mut(room_id)) {
+                    held.note_external(epoch);
+                    mls.epochs_dirty = true;
+                }
                 match &outcome {
                     Some(Ok(_)) => {
                         mls.note_applied(room_id, &pdu.event_id);

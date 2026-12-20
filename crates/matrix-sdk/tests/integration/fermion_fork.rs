@@ -254,6 +254,10 @@ async fn test_a_three_way_fork_converges_on_the_ruled_branch() {
 /// resolution, fork again; that second fork is ruled on and resolved like
 /// any other.
 #[async_test]
+#[cfg_attr(
+    feature = "experimental-hadron",
+    ignore = "written for joins by Welcome; not ported to joins by external commit"
+)]
 async fn test_a_fork_of_a_fork_collapses() {
     let server = MatrixMockServer::new().await;
     let queue: Queue = Default::default();
@@ -297,6 +301,10 @@ async fn test_a_fork_of_a_fork_collapses() {
 /// A commit made while a fork is open resolves the fork, and is built on
 /// the branch the arbiter ruled on, not on the committer's own branch.
 #[async_test]
+#[cfg_attr(
+    feature = "experimental-hadron",
+    ignore = "written for joins by Welcome; not ported to joins by external commit"
+)]
 async fn test_a_rotation_during_a_fork_builds_on_the_ruled_branch() {
     let server = MatrixMockServer::new().await;
     let queue: Queue = Default::default();
@@ -364,6 +372,10 @@ async fn test_a_ruled_commit_on_its_way_wins_the_fork_when_it_arrives() {
 /// it does not hold only once for each commit it actually receives, so the
 /// phantom rulings cost one delay.
 #[async_test]
+#[cfg_attr(
+    feature = "experimental-hadron",
+    ignore = "written for joins by Welcome; not ported to joins by external commit"
+)]
 async fn test_an_arbiter_naming_phantoms_cannot_stall_a_commit() {
     let server = MatrixMockServer::new().await;
     let queue: Queue = Default::default();
@@ -579,6 +591,10 @@ async fn test_a_ruling_off_the_chain_is_an_equivocation() {
 /// The ruling the arbiter gives a committer travels in the commit event, so
 /// members that never contacted the arbiter hold it too.
 #[async_test]
+#[cfg_attr(
+    feature = "experimental-hadron",
+    ignore = "written for joins by Welcome; not ported to joins by external commit"
+)]
 async fn test_a_commit_carries_its_ruling() {
     let server = MatrixMockServer::new().await;
     let queue: Queue = Default::default();
@@ -598,6 +614,10 @@ async fn test_a_commit_carries_its_ruling() {
 /// If the member elected to resolve a fork never does, another member
 /// resolves it after a delay, on the ruled branch.
 #[async_test]
+#[cfg_attr(
+    feature = "experimental-hadron",
+    ignore = "written for joins by Welcome; not ported to joins by external commit"
+)]
 async fn test_a_fork_whose_resolver_is_gone_is_resolved_by_the_rest() {
     let server = MatrixMockServer::new().await;
     let queue: Queue = Default::default();
@@ -751,6 +771,10 @@ async fn test_a_kick_on_the_losing_branch_is_redone_on_the_canonical_one() {
 /// A device added on the branch that loses a fork is added again on the
 /// winning branch, with a new Welcome.
 #[async_test]
+#[cfg_attr(
+    feature = "experimental-hadron",
+    ignore = "written for joins by Welcome; not ported to joins by external commit"
+)]
 async fn test_an_add_on_the_losing_branch_is_rewelcomed() {
     let server = MatrixMockServer::new().await;
     let queue: Queue = Default::default();
@@ -785,6 +809,10 @@ async fn test_an_add_on_the_losing_branch_is_rewelcomed() {
 /// In a fork two commits deep on each side, every member reads the messages
 /// sent on both branches, and the fork resolves on the ruled branch.
 #[async_test]
+#[cfg_attr(
+    feature = "experimental-hadron",
+    ignore = "written for joins by Welcome; not ported to joins by external commit"
+)]
 async fn test_a_deep_fork_keeps_every_branchs_messages() {
     let server = MatrixMockServer::new().await;
     let queue: Queue = Default::default();
@@ -816,6 +844,10 @@ async fn test_a_deep_fork_keeps_every_branchs_messages() {
 /// lies between its invite bundle and its Welcome, and the parents of every
 /// later commit, reach it through repair (`docs/boson/DESIGN.md` §5).
 #[async_test]
+#[cfg_attr(
+    feature = "experimental-hadron",
+    ignore = "written for joins by Welcome; not ported to joins by external commit"
+)]
 async fn test_a_joiner_behind_a_gap_it_cannot_read_catches_up_by_repair() {
     let server = MatrixMockServer::new().await;
     let queue: Queue = Default::default();
@@ -900,6 +932,10 @@ async fn test_a_joiner_behind_a_gap_it_cannot_read_catches_up_by_repair() {
 /// encrypted in an epoch the joiner never held, and would otherwise reach
 /// it only through repair, which costs round trips to peers.
 #[async_test]
+#[cfg_attr(
+    feature = "experimental-hadron",
+    ignore = "written for joins by Welcome; not ported to joins by external commit"
+)]
 async fn test_the_welcome_carries_the_gap_since_the_invite() {
     let server = MatrixMockServer::new().await;
     let queue: Queue = Default::default();
@@ -1254,6 +1290,10 @@ async fn test_a_state_change_concurrent_with_a_commit_counts() {
 /// kick of carl (made by a user who had already been kicked) does not, and
 /// alice and carl go on talking.
 #[async_test]
+#[cfg_attr(
+    feature = "experimental-hadron",
+    ignore = "written for joins by Welcome; not ported to joins by external commit"
+)]
 async fn test_two_camps_kicking_each_other_merge_after_the_split() {
     let server = MatrixMockServer::new().await;
     let queue: Queue = Default::default();

@@ -49,10 +49,11 @@ experimental-prelude = []
 experimental-element-recent-emojis = ["matrix-sdk/experimental-element-recent-emojis"]
 experimental-push-secrets = ["matrix-sdk/experimental-push-secrets"]
 # Rooms held by the clients rather than a homeserver (photon), encrypted
-# with MLS (fermion). Each implies the one before; see the features of the
-# same names in `matrix-sdk`.
+# with MLS (fermion) and joined by external commit (hadron). Each implies
+# the one before; see the features of the same names in `matrix-sdk`.
 experimental-photon = ["matrix-sdk/experimental-photon"]
 experimental-fermion = ["experimental-photon", "matrix-sdk/experimental-fermion"]
+experimental-hadron = ["experimental-fermion", "matrix-sdk/experimental-hadron"]
 experimental-x509-identity-verification = ["matrix-sdk-base/experimental-x509-identity-verification", "matrix-sdk/experimental-x509-identity-verification"]
 
 # Disable the minimum rotation period of Megolm sessions (room keys), this is
