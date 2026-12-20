@@ -1342,6 +1342,13 @@ pub(crate) struct State {
     /// The mailboxes we read and the tokens that pay for them.
     #[cfg(feature = "experimental-axion")]
     pub(crate) mailboxes: crate::photon::axion::Mailboxes,
+    /// Where a user said their inbox key in a room has moved to
+    /// ([`inbox::MovedContent`]): the key their member event names, and
+    /// the key to seal to while it still names that one.
+    #[allow(clippy::type_complexity)]
+    moved: std::sync::Mutex<HashMap<(OwnedRoomId, OwnedUserId), (Vec<u8>, Vec<u8>)>>,
+    /// When we last told a user that a key they sealed to has moved.
+    moved_said: std::sync::Mutex<HashMap<(OwnedUserId, Vec<u8>), u64>>,
     /// How many sealed messages we took in, ever (a test probe).
     sealed: AtomicUsize,
     /// Sync messages Olm-encrypted to a device of our own (none, where
@@ -1424,6 +1431,8 @@ impl Default for State {
             inbox_refreshing: Default::default(),
             #[cfg(feature = "experimental-axion")]
             mailboxes: Default::default(),
+            moved: Default::default(),
+            moved_said: Default::default(),
             sealed: AtomicUsize::new(0),
             olm_to_own: AtomicUsize::new(0),
             refusals: AtomicUsize::new(0),

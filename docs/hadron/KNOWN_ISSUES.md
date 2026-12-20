@@ -189,6 +189,19 @@ got the Welcome does. A device that holds no group for the room takes
 any Welcome it can open: that is an ordinary join into an old epoch,
 and the fork rule orders it.
 
+**A KeyPackage from before a user changed their succession key, added
+by a member who does not know their leaf.** A member checks a claimed
+KeyPackage against the leaf it knows the user by (G6). A device that
+took the room up from a copy saved before that user joined knows none,
+and takes what the server serves: a package of a line pinned to a
+succession key the user has since replaced puts a leaf in its tree that
+the user's current leaf does not follow, and it then drops what the
+user seals to it (S4). Seen only in a test that changed the succession
+key twice; the room's other members, who know the leaf, are not
+affected. **open**: check a claimed package against the leaf the user's
+member event names once its state holds one, and remove a leaf the
+member events do not name.
+
 **Locators are self-asserted.** A member who lists another user's mxid
 among its own locators writes events "for" them, makes them count as
 joined (which turns off the invite check of G6 for them), and gets a leaf

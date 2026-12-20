@@ -771,8 +771,8 @@ impl Photon {
     /// opened it (so the epoch is not merely on its way to us), and that
     /// commit was built on an epoch we never held (one we never knew, or
     /// the one our ticket was for; had we held it, either the peer is
-    /// the one behind or we refused its commit) and is numbered no lower
-    /// than our own epoch.
+    /// the one behind or we refused its commit) and is numbered higher
+    /// than our own epoch, or the same with a lower epoch id.
     async fn stranded(&self, room_id: &RoomId, unheld: &[EpochHead]) -> Result<bool> {
         let Some(held) = self.epochs(room_id).await? else { return Ok(true) };
         let number =
@@ -789,8 +789,16 @@ impl Photon {
                 .flatten();
             let Some(content) = content else { return Ok(false) };
             let base = DmlsEpoch(content.base.into_inner());
-            let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
-            if (held.knows(&base) && !held.joined_from(&base, me)) || content.epoch < number {
+            // Commits are authored under the id the room knows us by.
+            let me = self.member_id().await?;
+            if (held.knows(&base) && !held.joined_from(&base, &me)) || content.epoch < number {
+                return Ok(false);
+            }
+            // On an equal footing the peer cannot reach ours either (two
+            // devices that each added themselves with nobody to follow):
+            // the lower epoch id stays where it is, as a fork goes to it,
+            // and the other asks. Both asking would only swap them.
+            if content.epoch == number && head.epoch.as_bytes() > held.current.0.as_slice() {
                 return Ok(false);
             }
         }

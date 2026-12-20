@@ -307,6 +307,15 @@ Open or accepted. None has been exercised with a proof of concept.
   any joined or invited user with up to 320 KiB per request, and the room
   list's activity stamp is taken from `origin_server_ts`, which the sender
   chooses.
+- **Who may fetch a message is judged by one fork's state.** An answer
+  holds back a message sent while its asker was neither joined nor
+  invited, by the state after the last state event before it in the
+  room's order, on whichever fork that was. Where two forks each hold
+  state the other lacks, a message that joins them can be held back from
+  a member the other fork let in, until a state event joins them too. A
+  group's commits are sent to any member who asks, whatever the rows say
+  (a device that cannot fetch a commit cannot follow the group, and a
+  commit says no more of the room than state does).
 - **Repair liveness.** A gap is asked of the device that revealed it; if
   that device is offline the gap waits for another peer's heads.
 - **A relay can strip an event's content** to its redacted form (§4); the
