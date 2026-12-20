@@ -29,6 +29,7 @@ matrix-sdk-test.workspace = true
 matrix-sdk-test-utils.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 matrix-sdk-portable-fs = { workspace = true, features = ["testing"] }
+matrix-sdk-portable-activitypub.workspace = true
 
 [lints]
 workspace = true

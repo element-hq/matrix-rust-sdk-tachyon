@@ -5225,6 +5225,7 @@ dependencies = [
  "matrix-sdk-contentscanner",
  "matrix-sdk-crypto",
  "matrix-sdk-ffi-macros",
+ "matrix-sdk-portable-activitypub",
  "matrix-sdk-portable-atproto",
  "matrix-sdk-portable-fs",
  "matrix-sdk-portable-iroh",
@@ -5347,6 +5348,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "matrix-sdk-portable-activitypub"
+version = "0.21.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "matrix-sdk",
+ "matrix-sdk-common",
+ "matrix-sdk-portable-fs",
+ "matrix-sdk-test",
+ "matrix-sdk-test-utils",
+ "reqwest",
+ "ruma",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "matrix-sdk-portable-atproto"
 version = "0.21.0"
 dependencies = [
@@ -5354,6 +5375,7 @@ dependencies = [
  "bs58",
  "matrix-sdk",
  "matrix-sdk-common",
+ "matrix-sdk-portable-activitypub",
  "matrix-sdk-portable-fs",
  "matrix-sdk-test",
  "matrix-sdk-test-utils",

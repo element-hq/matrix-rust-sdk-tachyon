@@ -17,6 +17,7 @@ SDK depends on none of their libraries.
 | A shared folder | `matrix-sdk-portable-fs` | `Transport` | yes | **built** |
 | atproto spaces | `matrix-sdk-portable-atproto` | `Transport` | yes | **built**, against the spaces alpha |
 | XMPP | `matrix-sdk-portable-xmpp` | `Transport` | yes | **built**, against Prosody |
+| ActivityPub | `matrix-sdk-portable-activitypub` | `Transport` | yes | **built**, against a patched Mastodon 4.7 |
 | Katzenpost Pigeonhole | `matrix-sdk-portable-pigeonhole` | `Transport` | yes | **built**, native only; tested in memory and on Katzenpost mixnets (two users: local and namenlos; a second device: local only) |
 | iroh | `matrix-sdk-portable-iroh` | `Route` | no: a second route for messages, key queries and KeyPackage claims | **built**, native only |
 
@@ -64,7 +65,12 @@ share rooms made from either side (the atproto crate's
 `test_an_atproto_user_and_two_matrix_users_share_rooms`, which needs
 `PORTABLE_MATRIX_HS` and `PORTABLE_ATPROTO_BRIDGE` too), and so do the
 three applications: Bluesky's social-app with this SDK in the browser,
-maser and Element X on iOS, all built for X-Wing.
+maser and Element X on iOS, all built for X-Wing. The bridge has an
+ActivityPub side too (an account on a patched Mastodon server), so a
+room can span three networks: the atproto crate's
+`test_atproto_activitypub_and_matrix_users_share_rooms` (a room made
+from each), and Bluesky's app, Mastodon's web client and maser in one
+room.
 
 An account with no homeserver has no key backup, which the SDK's own
 recovery sets up; its applications use `photon_needs_recovery`,
@@ -335,6 +341,27 @@ The crate links `pigeonhole_protocols`, which is AGPL-3.0-only: so is
 any binary built with it. Nothing else in the workspace depends on it.
 Never bridge these rooms: a bridge would see what the mixnet hides.
 
+### 2.5 ActivityPub
+
+Specified in `../transports/MSC-activitypub.md`. The handle
+`alice@example.social` is `@alice.example.social:activitypub.invalid`
+(Bridgy Fed's way of naming a fediverse user elsewhere).
+A Mastodon server with a small patch keeps three things for an account
+and reads none of them: a record per device (public, in a collection
+the actor's `portableDevices` names, which other servers fetch), a
+mailbox of letters (a `Create` of a `Letter` object to the recipient's
+inbox, between servers) and account data (private, never federated).
+The client talks to its own server as the Social Web CG's draft for
+MLS over ActivityPub has it: it POSTs activities to its actor's outbox
+and reads its actor's `messages` collection, resuming by `seekItem`;
+other servers' actors it reads through `proxyUrl`. Mastodon's streaming
+API tells it of new letters. Each device's last-resort KeyPackage is
+also listed in the draft's `keyPackages`. What hadron needs beyond the
+draft is the device records (device and cross-signing keys), a letter
+type for Matrix to-device events (which are not bare MLS messages) and
+account data. As on atproto, a KeyPackage is the user's last-resort
+one.
+
 ## 3. A route
 
 A second way to a user's devices (`portable::route::Route`, given to
@@ -464,6 +491,7 @@ recovery with the succession key.
 |---|---|---|
 | Folder | whoever can read the folder | whoever can write it: any participant can delete another's inbox, keys or account data (availability only; forgery is caught as on any transport) |
 | atproto | the user's PDS (their own inbox and account space), and each sender's PDS (what that sender wrote) | each repo's owner and PDS |
+| ActivityPub | the user's server and each correspondent's server, as with Matrix: who writes to whom, when and how much, a letter's type and size, the types and sizes of account data. Device ids are inside the letter, which the servers can read but do not route by | the same servers |
 | XMPP | the user's server and each correspondent's server, as with Matrix: who writes to whom, when and how much, the types and sizes of account data | the same servers |
 | Pigeonhole | the group's devices: who a letter is for, its type and size, and the types and sizes of each other's account data. The storage replicas and the network learn neither who is in the group nor who reads or writes when (Katzenpost's claim, not tested here) | a device in the group can say it is a device of any user, once, as its stream's first post (keys that fail cross-signing; the first identity seen for a user nobody has met is taken on trust, as everywhere). It cannot post as a device another stream already is, nor replace that device's keys. Nobody can delete |
 
@@ -521,7 +549,10 @@ recovery with the succession key.
 ## 5. Tests
 
 Each transport's tests are in its crate (`tests/`); the atproto ones
-need `PORTABLE_ATPROTO_PDS` and the XMPP ones `PORTABLE_XMPP_WS`; the
+need `PORTABLE_ATPROTO_PDS`, the XMPP ones `PORTABLE_XMPP_WS` and the
+ActivityPub ones `PORTABLE_AP_NEW_ACCOUNT` (the script that makes an
+account on the rig of two Mastodon servers; two users of different
+servers chat there too); the
 Pigeonhole ones run on an in-memory Pigeonhole unless `PORTABLE_KP_DAEMON`
 names a Katzenpost client daemon. On each transport two users chat and a
 second device typing the recovery key takes up its rooms; on XMPP, another user is refused a user's account data. Over

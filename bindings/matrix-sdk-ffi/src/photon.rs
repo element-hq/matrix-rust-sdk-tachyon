@@ -253,6 +253,26 @@ impl Client {
         Ok(())
     }
 
+    /// Carry this client's hadron traffic over ActivityPub instead of a
+    /// homeserver: `server` is the account's Mastodon server (with the
+    /// portable patch), `acct` its handle (`alice@example.social`), `token`
+    /// an OAuth token of that server with the `read` and `write` scopes.
+    /// The restored session's user id must be
+    /// `@alice=example.social:activitypub.invalid`. `bridge` is the handle
+    /// of a bridge to users of other networks, if any. Call before
+    /// `photon_enable`.
+    pub async fn photon_connect_activitypub(
+        &self,
+        server: String,
+        acct: String,
+        token: String,
+        bridge: Option<String>,
+    ) -> Result<(), ClientError> {
+        use matrix_sdk_portable_activitypub::{ActivityPubConfig, connect};
+        connect(&self.inner, ActivityPubConfig { server, acct, token, bridge }).await?;
+        Ok(())
+    }
+
     /// Hand the atproto transport the session's refreshed access token.
     pub fn photon_set_atproto_token(&self, access_jwt: String) {
         if let Some(transport) = matrix_sdk_portable_atproto::of(&self.inner) {
@@ -264,6 +284,9 @@ impl Client {
     /// once the recovery key has given it to this device.
     pub async fn photon_atproto_publish_identity(&self) -> Result<(), ClientError> {
         if let Some(transport) = matrix_sdk_portable_atproto::of(&self.inner) {
+            transport.publish_identity().await.map_err(matrix_sdk::Error::from)?;
+        }
+        if let Some(transport) = matrix_sdk_portable_activitypub::of(&self.inner) {
             transport.publish_identity().await.map_err(matrix_sdk::Error::from)?;
         }
         Ok(())

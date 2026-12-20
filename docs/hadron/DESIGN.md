@@ -22,7 +22,7 @@ below (§2 to §4), so that it can be read by itself.
 - [`VIRTUAL_CLIENTS.md`](VIRTUAL_CLIENTS.md) gives the reasoning behind
   one leaf per user and how it relates to the IETF draft.
 - [`TRANSPORTS.md`](TRANSPORTS.md) says what hadron needs of a
-  homeserver, what can stand in for one (a folder, atproto, XMPP) and how
+  homeserver, what can stand in for one (a folder, atproto, XMPP, ActivityPub) and how
   devices talk directly (iroh): messages, key queries and KeyPackage
   claims.
 - [`QOS.md`](QOS.md) is a proposal for delivery priority; none of it is
