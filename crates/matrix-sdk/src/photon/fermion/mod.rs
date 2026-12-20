@@ -566,6 +566,7 @@ impl Mls {
 /// Per-client fermion state, inside [`super::PhotonState`].
 pub(crate) struct State {
     mls: Mutex<Option<Mls>>,
+    parked: member::Parked,
     /// How long a partition outlives its epoch's place in the extremity set.
     retire_ms: AtomicU64,
     /// How long a fallback KeyPackage's bundle outlives its successor's
@@ -577,6 +578,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             mls: Default::default(),
+            parked: Default::default(),
             retire_ms: AtomicU64::new(RETIRE_MS),
             key_package_grace_ms: AtomicU64::new(KEY_PACKAGE_GRACE_MS),
         }
@@ -584,6 +586,8 @@ impl Default for State {
 }
 
 pub mod keys;
+pub mod member;
+pub mod transport;
 
 /// An OpenMLS error, as a photon error.
 pub(crate) fn mls_err(error: impl std::fmt::Display) -> Error {
@@ -797,6 +801,26 @@ impl Photon {
         self.with_loaded(|mls| Ok(mls.epochs.get(room_id).cloned())).await
     }
 
+    /// Record the epoch one of our own events is sent under (`epoch`, else
+    /// the room's current one), so its timeline item shows it like a
+    /// received event's (`unsigned.fermion_epoch`).
+    pub(crate) async fn stamp_own(
+        &self,
+        room_id: &RoomId,
+        event_id: &EventId,
+        epoch: Option<&DmlsEpoch>,
+    ) -> Result<()> {
+        let epoch = match epoch {
+            Some(e) => Some(e.clone()),
+            None => self.epochs(room_id).await?.map(|h| h.current),
+        };
+        if let Some(epoch) = epoch {
+            let hex: String = epoch.iter().map(|b| format!("{b:02x}")).collect();
+            self.state().set_epoch_of(event_id.to_owned(), hex);
+        }
+        Ok(())
+    }
+
     /// Debugging: a room's MLS group as this device holds it, as JSON. The
     /// MLS epoch number, the DMLS epochs held (hex ids: current, sibling
     /// extremities, past, tainted), the refused commits, the latest arbiter
@@ -844,6 +868,24 @@ impl Photon {
             },
             "leaves": leaves,
         })))
+    }
+
+    /// Like [`Self::with_group`], on the group as it was at `epoch`: the
+    /// live group if that is its epoch, else a copy loaded from that
+    /// epoch's partition. `None` if we do not hold the epoch.
+    pub(crate) async fn with_group_at<R>(
+        &self,
+        room_id: &RoomId,
+        epoch: &DmlsEpoch,
+        f: impl FnOnce(&mut DmlsGroup, &Provider, &SignatureKeyPair) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let me = self.member_id().await?;
+        self.with_loaded(|mls| {
+            mls.at(room_id, epoch, &[], &me, "", None, false, |g, p, s| {
+                f(g, p, s).map(|r| (r, false))
+            })
+        })
+        .await
     }
 
     /// Create a room's group with us as its only member.

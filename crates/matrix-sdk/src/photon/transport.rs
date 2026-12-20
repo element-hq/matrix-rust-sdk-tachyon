@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::event::PduWire;
 
-/// A room event: the Megolm plaintext inside [`PhotonEncryptedContent`].
+/// A room event: the Megolm plaintext inside [`PhotonEncryptedContent`], or
+/// with fermion the plaintext of an MLS application message.
 #[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[ruma_event(type = "org.matrix.experimental.photon.v1.event", kind = ToDevice)]
 pub struct PhotonEventContent {

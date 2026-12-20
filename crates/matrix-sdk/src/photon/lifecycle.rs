@@ -123,6 +123,7 @@ impl Photon {
         let reached =
             if is_member_key(&member) { vec![Locator::matrix(user_id)] } else { Vec::new() };
         let content = member_content(MembershipState::Invite, None, &reached);
+        let _one_epoch = self.state().sending.lock().await;
         let (invite, recipients) =
             self.author(room_id, "m.room.member", Some(member.as_str()), &content).await?;
         self.inject(room_id, &[&invite]).await?;
@@ -139,6 +140,7 @@ impl Photon {
     pub async fn join(&self, room_id: &RoomId) -> Result<()> {
         let me = self.my_member_in(room_id).await?;
         let content = self.my_member_content(MembershipState::Join).await?;
+        let _one_epoch = self.state().sending.lock().await;
         let (join, recipients) =
             self.author_as(room_id, &me, "m.room.member", Some(me.as_str()), &content).await?;
         // Everything we hold, in canonical order; the join is in there and
@@ -326,7 +328,9 @@ fn raw(value: &impl serde::Serialize) -> serde_json::Result<Box<serde_json::valu
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use matrix_sdk_test::async_test;
-    use ruma::{OwnedUserId, owned_user_id, user_id};
+    #[cfg(not(feature = "experimental-fermion"))]
+    use ruma::OwnedUserId;
+    use ruma::{owned_user_id, user_id};
     use serde_json::json;
     use wiremock::{
         Mock, ResponseTemplate,
@@ -334,10 +338,14 @@ mod tests {
     };
 
     use super::*;
-    use crate::{photon::dag::Verdict, test_utils::logged_in_client_with_server};
+    #[cfg(not(feature = "experimental-fermion"))]
+    use crate::photon::dag::Verdict;
+    use crate::test_utils::logged_in_client_with_server;
 
+    #[cfg(not(feature = "experimental-fermion"))]
     const ALICE: &str = "@alice:example.org";
 
+    #[cfg(not(feature = "experimental-fermion"))]
     fn pdu(
         dag: &RoomDag,
         sender: &str,
@@ -415,6 +423,8 @@ mod tests {
         assert!(banned.is_ok(), "the creator may ban anyone");
     }
 
+    // Joining needs the group under fermion; its integration tests cover it.
+    #[cfg(not(feature = "experimental-fermion"))]
     #[async_test]
     async fn test_invite_bundle_then_join_then_kicked() {
         let (client, server) = logged_in_client_with_server().await;

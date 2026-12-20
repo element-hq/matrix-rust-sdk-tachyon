@@ -8,7 +8,8 @@
 //! unchanged.
 //!
 //! Events are Megolm-encrypted, and control messages (invites, repair)
-//! Olm-encrypted.
+//! Olm-encrypted. With `experimental-fermion` the room has an MLS group
+//! instead, and events are its application messages (see [`fermion`]).
 //!
 //! See `docs/photon/DESIGN.md` for the design.
 
@@ -26,9 +27,10 @@ mod store;
 mod time;
 pub mod transport;
 
+#[cfg(not(feature = "experimental-fermion"))]
+use std::ops::Deref as _;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    ops::Deref as _,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -42,14 +44,15 @@ use matrix_sdk_base::{
     deserialized_responses::{AlgorithmInfo, EncryptionInfo, VerificationLevel, VerificationState},
 };
 use matrix_sdk_common::{executor::spawn, sleep::sleep};
+#[cfg(not(feature = "experimental-fermion"))]
+use ruma::to_device::DeviceIdOrAllDevices;
 use ruma::{
-    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId,
-    RoomId, TransactionId, UserId,
+    DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedEventId, OwnedRoomId,
+    OwnedUserId, RoomId, TransactionId, UserId,
     events::{
         AnySyncStateEvent, StaticEventContent as _, ToDeviceEvent, room::member::MembershipState,
     },
     serde::Raw,
-    to_device::DeviceIdOrAllDevices,
 };
 use serde::Serialize;
 use tokio::sync::Mutex;
@@ -97,9 +100,9 @@ const SHOW_BATCH_DELAY: Duration = Duration::from_millis(50);
 const MAX_SHOWN_TAIL: usize = 64;
 
 /// The most events parked for one room, and the most rooms parked for (or
-/// asked for). Past either, an arrival is dropped: any authenticated user
-/// can make us park, and a dropped event that mattered is a missing parent
-/// the next heads exchange asks for.
+/// asked for, or holding a parked Welcome). Past either, an arrival is
+/// dropped: any authenticated user can make us park, and a dropped event
+/// that mattered is a missing parent the next heads exchange asks for.
 pub(crate) const MAX_PARKED: usize = 4096;
 pub(crate) const MAX_PARKED_ROOMS: usize = 1024;
 
@@ -136,10 +139,24 @@ pub(crate) struct PhotonState {
     /// Events whose parents haven't arrived yet, per room (see
     /// [`MAX_PARKED`]).
     parked: Mutex<HashMap<OwnedRoomId, Vec<Pdu>>>,
+    /// The DMLS epoch (hex) each fermion event was decrypted under, for the
+    /// timeline to show. In memory only: a restart forgets, and the UI
+    /// just shows nothing.
+    // Shortcut: cleared when it reaches EPOCH_OF_CAP entries.
+    pub(crate) epoch_of: std::sync::Mutex<HashMap<OwnedEventId, String>>,
+    /// Held from building an event to encrypting it, and across a commit,
+    /// so an event is encrypted under the epoch it was built in: a commit's
+    /// parents are then all readable before it, and receivers can apply
+    /// commits in DAG order.
+    // Shortcut: one lock per client; per room if sends contend.
+    sending: Mutex<()>,
     /// The device each parked event came from, which holds its ancestry and
     /// so is the one to ask for its missing parents.
     parked_from: Mutex<HashMap<OwnedEventId, OwnedDeviceId>>,
+    #[cfg(not(feature = "experimental-fermion"))]
     handler: OnceLock<[EventHandlerHandle; 3]>,
+    #[cfg(feature = "experimental-fermion")]
+    handler: OnceLock<[EventHandlerHandle; 4]>,
     /// Event ids we asked a peer for, and which device we asked: we may
     /// accept them from any answer until they arrive.
     wanted: Mutex<HashMap<OwnedRoomId, HashMap<OwnedEventId, OwnedDeviceId>>>,
@@ -201,7 +218,26 @@ pub(crate) struct PhotonState {
     fermion: fermion::State,
 }
 
+/// How many events' epochs are remembered before forgetting them all.
+#[cfg(feature = "experimental-fermion")]
+pub(crate) const EPOCH_OF_CAP: usize = 4096;
+
 impl PhotonState {
+    /// The DMLS epoch an event was decrypted under, if we saw it.
+    pub(crate) fn epoch_of(&self, event_id: &EventId) -> Option<String> {
+        self.epoch_of.lock().expect("not poisoned").get(event_id).cloned()
+    }
+
+    /// Remember the DMLS epoch an event was decrypted under.
+    #[cfg(feature = "experimental-fermion")]
+    pub(crate) fn set_epoch_of(&self, event_id: OwnedEventId, epoch: String) {
+        let mut map = self.epoch_of.lock().expect("not poisoned");
+        if map.len() >= EPOCH_OF_CAP {
+            map.clear();
+        }
+        map.insert(event_id, epoch);
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             require_cross_signed: AtomicBool::new(true),
@@ -325,6 +361,17 @@ impl Client {
                     handled(&client, "sync", photon.receive_sync(event, info, claim(&raw))).await;
                 },
             );
+            #[cfg(feature = "experimental-fermion")]
+            let mls = self.add_event_handler(
+                |event: ToDeviceEvent<fermion::transport::FermionEncryptedContent>,
+                 client: Client| async move {
+                    let photon = client.photon();
+                    handled(&client, "mls", photon.receive_mls(event)).await;
+                },
+            );
+            #[cfg(feature = "experimental-fermion")]
+            return [events, invites, sync, mls];
+            #[cfg(not(feature = "experimental-fermion"))]
             [events, invites, sync]
         });
         photon
@@ -424,7 +471,12 @@ impl Photon {
         content: &impl Serialize,
         txn_id: Option<&TransactionId>,
     ) -> Result<OwnedEventId> {
+        let _one_epoch = self.state().sending.lock().await;
         let (pdu, recipients) = self.author(room_id, event_type, state_key, content).await?;
+        // Record the epoch our event goes out under (the `sending` lock
+        // keeps it current) before injecting, as for a received event.
+        #[cfg(feature = "experimental-fermion")]
+        self.stamp_own(room_id, &pdu.event_id, None).await?;
         self.inject_with_txn(room_id, &[&pdu], txn_id).await?;
         self.fan_out(&recipients, &pdu).await?;
         Ok(pdu.event_id)
@@ -705,9 +757,9 @@ impl Photon {
     }
 
     /// Encrypt a PDU once and send the same ciphertext to every eligible
-    /// device of `users`. This is Megolm: our room key is shared with them
-    /// first, and the crypto crate rotates it when a device it was shared
-    /// with is no longer among them.
+    /// device of `users`. Without fermion this is Megolm: our room key is
+    /// shared with them first, and the crypto crate rotates it when a device
+    /// it was shared with is no longer among them.
     pub(crate) async fn fan_out(&self, users: &[OwnedUserId], pdu: &Pdu) -> Result<()> {
         let plaintext = Raw::new(&PhotonEventContent { event: pdu.wire.clone() })
             .map_err(crate::Error::from)?
@@ -724,10 +776,16 @@ impl Photon {
         plaintext: Raw<ruma::events::AnyMessageLikeEventContent>,
     ) -> Result<()> {
         let plaintext = self.stamp(plaintext).await?;
-        self.fan_out_megolm(users, room_id, event_type, plaintext).await
+        #[cfg(feature = "experimental-fermion")]
+        return self.fan_out_mls(users, room_id, event_type, plaintext).await;
+        #[cfg(not(feature = "experimental-fermion"))]
+        {
+            self.fan_out_megolm(users, room_id, event_type, plaintext).await
+        }
     }
 
     /// Megolm-encrypt and send, sharing our room key first.
+    #[cfg(not(feature = "experimental-fermion"))]
     async fn fan_out_megolm(
         &self,
         users: &[OwnedUserId],
@@ -1323,7 +1381,13 @@ impl Photon {
             state: self.state_delta(room_id).await?,
             timeline: tail
                 .iter()
-                .map(|(p, prev)| p.to_sync_event_with(None, prev.as_deref()))
+                .map(|(p, prev)| {
+                    p.to_sync_event_with(
+                        None,
+                        self.state().epoch_of(&p.event_id).as_deref(),
+                        prev.as_deref(),
+                    )
+                })
                 .collect(),
             bump_stamp: pdus.iter().map(|p| p.wire.origin_server_ts.0).max(),
         };
@@ -1387,7 +1451,13 @@ impl Photon {
             timeline: pdus
                 .iter()
                 .zip(&prevs)
-                .map(|(p, prev)| p.to_sync_event_with(txn_id, prev.as_deref()))
+                .map(|(p, prev)| {
+                    p.to_sync_event_with(
+                        txn_id,
+                        self.state().epoch_of(&p.event_id).as_deref(),
+                        prev.as_deref(),
+                    )
+                })
                 .collect(),
             bump_stamp: pdus.iter().map(|p| p.wire.origin_server_ts.0).max(),
         };
@@ -2144,8 +2214,8 @@ mod send_tests {
             .and(path_regex("/_matrix/client/.*/keys/query"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"device_keys": {}})))
             // Three sends, one device-list query (the list is queried once
-            // per user).
-            .expect(1)
+            // per user); none at all when MLS addresses the group's leaves.
+            .expect(if cfg!(feature = "experimental-fermion") { 0 } else { 1 })
             .mount(&server)
             .await;
         let room_id = client.photon().create_room(Some("photon")).await.unwrap();
