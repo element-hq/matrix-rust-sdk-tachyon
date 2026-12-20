@@ -59,6 +59,7 @@ experimental-portable = [
     "experimental-hadron",
     "matrix-sdk/experimental-portable",
     "dep:matrix-sdk-portable-fs",
+    "dep:matrix-sdk-portable-xmpp",
 ]
 experimental-axion = ["experimental-hadron", "matrix-sdk/experimental-axion"]
 experimental-hadron-pq = ["experimental-hadron", "matrix-sdk/experimental-hadron-pq"]
@@ -93,6 +94,7 @@ matrix-sdk = { workspace = true, features = [
 matrix-sdk-base.workspace = true
 matrix-sdk-common.workspace = true
 matrix-sdk-portable-fs = { workspace = true, optional = true }
+matrix-sdk-portable-xmpp = { workspace = true, optional = true }
 matrix-sdk-ffi-macros.workspace = true
 matrix-sdk-sqlite = { workspace = true, optional = true, features = ["uniffi"] }
 matrix-sdk-contentscanner = { workspace = true, features = ["uniffi", "e2e-encryption"] }
