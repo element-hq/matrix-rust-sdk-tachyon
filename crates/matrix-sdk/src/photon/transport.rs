@@ -1,7 +1,7 @@
 //! The to-device wire types photon exchanges.
 
 use ruma::{
-    OwnedRoomId,
+    OwnedEventId, OwnedRoomId,
     events::{macros::EventContent, room::encrypted::RoomEncryptedEventContent},
     serde::Raw,
 };
@@ -40,6 +40,80 @@ pub struct PhotonInviteContent {
     /// Every accepted state event of the room, any order; must contain the
     /// `m.room.create` and the invite itself.
     pub events: Vec<PduWire>,
+}
+
+/// Repair traffic between two members' devices, addressed to one device
+/// (except [`SyncBody::Heads`], which goes to every device of the room).
+/// Olm-encrypted.
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
+#[ruma_event(type = "org.matrix.experimental.photon.v1.sync", kind = ToDevice)]
+pub struct PhotonSyncContent {
+    /// The room this is about.
+    pub room_id: OwnedRoomId,
+    /// What it says. Externally tagged: serde can't buffer the events'
+    /// raw JSON through an internally tagged or flattened enum.
+    pub body: SyncBody,
+}
+
+/// The messages of [`PhotonSyncContent`].
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncBody {
+    /// "These are my extremities." Receivers fetch what they lack and, unless
+    /// this is itself a reply, answer with their own if they differ.
+    Heads {
+        /// Event and state extremities.
+        heads: Vec<OwnedEventId>,
+        /// Set on the answer, so it isn't answered again.
+        #[serde(default)]
+        reply: bool,
+    },
+    /// "Send me these events and their ancestors, back to what I have."
+    GetMissing {
+        /// The events wanted.
+        want: Vec<OwnedEventId>,
+        /// The requester's extremities: stop at their ancestors.
+        have: Vec<OwnedEventId>,
+        /// Events the requester holds without their ancestors (parked): not
+        /// to be sent again, but no sign that it has what came before them.
+        /// Without this a capped answer repeats itself for ever.
+        // Shortcut: every parked id each ask (46 bytes each); send a filter
+        // if rooms park thousands.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        parked: Vec<OwnedEventId>,
+    },
+    /// The answer to [`SyncBody::GetMissing`], nearest first.
+    Events {
+        /// The events.
+        events: Vec<PduWire>,
+        /// Whether the size cap cut the walk short.
+        more: bool,
+        /// Whether another chunk of the same answer follows.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        continued: bool,
+    },
+    /// "I don't have this room": sent by a device that hears about a room it
+    /// holds no DAG for (typically a member's new device).
+    GetRoom,
+    /// The answer to [`SyncBody::GetRoom`]: the room's state DAG, as in an
+    /// invite bundle.
+    Room {
+        /// Every accepted state event.
+        events: Vec<PduWire>,
+    },
+}
+
+impl SyncBody {
+    /// The message kind, for logs.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Heads { .. } => "heads",
+            Self::GetMissing { .. } => "get_missing",
+            Self::Events { .. } => "events",
+            Self::GetRoom => "get_room",
+            Self::Room { .. } => "room",
+        }
+    }
 }
 
 /// The field every photon payload carries with [`device_list_hash`] of its

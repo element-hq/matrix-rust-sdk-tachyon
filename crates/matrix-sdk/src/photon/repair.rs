@@ -1,0 +1,636 @@
+//! Repair: fetching events we missed and bootstrapping rooms on new devices.
+//!
+//! Devices announce their extremities to the room, and ask one peer at a time
+//! for what they lack. Each message is Olm-encrypted to a device. Events
+//! fetched this way are not authenticated by their own sender; they are
+//! accepted only if they are hash-reachable from ids we asked for, so they
+//! carry the same trust as the authenticated event or heads announcement that
+//! cited them.
+
+use std::{collections::HashSet, time::Duration};
+
+use matrix_sdk_base::deserialized_responses::EncryptionInfo;
+use ruma::{
+    DeviceId, OwnedEventId, OwnedUserId, RoomId, UserId,
+    events::{StaticEventContent as _, ToDeviceEvent, room::member::MembershipState},
+    serde::Raw,
+};
+use tracing::{debug, info, instrument, warn};
+
+use super::{
+    Asking, Ingested, Peer, Photon, Result,
+    dag::RoomDag,
+    event::{Pdu, PduWire},
+    members,
+    transport::{PhotonInviteContent, PhotonSyncContent, SyncBody},
+};
+
+/// How long a room's outstanding `get_missing` holds off the next one to
+/// the same peer.
+pub(crate) const ASK_TIMEOUT_MS: u64 = 90_000;
+/// How long it holds off asking any other peer. Shorter than the timeout,
+/// so one peer that cannot answer (its server unreachable, say) does not
+/// keep us from asking others whose heads show them ahead.
+pub(crate) const ASK_PATIENCE_MS: u64 = 30_000;
+
+/// Keeps an answer under the 64 KiB to-device limit after Olm overhead: the
+/// ciphertext is base64, a third bigger than the JSON (a 48 KiB answer
+/// encrypts to about 66 KB).
+const MAX_ANSWER_BYTES: usize = 40 * 1024;
+/// How many such messages one answer may span: the walk runs once and the
+/// requester takes in each chunk while the next is in flight.
+const MAX_ANSWER_CHUNKS: usize = 8;
+
+impl Photon {
+    /// Announce our extremities of every joined photon room to all its
+    /// members' devices, so anyone behind fetches from us and anyone ahead
+    /// tells us. Call on startup and every so often.
+    #[instrument(skip(self), fields(me = ?self.client.user_id()))]
+    pub async fn resync(&self) -> Result<()> {
+        for room in self.client.joined_rooms().into_iter().filter(|r| r.is_photon()) {
+            let room_id = room.room_id();
+            let Some(found) = self
+                .with_dag(room_id, |dag| {
+                    Ok((
+                        heads(dag),
+                        members(dag, &[MembershipState::Join, MembershipState::Invite])?,
+                    ))
+                })
+                .await?
+            else {
+                continue;
+            };
+            let (heads, users) = found;
+            let content = PhotonSyncContent {
+                room_id: room_id.to_owned(),
+                body: SyncBody::Heads { heads, reply: false },
+            };
+            self.send_sync_to_users(&users, &content).await?;
+        }
+        Ok(())
+    }
+
+    /// A repair message arrived.
+    pub(crate) async fn receive_sync(
+        &self,
+        event: ToDeviceEvent<PhotonSyncContent>,
+        info: Option<EncryptionInfo>,
+        claim: Option<String>,
+    ) -> Result<Ingested> {
+        let sender = match self.authenticate(&event.sender, info.as_ref()).await {
+            Ok(sender) => sender,
+            Err(reason) => return Ok(Ingested::Dropped(reason)),
+        };
+        self.check_devices(&sender, claim).await;
+        let Some(device) = self.sender_device(info.as_ref().expect("authenticated")).await else {
+            return Ok(Ingested::Dropped("unknown sender device".into()));
+        };
+        self.on_sync(&sender, device.into(), event.content).await
+    }
+
+    /// A repair message from `sender`, whom its transport has vouched for.
+    pub(crate) async fn on_sync(
+        &self,
+        sender: &UserId,
+        device: Peer,
+        content: PhotonSyncContent,
+    ) -> Result<Ingested> {
+        let sender = sender.to_owned();
+        let PhotonSyncContent { room_id, body } = content;
+        debug!(%sender, device = %device.device_id(), kind = body.kind(), "photon: sync message");
+        match body {
+            SyncBody::Heads { heads, reply } => {
+                self.on_heads(&room_id, &sender, &device, heads, reply).await
+            }
+            SyncBody::GetMissing { mut want, have, parked } => {
+                // The room knows the asker by its member id.
+                let reader = self.member_in(&room_id, &sender).await?;
+                if !self.is_member(&room_id, &sender).await? {
+                    // Someone we removed may still fetch what led up to its
+                    // removal, all of which it saw as a member, so its own
+                    // kick or ban can land instead of parking forever.
+                    let Some(removal) = self.removal(&room_id, &reader).await? else {
+                        return Ok(Ingested::Dropped("not a member".into()));
+                    };
+                    let seen = self.ancestors_among(&room_id, &removal, &want).await?;
+                    want.retain(|id| seen.contains(id));
+                }
+                if self.with_dag(&room_id, |_| Ok(())).await?.is_none() {
+                    return Ok(Ingested::Dropped("unknown room".into()));
+                }
+                let (chunks, more) = self
+                    .events_for(
+                        &room_id,
+                        &want,
+                        &have,
+                        &parked,
+                        MAX_ANSWER_BYTES,
+                        MAX_ANSWER_CHUNKS,
+                        Some(&reader),
+                    )
+                    .await?;
+                let count: usize = chunks.iter().map(Vec::len).sum();
+                debug!(%room_id, to = %sender, count, chunks = chunks.len(), more, "photon: answering get_missing");
+                let last = chunks.len().saturating_sub(1);
+                if chunks.is_empty() {
+                    let body = SyncBody::Events { events: Vec::new(), more, continued: false };
+                    self.send_sync(&device, &room_id, body).await?;
+                }
+                for (i, events) in chunks.into_iter().enumerate() {
+                    let body = SyncBody::Events { events, more, continued: i < last };
+                    self.send_sync(&device, &room_id, body).await?;
+                }
+                Ok(Ingested::Accepted)
+            }
+            SyncBody::Events { events, more, continued } => {
+                self.on_events(&room_id, &device, events, more, continued).await
+            }
+            SyncBody::GetRoom => {
+                if !self.is_member(&room_id, &sender).await? {
+                    return Ok(Ingested::Dropped("not a member".into()));
+                }
+                if self.with_dag(&room_id, |_| Ok(())).await?.is_none() {
+                    return Ok(Ingested::Dropped("unknown room".into()));
+                }
+                let events = self.state_wires(&room_id).await?;
+                self.send_sync(&device, &room_id, SyncBody::Room { events }).await?;
+                Ok(Ingested::Accepted)
+            }
+            SyncBody::Room { events } => self.on_room(&room_id, &device, events).await,
+        }
+    }
+
+    async fn on_heads(
+        &self,
+        room_id: &RoomId,
+        sender: &UserId,
+        device: &Peer,
+        theirs: Vec<OwnedEventId>,
+        reply: bool,
+    ) -> Result<Ingested> {
+        let found = self.with_dag(room_id, |dag| Ok(heads(dag))).await?;
+        let (Some(mine), Some(unknown)) = (found, self.unknown(room_id, &theirs).await?) else {
+            self.request_room(room_id, device).await?;
+            return Ok(Ingested::Accepted);
+        };
+        if !self.is_member(room_id, sender).await? {
+            return Ok(Ingested::Dropped("not a member".into()));
+        }
+        // Heads exchanges are also the safety net for repair that stalled
+        // (a parent asked of a peer that had nothing, or that went quiet
+        // with the request deferred): ask this peer for every parent still
+        // missing, whichever peer the event waiting on it came from.
+        let mut want = unknown;
+        want.extend(self.missing_parents(room_id, None).await?);
+        if !want.is_empty() {
+            self.request_missing(room_id, device, want).await?;
+        }
+        if !reply && mine.iter().any(|id| !theirs.contains(id)) {
+            self.send_sync(device, room_id, SyncBody::Heads { heads: mine, reply: true }).await?;
+        }
+        Ok(Ingested::Accepted)
+    }
+
+    /// Accept fetched events reachable from what we asked for, then retry
+    /// everything parked. If the peer had nothing more to give, gaps in
+    /// `prev_events` are tolerated.
+    pub(crate) async fn on_events(
+        &self,
+        room_id: &RoomId,
+        device: &Peer,
+        events: Vec<PduWire>,
+        more: bool,
+        continued: bool,
+    ) -> Result<Ingested> {
+        // Answers race (several peers asked, heads exchanges crossing), so
+        // trust anything we still want, not just this answer's request.
+        let mut expected: HashSet<OwnedEventId> = self
+            .state()
+            .wanted
+            .lock()
+            .await
+            .get(room_id)
+            .map(|w| w.keys().cloned().collect())
+            .unwrap_or_default();
+        expected.extend(self.missing_parents(room_id, None).await?);
+        expected
+            .extend(self.state().lacking.lock().await.get(room_id).into_iter().flatten().cloned());
+        expected
+            .extend(self.state().holes.lock().await.get(room_id).into_iter().flatten().cloned());
+        let mut pending: Vec<Pdu> = events
+            .into_iter()
+            .filter_map(|wire| Pdu::from_wire(wire).ok())
+            .filter(|pdu| pdu.room_id() == room_id)
+            .collect();
+        let mut verified = Vec::new();
+        loop {
+            let (hit, rest): (Vec<_>, Vec<_>) =
+                pending.into_iter().partition(|p| expected.contains(&p.event_id));
+            pending = rest;
+            if hit.is_empty() {
+                break;
+            }
+            for pdu in &hit {
+                expected.extend(pdu.prev_events.iter().chain(&pdu.prev_state_events).cloned());
+            }
+            verified.extend(hit);
+        }
+        let received = verified.len() + pending.len();
+        if !pending.is_empty() {
+            let ids: Vec<_> = pending.iter().map(|p| p.event_id.clone()).collect();
+            let mut unknown = self.unknown(room_id, &ids).await?.unwrap_or(ids);
+            // Already parked counts as held: a re-sent ancestor, not news.
+            if let Some(parked) = self.state().parked.lock().await.get(room_id) {
+                unknown.retain(|id| !parked.iter().any(|p| &p.event_id == id));
+            }
+            warn!(
+                count = pending.len(),
+                held = pending.len() - unknown.len(),
+                ?unknown,
+                "photon: dropping fetched events nobody asked for"
+            );
+        }
+        debug!(
+            %room_id,
+            from = %device.device_id(),
+            received,
+            more,
+            continued,
+            kept = ?verified.iter().map(|p| &p.event_id).collect::<Vec<_>>(),
+            "photon trace: answer"
+        );
+        // A chunk with more of the same answer behind it keeps the request
+        // outstanding; the last one ends it.
+        let deferred = {
+            let mut asking = self.state().asking.lock().await;
+            let key = (room_id.to_owned(), device.device_id().to_owned());
+            if continued {
+                if let Some(a) = asking.get_mut(&key) {
+                    a.at = ruma::time::Instant::now();
+                }
+                None
+            } else {
+                Some(asking.remove(&key).map(|a| a.deferred).unwrap_or_default())
+            }
+        };
+        let gaps_from = (!more && !continued).then(|| device.device_id());
+        {
+            let mut wanted = self.state().wanted.lock().await;
+            let mut lacking = self.state().lacking.lock().await;
+            if let Some(wanted) = wanted.get_mut(room_id) {
+                for pdu in &verified {
+                    wanted.remove(&pdu.event_id);
+                }
+                // What this peer was asked for and did not send, it has not
+                // got: a gap until someone sends it.
+                if gaps_from.is_some() {
+                    let lacking = lacking.entry(room_id.to_owned()).or_default();
+                    wanted.retain(|id, to| {
+                        let kept = to != device.device_id();
+                        if !kept {
+                            lacking.insert(id.clone());
+                        }
+                        kept
+                    });
+                }
+            }
+            if let Some(lacking) = lacking.get_mut(room_id) {
+                for pdu in &verified {
+                    lacking.remove(&pdu.event_id);
+                }
+            }
+        }
+        {
+            let mut from = self.state().parked_from.lock().await;
+            for pdu in &verified {
+                from.insert(pdu.event_id.clone(), device.device_id().to_owned());
+            }
+        }
+        let got_any = !verified.is_empty();
+        self.park(room_id, verified).await;
+        let live = self.drain_parked(room_id, gaps_from).await?;
+        info!(%room_id, count = live.len(), "photon: repaired");
+        self.show_later(room_id, live).await;
+        let Some(deferred) = deferred else {
+            return Ok(Ingested::Accepted);
+        };
+        // Ask straight away for what's still missing: the rest of this gap
+        // if there's more, and whatever turned up while we waited. An answer
+        // that brought nothing new (we were removed, or the peer won't serve
+        // us) would only bring nothing again, so leave that to heads.
+        let mut still = if got_any {
+            let mut still = self.missing_parents(room_id, Some(device.device_id())).await?;
+            // What a capped answer left out is still owed by this peer. If
+            // it were not asked for again, the answer that ends the exchange
+            // would record it as a gap the peer cannot fill, and whatever
+            // waits on it would stay parked until the next heads exchange.
+            if let Some(wanted) = self.state().wanted.lock().await.get(room_id) {
+                still.extend(
+                    wanted
+                        .iter()
+                        .filter(|(_, to)| *to == device.device_id())
+                        .map(|(id, _)| id.clone()),
+                );
+            }
+            still
+        } else {
+            Vec::new()
+        };
+        let deferred: Vec<_> = deferred.into_iter().collect();
+        still.extend(self.unknown(room_id, &deferred).await?.unwrap_or(deferred));
+        if !still.is_empty() {
+            self.request_missing(room_id, device, still).await?;
+        }
+        Ok(Ingested::Accepted)
+    }
+
+    /// Adopt a room bundle we asked for: joined if the state says our account
+    /// is in the room, an invite shell if it is invited.
+    async fn on_room(
+        &self,
+        room_id: &RoomId,
+        device: &Peer,
+        events: Vec<PduWire>,
+    ) -> Result<Ingested> {
+        if !self.state().asked_rooms.lock().await.remove(room_id) {
+            return Ok(Ingested::Dropped("room bundle nobody asked for".into()));
+        }
+        if self.with_dag(room_id, |_| Ok(())).await?.is_some() {
+            return Ok(Ingested::Ignored("already have the room".into()));
+        }
+        let mxid = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
+        let member = self.member_id().await?;
+        let (mut dag, _) = RoomDag::from_wires(events.clone())?;
+        if dag.room_id() != room_id {
+            return Ok(Ingested::Dropped("bundle's create does not hash to its room id".into()));
+        }
+        let state = dag.current_state()?;
+        let mine = state
+            .get(&("m.room.member".to_owned(), member.to_string()))
+            .or_else(|| state.get(&("m.room.member".to_owned(), mxid.to_string())))
+            .map(|id| dag.get(id))
+            .transpose()?
+            .flatten()
+            .and_then(|pdu| {
+                Some((super::membership_of(&pdu.wire.content)?, pdu.wire.sender.clone()))
+            });
+        match mine {
+            Some((MembershipState::Join, _)) => {
+                let all: Vec<Pdu> = dag.linearize()?.into_iter().cloned().collect();
+                self.insert_dag(dag).await?;
+                self.inject(room_id, &all.iter().collect::<Vec<_>>()).await?;
+                info!(%room_id, from = %device.device_id(), events = all.len(), "photon: bootstrapped room from a peer");
+                let live = self.drain_parked(room_id, None).await?;
+                self.show_later(room_id, live).await;
+                let missing = self.missing_parents(room_id, None).await?;
+                if !missing.is_empty() {
+                    self.request_missing(room_id, device, missing).await?;
+                }
+                Ok(Ingested::Accepted)
+            }
+            Some((MembershipState::Invite, inviter)) => {
+                let bundle = PhotonInviteContent { room_id: room_id.to_owned(), events };
+                self.ingest_invite(&inviter, bundle).await
+            }
+            _ => Ok(Ingested::Dropped("bundle does not show us in the room".into())),
+        }
+    }
+
+    /// Ask `device` for whatever the room's parked events are missing that
+    /// we haven't asked for already.
+    pub(crate) async fn request_parents(&self, room_id: &RoomId, device: &Peer) -> Result<()> {
+        let missing = self.missing_parents(room_id, Some(device.device_id())).await?;
+        self.request_missing(room_id, device, missing).await
+    }
+
+    async fn request_missing(
+        &self,
+        room_id: &RoomId,
+        device: &Peer,
+        mut want: Vec<OwnedEventId>,
+    ) -> Result<()> {
+        let key = (room_id.to_owned(), device.device_id().to_owned());
+        {
+            let mut asking = self.state().asking.lock().await;
+            // One ask per room at a time, for `ASK_PATIENCE_MS`: a peer
+            // answers with everything from what we want back to what we
+            // hold, and asking others meanwhile only has them send the same
+            // again (or, told to stop at what the first is sending, leave
+            // out the ancestry under it, as each peer takes every ancestor
+            // of what we hold as held). Once the patience runs out the ask
+            // stays open, so a late answer is still taken, but it no longer
+            // keeps other peers from being asked.
+            let patience = Duration::from_millis(
+                self.state().ask_patience_ms.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            if asking
+                .iter()
+                .any(|((room, to), a)| room == room_id && *to != key.1 && a.at.elapsed() < patience)
+            {
+                return Ok(());
+            }
+            if let Some(a) = asking.get_mut(&key)
+                && a.at.elapsed()
+                    < Duration::from_millis(
+                        self.state().ask_timeout_ms.load(std::sync::atomic::Ordering::Relaxed),
+                    )
+            {
+                a.deferred.extend(want);
+                return Ok(());
+            }
+            let mut deferred = asking.remove(&key).map(|a| a.deferred).unwrap_or_default();
+            deferred.retain(|id| !want.contains(id));
+            want.extend(deferred);
+            let mut seen = HashSet::new();
+            want.retain(|id| seen.insert(id.clone()));
+            asking.insert(
+                key.clone(),
+                Asking { at: ruma::time::Instant::now(), deferred: HashSet::new() },
+            );
+        }
+        if want.is_empty() {
+            self.state().asking.lock().await.remove(&key);
+            return Ok(());
+        }
+        {
+            let mut wanted = self.state().wanted.lock().await;
+            let wanted = wanted.entry(room_id.to_owned()).or_default();
+            for id in &want {
+                wanted.insert(id.clone(), device.device_id().to_owned());
+            }
+        }
+
+        let mut have = self.with_dag(room_id, |dag| Ok(heads(dag))).await?.unwrap_or_default();
+        for id in self.history_sample(room_id).await? {
+            if !have.contains(&id) {
+                have.push(id);
+            }
+        }
+        let parked: Vec<_> = self
+            .state()
+            .parked
+            .lock()
+            .await
+            .get(room_id)
+            .into_iter()
+            .flatten()
+            .map(|p| p.event_id.clone())
+            .collect();
+        debug!(%room_id, peer = %device.user_id(), device = %device.device_id(), ?want, have = have.len(), parked = parked.len(), "photon: asking for missing events");
+        self.send_sync(device, room_id, SyncBody::GetMissing { want, have, parked }).await
+    }
+
+    pub(crate) async fn request_room(&self, room_id: &RoomId, device: &Peer) -> Result<()> {
+        {
+            let mut asked = self.state().asked_rooms.lock().await;
+            // Shortcut: an unanswered ask is forgotten only when the set
+            // fills; give each an expiry if rooms go unanswered in practice.
+            if asked.len() >= super::MAX_PARKED_ROOMS {
+                asked.clear();
+            }
+            if !asked.insert(room_id.to_owned()) {
+                return Ok(());
+            }
+        }
+        debug!(%room_id, "photon: asking for a room we don't hold");
+        self.send_sync(device, room_id, SyncBody::GetRoom).await
+    }
+
+    /// Which of `ids` aren't in the room's DAG, or `None` if we don't hold
+    /// the room.
+    pub(crate) async fn unknown(
+        &self,
+        room_id: &RoomId,
+        ids: &[OwnedEventId],
+    ) -> Result<Option<Vec<OwnedEventId>>> {
+        self.with_dag(room_id, |dag| {
+            dag.get_all(ids)?;
+            let mut unknown = Vec::new();
+            for id in ids {
+                if !dag.contains(id)? {
+                    unknown.push(id.clone());
+                }
+            }
+            Ok(unknown)
+        })
+        .await
+    }
+
+    /// Parents of parked events (only those from `from`, if given) that are
+    /// neither in the DAG nor parked, and the room's holes.
+    async fn missing_parents(
+        &self,
+        room_id: &RoomId,
+        from: Option<&DeviceId>,
+    ) -> Result<Vec<OwnedEventId>> {
+        let parked = self.state().parked.lock().await.get(room_id).cloned().unwrap_or_default();
+        let parked_ids: HashSet<_> = parked.iter().map(|p| p.event_id.clone()).collect();
+        let sources = self.state().parked_from.lock().await;
+        let mut candidates: HashSet<OwnedEventId> = parked
+            .iter()
+            .filter(|p| from.is_none_or(|d| sources.get(&p.event_id).is_some_and(|s| s == d)))
+            .flat_map(|p| p.prev_events.iter().chain(&p.prev_state_events))
+            .filter(|id| !parked_ids.contains(*id))
+            .cloned()
+            .collect();
+        drop(sources);
+        let holes = self.state().holes.lock().await.get(room_id).cloned().unwrap_or_default();
+        candidates.extend(holes.iter().cloned());
+        let missing = self
+            .with_dag(room_id, |dag| {
+                dag.get_all(&candidates)?;
+                let mut missing = Vec::new();
+                for id in &candidates {
+                    if !dag.contains(id)? {
+                        missing.push(id.clone());
+                    }
+                }
+                Ok(missing)
+            })
+            .await?
+            .unwrap_or_else(|| candidates.iter().cloned().collect());
+        if !holes.is_empty()
+            && let Some(mine) = self.state().holes.lock().await.get_mut(room_id)
+        {
+            mine.retain(|id| missing.contains(id));
+        }
+        Ok(missing)
+    }
+
+    pub(crate) async fn is_member(&self, room_id: &RoomId, user: &UserId) -> Result<bool> {
+        let users: Option<Vec<OwnedUserId>> = self
+            .with_dag(room_id, |dag| {
+                members(dag, &[MembershipState::Join, MembershipState::Invite])
+            })
+            .await?;
+        Ok(users.is_some_and(|users| users.iter().any(|u| u == user)))
+    }
+
+    /// `user`'s current membership event, if it left or was removed.
+    async fn removal(&self, room_id: &RoomId, user: &UserId) -> Result<Option<OwnedEventId>> {
+        let removal = self
+            .with_dag(room_id, |dag| {
+                let state = dag.current_state()?;
+                let removal = state
+                    .get(&("m.room.member".to_owned(), user.to_string()))
+                    .map(|id| dag.get(id))
+                    .transpose()?
+                    .flatten()
+                    .filter(|pdu| {
+                        matches!(
+                            super::membership_of(&pdu.wire.content),
+                            Some(MembershipState::Leave | MembershipState::Ban)
+                        )
+                    });
+                Ok(removal.map(|pdu| pdu.event_id.clone()))
+            })
+            .await?;
+        Ok(removal.flatten())
+    }
+
+    /// Send a repair message to every one of `users`, Olm-encrypted to each
+    /// of their devices.
+    pub(crate) async fn send_sync_to_users(
+        &self,
+        users: &[OwnedUserId],
+        content: &PhotonSyncContent,
+    ) -> Result<()> {
+        self.send_to_users(users, PhotonSyncContent::TYPE, content).await
+    }
+
+    pub(crate) async fn send_sync(
+        &self,
+        device: &Peer,
+        room_id: &RoomId,
+        body: SyncBody,
+    ) -> Result<()> {
+        let content = PhotonSyncContent { room_id: room_id.to_owned(), body };
+        let Peer::Device(device) = device;
+        let failures = self
+            .client
+            .encryption()
+            .encrypt_and_send_raw_to_device(
+                vec![device],
+                PhotonSyncContent::TYPE,
+                self.stamp(Raw::new(&content).map_err(crate::Error::from)?.cast_unchecked())
+                    .await?,
+                self.strategy(),
+            )
+            .await?;
+        if !failures.is_empty() {
+            warn!(?failures, "photon: sync message not delivered");
+        }
+        Ok(())
+    }
+}
+
+/// Event and state extremities.
+fn heads(dag: &mut RoomDag) -> Vec<OwnedEventId> {
+    let mut heads = dag.event_extremities();
+    for id in dag.state_extremities() {
+        if !heads.contains(&id) {
+            heads.push(id);
+        }
+    }
+    heads
+}
