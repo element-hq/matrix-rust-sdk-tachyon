@@ -1,0 +1,367 @@
+/*
+ * Which of two lines of a user's shared leaf takes it from the other
+ * (docs/hadron/INVARIANTS.md S15; `Identity::outranks` in `succeeds`).
+ *
+ * A user's leaf key changes by one key signing for the next, so the
+ * keys form a line. Two devices that each sign for a different next
+ * key from the same key make two lines, which share their keys up to
+ * that one and differ after it (a device the user removed can do this
+ * with the key it kept). A member shown both must choose. It takes the
+ * line whose keys, after the shared one, carry the later witness from
+ * the user's homeserver. The homeserver witnesses a change of key only
+ * for a session that is logged in, and numbers its witnesses upward,
+ * so a device that was logged out cannot get a later one.
+ *
+ * Checked a lemma at a time (about 20 minutes in all; one run of the
+ * whole file did not finish in an hour here):
+ *   for l in $(sed -n 's/^lemma \([a-z_]*\).*/\1/p' leaf_witness.spthy); do
+ *     tamarin-prover --prove=$l leaf_witness.spthy; done
+ * The order of the lemmas matters to the search: each is proved with
+ * those above it.
+ *
+ * A witness is what the code has: the homeserver's signature over the
+ * link's own message (user, generation, next key) and a count. It does
+ * not name the keys before, so it counts on any line that reaches that
+ * key at that generation (see the last lemma).
+ *
+ * The model's own: lines of at most three keys, all of recovery 0, with
+ * no pins (leaf_succession.spthy has those); a witness's count is a
+ * fresh name, and one is later than another if it was issued later; the
+ * homeserver witnesses for a device a thief holds until the leaf moves
+ * on from that device's key, and never after (it is trusted for that);
+ * a move is witnessed as it is made, or never; a member that holds an
+ * identity has checked its last key's signature over it (a premise of
+ * the rules that weigh it, true of every rule that gives it one).
+ */
+theory HadronLeafWitness
+begin
+
+builtins: signing
+
+/* How a member came by what it holds is asked last: no lemma here
+   turns on it, and it has no end. */
+tactic: member_last
+presort: s
+deprio:
+    regex "Member\("
+
+rule User:
+    [ Fr(~msk), Fr(~ssk), Fr(~hs) ]
+  --[ OnlyOnce($U) ]->
+    [ !Master($U, ~msk), !MasterPub($U, pk(~msk)), !SelfSigning($U, ~ssk),
+      !Homeserver($U, ~hs), !HomeserverPub($U, pk(~hs)),
+      Out(<pk(~msk), pk(~ssk), pk(~hs)>),
+      Out(sign(<'ssk', $U, pk(~ssk)>, ~msk)) ]
+
+/* The user's devices: a first key, then up to two moves, each witnessed
+   by their homeserver or not. */
+rule First:
+    let view = <U, pk(~k), 'none', 'none', pk(~k), 'none', 'none'> in
+    [ !SelfSigning(U, ssk), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)), Signed(view) ]->
+    [ Line1(U, pk(~k), ~k), !Leaf(U, ~k), Out(pk(~k)),
+      Out(sign(<'leaf', U, pk(~k)>, ssk)),
+      Out(sign(<'node', view>, ~k)) ]
+
+rule Move1:
+    let view = <U, k0, pk(~k), 'none', pk(~k), ~n, 'none'> in
+    [ Line1(U, k0, old), !Homeserver(U, hs), Fr(~k), Fr(~n) ]
+  --[ HonestKey(U, pk(~k)), Rotated(U, pk(old), pk(~k)), Signed(view),
+      Issued(~n), HonWit(U, ~n, '1', pk(old), pk(~k)) ]->
+    [ Line2(U, k0, pk(~k), ~k, ~n), !Leaf(U, ~k), Out(pk(~k)), Out(~n),
+      Out(sign(<'link', U, '1', pk(~k)>, old)),
+      Out(sign(<'witness', U, '1', pk(~k), ~n>, hs)),
+      Out(sign(<'node', view>, ~k)) ]
+
+rule Move1_unwitnessed:
+    let view = <U, k0, pk(~k), 'none', pk(~k), 'none', 'none'> in
+    [ Line1(U, k0, old), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)), Rotated(U, pk(old), pk(~k)), Signed(view) ]->
+    [ Line2(U, k0, pk(~k), ~k, 'none'), !Leaf(U, ~k), Out(pk(~k)),
+      Out(sign(<'link', U, '1', pk(~k)>, old)),
+      Out(sign(<'node', view>, ~k)) ]
+
+rule Move2:
+    let view = <U, k0, k1, pk(~k), pk(~k), w1, ~n> in
+    [ Line2(U, k0, k1, old, w1), !Homeserver(U, hs), Fr(~k), Fr(~n) ]
+  --[ HonestKey(U, pk(~k)), Rotated(U, pk(old), pk(~k)), Signed(view),
+      Issued(~n), HonWit(U, ~n, '2', pk(old), pk(~k)) ]->
+    [ !Leaf(U, ~k), Out(pk(~k)), Out(~n),
+      Out(sign(<'link', U, '2', pk(~k)>, old)),
+      Out(sign(<'witness', U, '2', pk(~k), ~n>, hs)),
+      Out(sign(<'node', view>, ~k)) ]
+
+rule Move2_unwitnessed:
+    let view = <U, k0, k1, pk(~k), pk(~k), w1, 'none'> in
+    [ Line2(U, k0, k1, old, w1), Fr(~k) ]
+  --[ HonestKey(U, pk(~k)), Rotated(U, pk(old), pk(~k)), Signed(view) ]->
+    [ !Leaf(U, ~k), Out(pk(~k)),
+      Out(sign(<'link', U, '2', pk(~k)>, old)),
+      Out(sign(<'node', view>, ~k)) ]
+
+/* What a thief may take, and have witnessed with a device it took. */
+rule RevealLeaf:       [ !Leaf(U, k) ]        --[ RevLeaf(U, pk(k)) ]->  [ Out(k), !Stolen(U, k) ]
+rule RevealMaster:     [ !Master(U, k) ]      --[ RevMaster(U) ]->       [ Out(k) ]
+rule RevealSelfSigning:[ !SelfSigning(U, k) ] --[ RevSelfSigning(U) ]->  [ Out(k) ]
+
+rule Witness_for_a_thief:
+    [ !Stolen(U, x), !Homeserver(U, hs), In(<g, next>), Fr(~n) ]
+  --[ AdvWit(U, pk(x), ~n), Issued(~n) ]->
+    [ Out(~n), Out(sign(<'witness', U, g, next, ~n>, hs)) ]
+
+/* A line that chains to the master key: !Valid(user, keys, last key). */
+rule Valid_first:
+    [ !MasterPub(U, mpk), In(<ssk, s1, k0, s2>) ]
+  --[ Eq(verify(s1, <'ssk', U, ssk>, mpk), true),
+      Eq(verify(s2, <'leaf', U, k0>, ssk), true) ]->
+    [ !Valid(U, k0, 'none', 'none', k0) ]
+
+rule Valid_link1:
+    [ !Valid(U, k0, 'none', 'none', k0), In(<k1, s>) ]
+  --[ Link(U, k0, k1), Eq(verify(s, <'link', U, '1', k1>, k0), true) ]->
+    [ !Valid(U, k0, k1, 'none', k1) ]
+
+rule Valid_link2:
+    [ !Valid(U, k0, k1, 'none', k1), In(<k2, s>) ]
+  --[ Prefix(U, k0, k1), Link(U, k1, k2), Eq(verify(s, <'link', U, '2', k2>, k1), true) ]->
+    [ !Valid(U, k0, k1, k2, k2) ]
+
+/* What a link's witness counts as: nothing, or the count of one that
+   verifies (`witnessed_from`). */
+rule Unwitnessed:
+    [ In(<U, g, next>) ] --> [ !Slot(U, g, next, 'none') ]
+
+rule Witnessed:
+    [ !HomeserverPub(U, hpk), In(<g, next, n, s>) ]
+  --[ Eq(verify(s, <'witness', U, g, next, n>, hpk), true), WitOk(U, g, next, n) ]->
+    [ !Slot(U, g, next, n) ]
+
+rule Node:
+    [ In(<view, key, s>) ]
+  --[ Eq(verify(s, <'node', view>, key), true), NodeOk(view, key) ]->
+    [ !Node(view, key) ]
+
+/* A member of a room: it holds one identity of the user. */
+rule Member_start:
+    let view = <U, k0, k1, k2, key, w1, w2> in
+    [ !Valid(U, k0, k1, k2, key), !Slot(U, '1', k1, w1), !Slot(U, '2', k2, w2),
+      !Node(view, key) ]
+  --[ Start($V, U, key), OnlyOnce(<$V, U>) ]->
+    [ Member($V, U, k0, k1, k2, key, w1, w2) ]
+
+/* The old key is on the new line: its first, second or third key. */
+rule Member_line_first:
+    let view = <U, old, k1, k2, key, w1, w2> in
+    [ Member(V, U, o0, o1, o2, old, v1, v2),
+      !Valid(U, old, k1, k2, key), !Slot(U, '1', k1, w1), !Slot(U, '2', k2, w2),
+      !Node(view, key) ]
+  --[ Move(V, U, old, key) ]->
+    [ Member(V, U, old, k1, k2, key, w1, w2) ]
+
+rule Member_line_second:
+    let view = <U, k0, old, k2, key, w1, w2> in
+    [ Member(V, U, o0, o1, o2, old, v1, v2),
+      !Valid(U, k0, old, k2, key), !Slot(U, '1', old, w1), !Slot(U, '2', k2, w2),
+      !Node(view, key) ]
+  --[ Move(V, U, old, key) ]->
+    [ Member(V, U, k0, old, k2, key, w1, w2) ]
+
+rule Member_line_third:
+    let view = <U, k0, k1, old, old, w1, w2> in
+    [ Member(V, U, o0, o1, o2, old, v1, v2),
+      !Valid(U, k0, k1, old, old), !Slot(U, '1', k1, w1), !Slot(U, '2', old, w2),
+      !Node(view, old) ]
+  --[ Move(V, U, old, old) ]->
+    [ Member(V, U, k0, k1, old, old, w1, w2) ]
+
+/* `outranks`: the lines part after their first key, and a witness of
+   the new one (of its second key, or of its third) is later than every
+   witness of the old one. */
+rule Member_outranked_from_the_first_by_the_second:
+    let view = <U, k0, a1, a2, key, w1, w2>
+        held = <U, k0, b1, b2, old, v1, v2> in
+    [ Member(V, U, k0, b1, b2, old, v1, v2),
+      !Valid(U, k0, a1, a2, key), !Slot(U, '1', a1, w1), !Slot(U, '2', a2, w2),
+      !Node(view, key), !Node(held, old) ]
+  --[ Neq(a1, b1), Neq(a1, 'none'), Neq(b1, 'none'), Neq(w1, 'none'),
+      Later(w1, v1), Later(w1, v2),
+      BySecond(V, U, old, key), Won(V, U, old, key, w1), Outranked(V, U, old, key), Move(V, U, old, key), HeldNode(held, old), UsedWit(U, '1', a1, w1), UsedLink(U, k0, a1) ]->
+    [ Member(V, U, k0, a1, a2, key, w1, w2) ]
+
+rule Member_outranked_from_the_first_by_the_third:
+    let view = <U, k0, a1, a2, key, w1, w2>
+        held = <U, k0, b1, b2, old, v1, v2> in
+    [ Member(V, U, k0, b1, b2, old, v1, v2),
+      !Valid(U, k0, a1, a2, key), !Slot(U, '1', a1, w1), !Slot(U, '2', a2, w2),
+      !Node(view, key), !Node(held, old) ]
+  --[ Neq(a1, b1), Neq(a1, 'none'), Neq(b1, 'none'), Neq(w2, 'none'),
+      Later(w2, v1), Later(w2, v2),
+      ByThird(V, U, old, key), Won(V, U, old, key, w2), Outranked(V, U, old, key), Move(V, U, old, key), HeldNode(held, old), UsedWit(U, '2', a2, w2), UsedLink(U, k0, a1) ]->
+    [ Member(V, U, k0, a1, a2, key, w1, w2) ]
+
+/* The lines part after their second key. */
+rule Member_outranked_from_the_second:
+    let view = <U, k0, k1, a2, key, w1, w2>
+        held = <U, k0, k1, b2, old, v1, v2> in
+    [ Member(V, U, k0, k1, b2, old, v1, v2),
+      !Valid(U, k0, k1, a2, key), !Slot(U, '1', k1, w1), !Slot(U, '2', a2, w2),
+      !Node(view, key), !Node(held, old) ]
+  --[ Neq(a2, b2), Neq(a2, 'none'), Neq(b2, 'none'), Neq(w2, 'none'),
+      Later(w2, v2),
+      FromSecond(V, U, old, key), Won(V, U, old, key, w2), Outranked(V, U, old, key), Move(V, U, old, key), HeldNode(held, old), UsedWit(U, '2', a2, w2), UsedLink(U, k1, a2) ]->
+    [ Member(V, U, k0, k1, a2, key, w1, w2) ]
+
+restriction equal:  "All x y #i. Eq(x, y)@i ==> x = y"
+restriction differ: "All x y #i. Neq(x, y)@i ==> not (x = y)"
+restriction once:   "All x #i #j. OnlyOnce(x)@i & OnlyOnce(x)@j ==> #i = #j"
+restriction later:
+  "All a b #i. Later(a, b)@i ==> (b = 'none') | (Ex #x #y. Issued(a)@x & Issued(b)@y & y < x)"
+/* The homeserver witnesses nothing for a device after the leaf moved on
+   from the key it holds (it was logged out before). */
+restriction logged_out:
+  "All U x n y #a #b. AdvWit(U, x, n)@a & Rotated(U, x, y)@b ==> a < b"
+
+/* The model runs: the line of a device that was removed takes a member
+   that is behind, and the user's own line, witnessed, takes it back. */
+lemma a_removed_devices_line_takes_a_member_that_is_behind: exists-trace
+  "Ex V U first bad #s #i #r.
+      Start(V, U, first)@s & RevLeaf(U, first)@r & Move(V, U, first, bad)@i
+    & not (Ex #h. HonestKey(U, bad)@h)
+    & (All X x #m. HonestKey(X, x)@m ==> x = first)
+    & (All W X x y #m. Move(W, X, x, y)@m ==> #m = #i)"
+
+lemma the_users_line_takes_the_leaf_back: exists-trace
+  "Ex V U first bad good n #s #j #k #r.
+      Start(V, U, bad)@s & RevLeaf(U, first)@r
+    & HonWit(U, n, '1', first, good)@k
+    & BySecond(V, U, bad, good)@j & Won(V, U, bad, good, n)@j
+    & not (Ex #h. HonestKey(U, bad)@h)
+    & (All X x #m. HonestKey(X, x)@m ==> x = first | x = good)
+    & (All X x #m. RevLeaf(X, x)@m ==> #m = #r)
+    & not (Ex X x y #m. AdvWit(X, x, y)@m)
+    & not (Ex X #m. RevMaster(X)@m) & not (Ex X #m. RevSelfSigning(X)@m)
+    & (All W X x y #m. Move(W, X, x, y)@m ==> #m = #j)"
+
+/* And a device the user has yet to remove, witnessed later, takes it. */
+lemma a_device_not_yet_removed_outranks: exists-trace
+  "Ex V U first a b n #s #j #w.
+      Start(V, U, a)@s & AdvWit(U, first, n)@w
+    & BySecond(V, U, a, b)@j & Won(V, U, a, b, n)@j
+    & (All X x #m. HonestKey(X, x)@m ==> x = first)
+    & (All W X x y #m. Move(W, X, x, y)@m ==> #m = #j)"
+
+/* Where each signature a member checks came from. */
+lemma a_leaf_node_is_signed_by_its_key [reuse]:
+  "All U view key #i #j. NodeOk(view, key)@i & HonestKey(U, key)@j
+    ==> (Ex #k. Signed(view)@k) | (Ex #k. RevLeaf(U, key)@k)"
+
+lemma a_link_is_signed_by_the_key_before [reuse]:
+  "All U a b #i #j. Link(U, a, b)@i & HonestKey(U, a)@j
+    ==> (Ex #k. Rotated(U, a, b)@k) | (Ex #k. RevLeaf(U, a)@k)"
+
+lemma a_third_key_stands_on_a_link_to_the_second [reuse]:
+  "All U a b #i. Prefix(U, a, b)@i ==> (Ex #j. Link(U, a, b)@j)"
+
+/* What the rules that weigh two lines used. */
+lemma what_a_member_holds_was_signed [reuse, heuristic={member_last}]:
+  "All view key #i. HeldNode(view, key)@i ==> (Ex #j. NodeOk(view, key)@j)"
+
+lemma a_witness_that_counted_verified [reuse, heuristic={member_last}]:
+  "All U g next n #i. UsedWit(U, g, next, n)@i ==> (Ex #j. WitOk(U, g, next, n)@j)"
+
+lemma a_line_that_parted_has_a_link [reuse, heuristic={member_last}]:
+  "All U a b #i. UsedLink(U, a, b)@i ==> (Ex #j. Link(U, a, b)@j)"
+
+lemma a_witness_is_the_homeservers [reuse]:
+  "All U g next n #i. WitOk(U, g, next, n)@i
+    ==> (Ex p #j. HonWit(U, n, g, p, next)@j) | (Ex x #j. AdvWit(U, x, n)@j)"
+
+/* What the user's devices do. */
+lemma a_key_moved_to_is_the_users [reuse]:
+  "All U a b #i. Rotated(U, a, b)@i ==> HonestKey(U, b)@i"
+
+lemma a_key_moves_once [reuse]:
+  "All U a b c #i #j. Rotated(U, a, b)@i & Rotated(U, a, c)@j ==> b = c"
+
+lemma a_witnessed_move_is_a_move [reuse]:
+  "All U n g a b #i. HonWit(U, n, g, a, b)@i
+    ==> Rotated(U, a, b)@i & Issued(n)@i & HonestKey(U, b)@i"
+
+lemma a_key_moves_after_it_is_made [reuse]:
+  "All U a b #s #t. HonestKey(U, a)@s & Rotated(U, a, b)@t ==> s < t"
+
+lemma a_count_is_issued_once [reuse]:
+  "All n #i #j. Issued(n)@i & Issued(n)@j ==> #i = #j"
+
+lemma no_key_is_none [reuse]:
+  "All U k #i. HonestKey(U, k)@i ==> not (k = 'none')"
+
+lemma a_key_is_made_once [reuse]:
+  "All U X k #i #j. HonestKey(U, k)@i & HonestKey(X, k)@j ==> #i = #j"
+
+lemma a_witnessed_key_is_signed_for_with_its_witness [reuse]:
+  "All U k0 k1 k2 k w1 w2 n p #i #j.
+      Signed(<U, k0, k1, k2, k, w1, w2>)@i & HonWit(U, n, '1', p, k)@j
+    ==> w1 = n & k1 = k & k2 = 'none' & #i = #j"
+
+lemma a_witnessed_third_key_is_signed_for_with_its_witness [reuse]:
+  "All U k0 k1 k2 k w1 w2 n p #i #j.
+      Signed(<U, k0, k1, k2, k, w1, w2>)@i & HonWit(U, n, '2', p, k)@j
+    ==> w2 = n & k2 = k & #i = #j"
+
+lemma a_witness_is_of_a_second_or_third_key [reuse]:
+  "All U n g p k #i. HonWit(U, n, g, p, k)@i ==> g = '1' | g = '2'"
+
+/* What a line that took the leaf had: a witness later than the one
+   the member's key was moved to with, and a last key that is the
+   witnessed one or stands on it. */
+lemma the_witness_that_won_is_later [reuse, heuristic={member_last}]:
+  "All V U from to w n g p #i #j. Won(V, U, from, to, w)@i & HonWit(U, n, g, p, from)@j
+    ==> (Ex #r. RevLeaf(U, from)@r) | (Ex #a. Issued(w)@a & j < a)"
+
+lemma the_last_key_is_the_second_or_stands_on_it [reuse, heuristic={member_last}]:
+  "All V U from to a1 w #i. BySecond(V, U, from, to)@i & UsedWit(U, '1', a1, w)@i
+    ==> to = a1 | (Ex #j. Link(U, a1, to)@j)"
+
+lemma the_last_key_is_the_third [reuse, heuristic={member_last}]:
+  "All V U from to a2 w #i. ByThird(V, U, from, to)@i & UsedWit(U, '2', a2, w)@i
+    ==> to = a2 | a2 = 'none'"
+
+/*
+ * S15. A member that holds a key the user's devices moved the leaf to
+ * with their homeserver's witness gives it up, to a line that parted
+ * from theirs, only for a key the user's devices made and no thief
+ * holds: unless a thief holds the member's key, or a key of the user's
+ * made after it (of any line of theirs), or had a device witnessed
+ * after it was made (one the leaf had not moved on from: the user has
+ * yet to remove it). So a device that was removed, with every key it
+ * held then, takes nothing back. One lemma for each way two lines are
+ * weighed.
+ */
+lemma a_removed_device_does_not_outrank_where_the_second_keys_witness_counts [heuristic={member_last}]:
+  "All V U from to #i. BySecond(V, U, from, to)@i
+      & (Ex n g p #j. HonWit(U, n, g, p, from)@j)
+    ==> ((Ex #j. HonestKey(U, to)@j) & not (Ex #j. RevLeaf(U, to)@j))
+      | (Ex #j. RevLeaf(U, from)@j)
+      | (Ex x #a #b #c. HonestKey(U, x)@a & HonestKey(U, from)@b & b < a & RevLeaf(U, x)@c)
+      | (Ex x n #a #b. AdvWit(U, x, n)@a & HonestKey(U, from)@b & b < a)"
+
+
+lemma a_removed_device_does_not_outrank_where_the_third_keys_witness_counts [heuristic={member_last}]:
+  "All V U from to #i. ByThird(V, U, from, to)@i
+      & (Ex n g p #j. HonWit(U, n, g, p, from)@j)
+    ==> ((Ex #j. HonestKey(U, to)@j) & not (Ex #j. RevLeaf(U, to)@j))
+      | (Ex #j. RevLeaf(U, from)@j)
+      | (Ex x #a #b #c. HonestKey(U, x)@a & HonestKey(U, from)@b & b < a & RevLeaf(U, x)@c)
+      | (Ex x n #a #b. AdvWit(U, x, n)@a & HonestKey(U, from)@b & b < a)"
+
+
+lemma a_removed_device_does_not_outrank_where_the_lines_part_after_the_second_key [heuristic={member_last}]:
+  "All V U from to #i. FromSecond(V, U, from, to)@i
+      & (Ex n g p #j. HonWit(U, n, g, p, from)@j)
+    ==> ((Ex #j. HonestKey(U, to)@j) & not (Ex #j. RevLeaf(U, to)@j))
+      | (Ex #j. RevLeaf(U, from)@j)
+      | (Ex x #a #b #c. HonestKey(U, x)@a & HonestKey(U, from)@b & b < a & RevLeaf(U, x)@c)
+      | (Ex x n #a #b. AdvWit(U, x, n)@a & HonestKey(U, from)@b & b < a)"
+
+end
