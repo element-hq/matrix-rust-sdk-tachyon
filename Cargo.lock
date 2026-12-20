@@ -4210,6 +4210,7 @@ dependencies = [
  "matrix-sdk-test-utils",
  "mime",
  "mime2ext",
+ "num-bigint",
  "oauth2",
  "oauth2-reqwest",
  "openmls",

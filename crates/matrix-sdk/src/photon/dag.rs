@@ -243,6 +243,10 @@ pub struct RoomDag {
     /// computed from (compared by `Arc` identity), so that a lookup per
     /// member does not parse every member event again.
     pub(crate) locators: Option<(Arc<StateMap>, Arc<identity::MemberLocators>)>,
+    /// A cache of [`crate::photon::axion::mailboxes_in`], kept the same way.
+    #[cfg(feature = "experimental-axion")]
+    pub(crate) mailboxes:
+        Option<(Arc<StateMap>, Arc<BTreeMap<OwnedUserId, (crate::photon::axion::Address, bool)>>)>,
     /// Event times, complete above `complete_after` (entirely if `None`).
     by_time: BTreeMap<String, Placed>,
     complete_after: Option<String>,
@@ -384,6 +388,8 @@ impl RoomDag {
             state_extremities: BTreeSet::new(),
             current_state: None,
             locators: None,
+            #[cfg(feature = "experimental-axion")]
+            mailboxes: None,
             by_time: BTreeMap::new(),
             complete_after,
             open: None,

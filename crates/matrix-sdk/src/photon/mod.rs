@@ -13,6 +13,15 @@
 //!
 //! See `docs/photon/DESIGN.md` for the design.
 
+/// Axion: an unlinkability layer over hadron's shared leaf, removing the
+/// metadata hadron still shows a homeserver (`docs/axion/DESIGN.md`).
+#[cfg(feature = "experimental-axion")]
+pub mod axion;
+/// The axion entry points when axion is off: every message is addressed to
+/// an account.
+#[cfg(all(feature = "experimental-fermion", not(feature = "experimental-axion")))]
+#[path = "axion_off.rs"]
+pub mod axion;
 pub mod dag;
 pub mod ephemeral;
 pub mod event;
@@ -395,6 +404,16 @@ impl Client {
                     handled(&client, "sealed", photon.receive_sealed(event)).await;
                 },
             );
+            // Resume reading the mailboxes a previous session left open.
+            #[cfg(feature = "experimental-fermion")]
+            {
+                let client = self.downgrade();
+                spawn(async move {
+                    if let Some(client) = client.get() {
+                        client.photon().start_mailbox_loop();
+                    }
+                });
+            }
             #[cfg(feature = "experimental-fermion")]
             return [events, invites, sync, welcomes, mls, sealed];
             #[cfg(not(feature = "experimental-fermion"))]
@@ -872,7 +891,16 @@ impl Photon {
         let plaintext = Raw::new(&PhotonEventContent { event: pdu.wire.clone() })
             .map_err(crate::Error::from)?
             .cast_unchecked();
-        self.fan_out_payload(users, &pdu.room_id(), PhotonEventContent::TYPE, plaintext).await
+        // Axion: only an event a user would be notified of (a message,
+        // not state or a commit) wakes their devices.
+        // Shortcut: so an invite, a kick or a call's state does not;
+        // widen by type if they should.
+        #[cfg(feature = "experimental-fermion")]
+        let wake =
+            pdu.wire.state_key.is_none() && pdu.wire.event_type != fermion::arbiter::COMMIT_TYPE;
+        #[cfg(not(feature = "experimental-fermion"))]
+        let wake = false;
+        self.fan_out_payload(users, &pdu.room_id(), PhotonEventContent::TYPE, plaintext, wake).await
     }
 
     /// [`Self::fan_out`] for any plaintext payload of the room.
@@ -882,12 +910,14 @@ impl Photon {
         room_id: &RoomId,
         event_type: &str,
         plaintext: Raw<ruma::events::AnyMessageLikeEventContent>,
+        wake: bool,
     ) -> Result<()> {
         let plaintext = self.stamp(plaintext).await?;
         #[cfg(feature = "experimental-fermion")]
-        return self.fan_out_mls(users, room_id, event_type, plaintext).await;
+        return self.fan_out_mls(users, room_id, event_type, plaintext, wake).await;
         #[cfg(not(feature = "experimental-fermion"))]
         {
+            let _ = wake;
             self.fan_out_megolm(users, room_id, event_type, plaintext).await
         }
     }

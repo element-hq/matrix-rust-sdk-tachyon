@@ -195,7 +195,15 @@ impl Photon {
         // their Welcome are sealed to. Without one there is no invite.
         #[cfg(feature = "experimental-fermion")]
         let package = match self.shared_in(room_id).await {
-            true => Some(self.invited_package(&member, user_id).await?),
+            true => {
+                let (package, mailbox) = self.invited_package(&member, user_id).await?;
+                // The mailbox the room writes to them at until their own
+                // member event names one (`docs/axion/DESIGN.md` §6).
+                if let Some(mailbox) = mailbox {
+                    content[super::axion::MAILBOX] = mailbox;
+                }
+                Some(package)
+            }
             false => None,
         };
         let _one_epoch = self.state().sending.lock().await;

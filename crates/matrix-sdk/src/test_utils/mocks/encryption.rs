@@ -128,6 +128,12 @@ impl MatrixMockServer {
         self.keys.lock().unwrap().devices_to_owner_only = true;
     }
 
+    /// From now on every KeyPackage served by a claim has `field` set to
+    /// `value`, to imitate a server that tampers with what was published.
+    pub fn serve_key_packages_with(&self, field: &str, value: serde_json::Value) {
+        self.keys.lock().unwrap().key_package_meddling = Some((field.to_owned(), value));
+    }
+
     /// Makes the server forget about all the one-time-keys for that device.
     pub fn exhaust_one_time_keys(&self, user_id: OwnedUserId, device_id: OwnedDeviceId) {
         let mut keys = self.keys.lock().unwrap();
@@ -298,7 +304,7 @@ impl MatrixMockServer {
         let token_map = &self.token_to_user_id_map;
 
         Mock::given(method("POST"))
-            .and(path_regex(r"^/_matrix/client/.*/keys/query"))
+            .and(path_regex(r"^/_matrix/client/.*(/keys/|axion\.v1/)query"))
             .respond_with(mock_keys_query(keys.clone(), token_map.clone()))
             .mount(&self.server)
             .await;
@@ -322,7 +328,7 @@ impl MatrixMockServer {
             .await;
 
         Mock::given(method("POST"))
-            .and(path_regex(r"^/_matrix/client/.*/keys/claim"))
+            .and(path_regex(r"^/_matrix/client/.*(/keys/|axion\.v1/)claim"))
             .respond_with(mock_keys_claimed_request(keys.clone()))
             .mount(&self.server)
             .await;
@@ -502,6 +508,48 @@ impl MatrixMockServer {
     ) -> MockGuard {
         self.capture_put_to_device_traffic_counting(senders, to_device_queue, Default::default())
             .await
+    }
+
+    /// Mock axion's `invite` endpoint (`docs/axion/DESIGN.md` §6), which
+    /// delivers a to-device event to every device of a user without naming
+    /// who sent it. The events are queued in `to_device_queue`, as
+    /// [`Self::capture_put_to_device_traffic`] queues what users send.
+    #[cfg(feature = "experimental-photon")]
+    pub async fn capture_axion_invites(
+        &self,
+        to_device_queue: Arc<Mutex<PendingToDeviceMessages>>,
+    ) {
+        let keys = self.keys.clone();
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/.*axion\.v1/invite$"))
+            .respond_with(move |req: &Request| {
+                let body: serde_json::Value = req.body_json().unwrap();
+                let user: OwnedUserId = serde_json::from_value(body["user_id"].clone()).unwrap();
+                let event = json!({
+                    "sender": "@_axion:example.org",
+                    "type": body["type"],
+                    "content": body["content"],
+                });
+                let devices: Vec<OwnedDeviceId> = keys
+                    .lock()
+                    .unwrap()
+                    .device
+                    .get(&user)
+                    .map(|devices| devices.keys().map(|d| d.as_str().into()).collect())
+                    .unwrap_or_default();
+                let mut queue = to_device_queue.lock().unwrap();
+                for device in devices {
+                    queue
+                        .entry(user.clone())
+                        .or_default()
+                        .entry(device)
+                        .or_default()
+                        .push(Raw::new(&event).unwrap().cast_unchecked());
+                }
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            })
+            .mount(&self.server)
+            .await;
     }
 
     /// [`Self::capture_put_to_device_traffic_from`], which also counts the
@@ -1400,6 +1448,7 @@ impl MatrixMockServer {
         }
         let store: Arc<Mutex<Store>> = Default::default();
 
+        let meddling = self.keys.clone();
         let uploads = store.clone();
         let token_map = self.token_to_user_id_map.clone();
         Mock::given(method("POST"))
@@ -1450,7 +1499,7 @@ impl MatrixMockServer {
 
         let claims = store;
         Mock::given(method("POST"))
-            .and(path_regex(r"^/_matrix/client/.*/keys/claim"))
+            .and(path_regex(r"^/_matrix/client/.*(/keys/|axion\.v1/)claim"))
             .and(Mentions)
             .respond_with(move |request: &Request| {
                 #[derive(serde::Deserialize)]
@@ -1480,8 +1529,13 @@ impl MatrixMockServer {
                             held.get(&of(held)?)?.first().cloned()
                         });
                         if let Some((id, raw)) = key {
-                            found[user.as_str()][device.as_str()][id] =
-                                raw.deserialize_as::<serde_json::Value>().unwrap();
+                            let mut served = raw.deserialize_as::<serde_json::Value>().unwrap();
+                            if let Some((field, value)) =
+                                &meddling.lock().unwrap().key_package_meddling
+                            {
+                                served[field.as_str()] = value.clone();
+                            }
+                            found[user.as_str()][device.as_str()][id] = served;
                         }
                     }
                 }

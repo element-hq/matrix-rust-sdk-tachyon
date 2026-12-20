@@ -90,7 +90,8 @@ const SEEN: usize = 1024;
 
 /// A control message sealed to an HPKE key of a user's (their inbox key, a
 /// reply key they gave, or the init key of a KeyPackage of their leaf).
-/// Sent as a plain to-device event to every device of theirs.
+/// Sent as a plain to-device event to every device of theirs, or written
+/// to their mailbox.
 #[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[ruma_event(type = "io.element.hadron.sealed", kind = ToDevice)]
 pub struct SealedContent {
@@ -278,6 +279,8 @@ impl Photon {
     ) -> Result<()> {
         if let Some(key) = self.inbox_key(room_id).await? {
             content[INBOX] = Base64::<ruma::serde::base64::Standard>::new(key).encode().into();
+            // And our mailbox, if our server has mailboxes.
+            self.with_mailbox(room_id, content).await;
         }
         Ok(())
     }
@@ -376,7 +379,8 @@ impl Photon {
     }
 
     /// Send a new member event of ours if the current one names another
-    /// inbox key than ours.
+    /// inbox key than ours, or no mailbox we can read with our leaf's
+    /// current key.
     pub(crate) async fn refresh_inbox(&self, room_id: &RoomId) -> Result<()> {
         let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
         if self.client.get_room(room_id).map(|room| room.state()) != Some(crate::RoomState::Joined)
@@ -385,7 +389,10 @@ impl Photon {
             return Ok(());
         }
         let Some(ours) = self.inbox_key(Some(room_id)).await? else { return Ok(()) };
-        if self.inbox_said(room_id, me).await?.as_ref() == Some(&ours) {
+        // Likewise for our mailbox: our member event names none, or one
+        // of a key our leaf has moved on from.
+        let same_key = self.inbox_said(room_id, me).await?.as_ref() == Some(&ours);
+        if same_key && !self.mailbox_is_stale(room_id).await? {
             return Ok(());
         }
         let member = self.member_id().await?;
@@ -407,7 +414,11 @@ impl Photon {
         }
         let mut content = self.my_member_content(MembershipState::Join).await?;
         self.with_inbox(Some(room_id), &mut content).await?;
-        debug!(%room_id, "hadron: our member event gives another inbox key; saying ours");
+        // Only the mailbox would change, and we could not get one.
+        if same_key && content.get(crate::photon::axion::MAILBOX).is_none() {
+            return Ok(());
+        }
+        debug!(%room_id, same_key, "hadron: our member event gives another inbox key or mailbox; saying ours");
         self.send_event(room_id, "m.room.member", Some(member.as_str()), &content).await?;
         Ok(())
     }
@@ -453,6 +464,11 @@ impl Photon {
     ) -> Result<()> {
         let device = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
         let room_id = &content.room_id;
+        let by_name = matches!(
+            content.body,
+            crate::photon::transport::SyncBody::Invite { .. }
+                | crate::photon::transport::SyncBody::Welcome { .. }
+        );
         if self.inbox_key(Some(room_id)).await?.is_none() {
             return Err(mls_err("no inbox key of ours in the room").into());
         }
@@ -505,6 +521,19 @@ impl Photon {
             ciphertext: Base64::new(sealed.ciphertext.into()),
         };
         let all = [(user.to_owned(), OwnedDeviceId::from(SHARED))].into();
+        let raw = ruma::serde::Raw::new(&content).map_err(crate::Error::from)?.cast_unchecked();
+        // An invite or a Welcome is addressed to a user by name: with
+        // axion it is left for them anonymously, for a token
+        // (`ask_as_nobody`). It is not written to the mailbox their invite
+        // may name: a device of theirs that takes that mailbox up later
+        // starts reading where its log is by then, and would miss it.
+        let all = match by_name {
+            true => all,
+            false => self.deliver(room_id, all, SealedContent::TYPE, &raw, false).await?,
+        };
+        if all.is_empty() {
+            return Ok(());
+        }
         self.send_plain(all, SealedContent::TYPE, &content).await
     }
 
@@ -669,7 +698,19 @@ impl Photon {
         &self,
         event: ToDeviceEvent<SealedContent>,
     ) -> Result<Ingested> {
-        let SealedContent { to, kem, ciphertext } = event.content;
+        self.receive_sealed_content(event.content, Some(&event.sender)).await
+    }
+
+    /// Take in a sealed message. `from` is who the server says sent it;
+    /// `None` if it came by a mailbox or was left anonymously, in which
+    /// case only the signature inside says who sent it
+    /// (`docs/axion/INVARIANTS.md` U9).
+    pub(crate) async fn receive_sealed_content(
+        &self,
+        content: SealedContent,
+        from: Option<&UserId>,
+    ) -> Result<Ingested> {
+        let SealedContent { to, kem, ciphertext } = content;
         let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
         let own_device = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
         if !self.shared_leaf() {
@@ -693,7 +734,9 @@ impl Photon {
                 })
                 .await?
         {
-            return self.receive_from_device(&event.sender, &to, plain).await;
+            // With no sender named (it came by a mailbox), the device's
+            // signature says who sent it.
+            return self.receive_from_device(from.unwrap_or(me), &to, plain).await;
         }
         let plain = self
             .with_loaded(|mls| {
@@ -733,7 +776,7 @@ impl Photon {
             return Ok(Ingested::Dropped("no identity".into()));
         };
         let sender = identity.user_id.clone();
-        if sender != event.sender {
+        if from.is_some_and(|from| from != sender) {
             return Ok(Ingested::Dropped("sealed by another user than sent it".into()));
         }
         let credential = BasicCredential::new(envelope.identity.as_bytes().to_vec()).into();

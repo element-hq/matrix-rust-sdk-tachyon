@@ -111,6 +111,9 @@ struct Keys {
     never_exhausted: std::collections::BTreeSet<(OwnedUserId, OwnedDeviceId)>,
     /// Whether `/keys/query` returns a user's devices only to that user.
     devices_to_owner_only: bool,
+    /// A field and value to set on every KeyPackage served by a claim, if
+    /// any, to imitate a server that tampers with them.
+    key_package_meddling: Option<(String, Value)>,
 }
 
 /// A [`wiremock`] [`MockServer`] along with useful methods to help mocking

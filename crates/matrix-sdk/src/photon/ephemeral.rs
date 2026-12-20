@@ -81,7 +81,7 @@ impl Photon {
         };
         let plaintext =
             Raw::new(&PhotonEphemeralContent { edu }).map_err(crate::Error::from)?.cast_unchecked();
-        self.fan_out_payload(&users, room_id, PhotonEphemeralContent::TYPE, plaintext).await
+        self.fan_out_payload(&users, room_id, PhotonEphemeralContent::TYPE, plaintext, false).await
     }
 
     /// An authenticated typing notice or receipt arrived.

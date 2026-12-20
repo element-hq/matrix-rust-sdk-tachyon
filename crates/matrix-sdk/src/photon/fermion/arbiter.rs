@@ -1044,7 +1044,7 @@ impl Photon {
         &self,
         member: &ruma::UserId,
         user: &ruma::UserId,
-    ) -> Result<KeyPackage> {
+    ) -> Result<(KeyPackage, Option<serde_json::Value>)> {
         let master = self.master_key(user).await?;
         let known = self
             .known_leaf(member, user)
@@ -1062,8 +1062,8 @@ impl Photon {
         // replaced when the leaf moves, if that is met.
         let from = super::Adding::User(user.to_owned());
         for _ in 0..=super::keys::WANTED {
-            let claimed = self.claim_key_packages(std::slice::from_ref(&from)).await?;
-            let Some((_, package)) = claimed.into_iter().next() else { break };
+            let claimed = self.claim_published(std::slice::from_ref(&from)).await?;
+            let Some((_, package, mailbox)) = claimed.into_iter().next() else { break };
             let node = package.leaf_node();
             let bound = master.as_ref().is_some_and(|master| {
                 super::verify_shared(node.credential(), node.signature_key().as_slice(), master)
@@ -1072,7 +1072,7 @@ impl Photon {
             });
             if bound && known.as_ref().is_none_or(|known| super::succeeds(known, node.credential()))
             {
-                return Ok(package);
+                return Ok((package, mailbox));
             }
             warn!(%user, "hadron: a key package that is not their leaf's");
         }
@@ -1510,8 +1510,9 @@ impl Photon {
                 // the injection starts.
                 self.with_loaded(|mls| Ok(mls.note_applied(room_id, &pdu.event_id))).await?;
                 self.inject(room_id, &[&pdu]).await?;
-                let sent =
-                    self.send_encrypted(room_id, devices, ciphertext, &base, ruling.clone()).await;
+                let sent = self
+                    .send_encrypted(room_id, devices, ciphertext, &base, ruling.clone(), false)
+                    .await;
                 (pdu, sent)
             }
             None => {

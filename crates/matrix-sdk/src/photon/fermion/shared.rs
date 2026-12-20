@@ -448,8 +448,8 @@ impl Photon {
         Ok(lowest.as_deref() == Some(own))
     }
 
-    /// Limit how long a copy of our leaf's key is of use (it opens what is
-    /// sealed to our inbox key): drop each key
+    /// Limit how long a copy of our leaf's key is of use (it reads our
+    /// mailboxes and opens what is sealed to our inbox key): drop each key
     /// our leaf has signed with in no room for [`LEAF_KEY_GRACE_MS`], and
     /// move our leaf to a new key once it has signed with one for
     /// [`LEAF_KEY_LIFE_MS`]. Called periodically.
@@ -1466,7 +1466,7 @@ impl Photon {
         }
         let content = LeafContent { room_id: room_id.to_owned(), body };
         let plaintext = Raw::new(&content).map_err(crate::Error::from)?.cast_unchecked();
-        self.fan_out_payload(&[me], &group, LEAF_TYPE, plaintext).await?;
+        self.fan_out_payload(&[me], &group, LEAF_TYPE, plaintext, false).await?;
         Ok(true)
     }
 

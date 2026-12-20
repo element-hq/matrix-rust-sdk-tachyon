@@ -101,6 +101,11 @@ experimental-hadron-shared = ["experimental-hadron"]
 # measure what post-quantum key agreement costs. Not wire compatible with
 # the default ciphersuite.
 experimental-hadron-pq = ["experimental-hadron", "dep:openmls_libcrux_crypto"]
+# Axion: hadron without anything on the homeserver that links a user to a
+# room: traffic goes to anonymous mailboxes, saved rooms to anonymous
+# lockers, and both are paid for with blind tokens. See
+# docs/axion/DESIGN.md.
+experimental-axion = ["experimental-hadron", "dep:num-bigint"]
 
 # Enable experimental support for encrypting state events; see
 # https://github.com/matrix-org/matrix-rust-sdk/issues/5397.
@@ -217,6 +222,7 @@ serde_html_form.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 flate2 = { version = "1.1.9", optional = true }
+num-bigint = { version = "0.4.8", optional = true }
 hmac = { workspace = true, optional = true }
 openmls = { git = "ssh://git@github.com/element-hq/openmls-dmls.git", rev = "773cb8ac2488d2f4827ac6264dcc65547d48674b", optional = true }
 openmls_basic_credential = { git = "ssh://git@github.com/element-hq/openmls-dmls.git", rev = "773cb8ac2488d2f4827ac6264dcc65547d48674b", optional = true }
@@ -250,6 +256,7 @@ gloo-timers = { workspace = true, features = ["futures"] }
 tokio = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
+num-bigint = "0.4.8"
 anyhow.workspace = true
 assert-json-diff.workspace = true
 assert_matches.workspace = true

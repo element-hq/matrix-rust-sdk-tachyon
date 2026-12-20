@@ -46,6 +46,8 @@ pub(crate) async fn relay(
             }
         })
         .await;
+    // With axion, also fetch what is waiting in the recipient's mailboxes.
+    let count = count + recipient.photon().fetch_mailboxes_for_testing().await.unwrap_or(0);
     recipient.photon().flush_for_testing().await;
     count
 }

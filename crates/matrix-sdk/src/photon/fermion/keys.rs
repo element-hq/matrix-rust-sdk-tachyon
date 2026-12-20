@@ -57,6 +57,10 @@ pub struct PublishedKeyPackage {
     /// Whether this is the last-resort package.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fallback: bool,
+    /// Where whoever claims this package may write to its owner
+    /// (`docs/axion/DESIGN.md` §6), if their server has mailboxes.
+    #[serde(rename = "io.element.axion.mailbox", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox: Option<serde_json::Value>,
 }
 
 impl PublishedKeyPackage {
@@ -64,6 +68,9 @@ impl PublishedKeyPackage {
         let mut object = serde_json::json!({ "key": self.key });
         if self.fallback {
             object["fallback"] = true.into();
+        }
+        if let Some(mailbox) = &self.mailbox {
+            object[crate::photon::axion::MAILBOX] = mailbox.clone();
         }
         Ok(to_canonical_value(object).map_err(mls)?.to_string())
     }
@@ -202,6 +209,7 @@ impl Photon {
                     key: Base64::new(bytes),
                     signatures: BTreeMap::new(),
                     fallback,
+                    mailbox: self.reception_mailbox(lifetime_of(fallback)).await,
                 };
                 // One leaf per user: the leaf's own key signs, so the
                 // package says nothing of the device that published it
@@ -282,6 +290,16 @@ impl Photon {
         &self,
         devices: &[super::Adding],
     ) -> Result<Vec<(super::Adding, KeyPackage)>> {
+        let claimed = self.claim_published(devices).await?;
+        Ok(claimed.into_iter().map(|(device, package, _)| (device, package)).collect())
+    }
+
+    /// [`Self::claim_key_packages`], with the mailbox each package was
+    /// published with.
+    pub(crate) async fn claim_published(
+        &self,
+        devices: &[super::Adding],
+    ) -> Result<Vec<(super::Adding, KeyPackage, Option<serde_json::Value>)>> {
         if devices.is_empty() {
             return Ok(Vec::new());
         }
@@ -309,7 +327,7 @@ impl Photon {
                 continue;
             };
             match self.verify_key_package(device, raw).await {
-                Ok(package) => claimed.push((device.clone(), package)),
+                Ok((package, mailbox)) => claimed.push((device.clone(), package, mailbox)),
                 Err(error) => {
                     warn!(user = %device.user_id(), device = %device.device_id(), ?error, "fermion: claimed key package refused");
                 }
@@ -325,7 +343,7 @@ impl Photon {
         &self,
         adding: &super::Adding,
         raw: &Raw<OneTimeKey>,
-    ) -> Result<KeyPackage> {
+    ) -> Result<(KeyPackage, Option<serde_json::Value>)> {
         let published: PublishedKeyPackage = raw.deserialize_as_unchecked()?;
         // A user's (one leaf per user): whichever device published it is
         // not ours to know, and the package's own signature, by a leaf
@@ -357,8 +375,8 @@ impl Photon {
         }
         let leaf = package.leaf_node();
         let key = leaf.signature_key().as_slice();
-        // What comes with a shared leaf's package (whether it is the last
-        // resort) is the leaf's to say.
+        // What comes with a shared leaf's package (where to write to its
+        // owner, whether it is the last resort) is the leaf's to say.
         if adding.device().is_none() {
             let key_id = DeviceKeyId::from_parts(DeviceKeyAlgorithm::Ed25519, super::SHARED.into());
             let signature = published
@@ -401,7 +419,7 @@ impl Photon {
         {
             return Err(mls("key package leaf is not bound to the device"));
         }
-        Ok(package)
+        Ok((package, published.mailbox))
     }
 }
 
@@ -554,6 +572,7 @@ mod tests {
             key: Base64::new(forged),
             signatures: BTreeMap::new(),
             fallback: false,
+            mailbox: None,
         };
         resigned.signatures = bob.photon().sign(&resigned.signable().unwrap()).await.unwrap();
         *served.lock().unwrap() = serde_json::to_value(&resigned).unwrap();

@@ -119,10 +119,11 @@ impl Photon {
         room_id: &RoomId,
         event_type: &str,
         plaintext: Raw<AnyMessageLikeEventContent>,
+        wake: bool,
     ) -> Result<()> {
         let (message, epoch, devices) =
             self.encrypt_mls(users, room_id, event_type, plaintext).await?;
-        self.send_encrypted(room_id, devices, message, &epoch, None).await
+        self.send_encrypted(room_id, devices, message, &epoch, None, wake).await
     }
 
     /// Encrypt a PDU as [`Self::fan_out`] would, without sending: the
@@ -199,6 +200,7 @@ impl Photon {
         message: Vec<u8>,
         epoch: &DmlsEpoch,
         ruling: Option<Ruling>,
+        wake: bool,
     ) -> Result<()> {
         if devices.is_empty() {
             return Ok(());
@@ -210,6 +212,12 @@ impl Photon {
         };
         let content: Raw<serde_json::Value> =
             Raw::new(&content).map_err(crate::Error::from)?.cast_unchecked();
+        // Those with a mailbox in the room are written to there.
+        let devices =
+            self.deliver(room_id, devices, FermionEncryptedContent::TYPE, &content, wake).await?;
+        if devices.is_empty() {
+            return Ok(());
+        }
         // (A recipient may be a user's `*`: the server expands it as it
         // does in an ordinary request.)
         if self.shared_to_device().await {
@@ -251,7 +259,15 @@ impl Photon {
         &self,
         event: ToDeviceEvent<FermionEncryptedContent>,
     ) -> Result<Ingested> {
-        let FermionEncryptedContent { message, epoch, ruling } = event.content;
+        self.receive_mls_content(event.content).await
+    }
+
+    /// An MLS message, however it came.
+    pub(crate) async fn receive_mls_content(
+        &self,
+        content: FermionEncryptedContent,
+    ) -> Result<Ingested> {
+        let FermionEncryptedContent { message, epoch, ruling } = content;
         let message = message.into_inner();
         // A ruling names the ciphertext it was given: one naming another
         // is not this message's.
