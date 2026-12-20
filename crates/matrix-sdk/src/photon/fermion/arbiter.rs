@@ -666,6 +666,10 @@ impl Photon {
         });
     }
 
+    /// The least commit delay of a member whose fork resolutions have
+    /// crossed others' ([`Self::reconcile_delayed`]).
+    const RESTLESS_FLOOR_MS: u64 = 20;
+
     /// Reconcile as the elected committer after `rank` commit delays, unless
     /// one such is already pending for the room.
     async fn reconcile_delayed(&self, room_id: &RoomId, rank: u32) {
@@ -673,7 +677,13 @@ impl Photon {
             let delay = self.state().fermion.commit_delay_ms.load(Ordering::Relaxed);
             // Where our resolutions keep crossing others' (they take longer
             // to arrive than we wait), wait twice as long each time.
-            let restless = self.state().fermion.restless.lock().unwrap().get(room_id).copied();
+            let restless =
+                self.state().fermion.restless.lock().unwrap().get(room_id).map(|(count, _)| *count);
+            // From a floor, so that a client told not to wait at all (the
+            // tests) still gets out of step with the others once its
+            // resolutions cross theirs: doubling no wait is no wait, and
+            // the members would resolve each other's resolutions for ever.
+            let delay = if restless.is_some() { delay.max(Self::RESTLESS_FLOOR_MS) } else { delay };
             let delay = Duration::from_millis(delay)
                 .saturating_mul(rank)
                 .saturating_mul(1 << restless.unwrap_or(0).min(6));
@@ -974,8 +984,21 @@ impl Photon {
                 Err(error) => debug!(%room_id, ?error, "fermion: could not re-issue it"),
             }
         }
-        if !forked {
-            self.state().fermion.restless.lock().unwrap().remove(room_id);
+        // Forgotten only once the room has stayed whole for a while: two
+        // resolutions that crossed arrive one after the other, and the
+        // room is whole between them.
+        {
+            let delay = self.state().fermion.commit_delay_ms.load(Ordering::Relaxed);
+            let mut restless = self.state().fermion.restless.lock().unwrap();
+            if let Some((count, since)) = restless.get_mut(room_id) {
+                let calm = Duration::from_millis(delay.max(Self::RESTLESS_FLOOR_MS))
+                    .saturating_mul(8 << (*count).min(6));
+                if forked {
+                    *since = ruma::time::Instant::now();
+                } else if since.elapsed() > calm {
+                    restless.remove(room_id);
+                }
+            }
         }
         if missing.is_empty() && removals.is_empty() && !forked && !seal_mine {
             // Nothing but our own leaf to move: after a delay, since the
@@ -1024,14 +1047,8 @@ impl Photon {
             }
         }
         if forked {
-            *self
-                .state()
-                .fermion
-                .restless
-                .lock()
-                .unwrap()
-                .entry(room_id.to_owned())
-                .or_default() += 1;
+            let mut restless = self.state().fermion.restless.lock().unwrap();
+            restless.entry(room_id.to_owned()).or_insert((0, ruma::time::Instant::now())).0 += 1;
         }
         let mut claimed = self.claim_key_packages(&missing).await?;
         // A package is checked against the master key the homeserver

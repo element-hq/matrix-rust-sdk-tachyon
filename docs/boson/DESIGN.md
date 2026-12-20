@@ -255,7 +255,9 @@ unruled ones, the lowest epoch id wins. The author of the fork's lowest
 extremity builds the resolution, at once; any other member on the fork
 does so after its rank's delay if that author stays silent. A member that
 keeps ending up resolving forks in a room doubles that delay each time
-(up to 64 times), until the room has one extremity again. Every member
+(up to 64 times, and from at least 20 ms), until the room has kept one
+extremity for a while: two resolutions that crossed arrive one after the
+other, and the room has one extremity in between. Every member
 weighs a fork the same way over what it holds, so a resolution built by a
 member that held less is itself weighed in the next round, and the room
 converges by commits, as §2.3 requires.
