@@ -1,0 +1,792 @@
+//! Forks of a room's MLS group, how they are resolved, and what a
+//! dishonest arbiter or member can do (`docs/boson/DESIGN.md` §2.3 and §3).
+//!
+//! Each fork is built by hand: a committer is cut off from the mock arbiter,
+//! so its commit goes out without a ruling and loses the fork to a ruled
+//! one, and the test decides when each message is delivered. The mock
+//! arbiter rules on every commit reported to it, in the order reported.
+//!
+//! The member elected to resolve a fork (the author of its lowest extremity)
+//! does so as soon as it sees the fork, on a task of its own. So every test
+//! captures all traffic for its whole run, and none asserts on whether that
+//! task has run yet.
+
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, atomic::Ordering},
+};
+
+use matrix_sdk::{
+    Client,
+    photon::fermion::{
+        arbiter::{COMMIT_TYPE, CommitContent},
+        arbiter_room, commit_name,
+    },
+    ruma::{OwnedRoomId, UserId, events::room::message::RoomMessageEventContent, serde::Base64},
+    test_utils::mocks::{
+        MatrixMockServer,
+        encryption::{MockArbiter, PendingToDeviceMessages},
+    },
+};
+use matrix_sdk_test::async_test;
+use serde_json::json;
+
+use super::fermion::{
+    bobs_group, device, group, hold, joined_pair_with, lose, relay, release, resolution_base,
+    timeline_bodies,
+};
+
+type Queue = Arc<Mutex<PendingToDeviceMessages>>;
+
+/// The room's latest commit event: the name the arbiter knows it by, and
+/// the epoch it was built on.
+async fn last_commit(client: &Client, room_id: &OwnedRoomId) -> (String, Vec<u8>) {
+    client
+        .photon()
+        .with_dag_for_testing(room_id, |dag| {
+            let commit = dag
+                .linearize()
+                .unwrap()
+                .into_iter()
+                .rfind(|p| p.wire.event_type == COMMIT_TYPE)
+                .unwrap();
+            let content: CommitContent = serde_json::from_str(commit.wire.content.get()).unwrap();
+            (commit_name(content.commit.as_bytes()), content.base.into_inner())
+        })
+        .await
+}
+
+/// The extremities of the room's epoch DAG as `client` holds it: one per
+/// unresolved branch.
+async fn extremities(client: &Client, room_id: &OwnedRoomId) -> Vec<Vec<u8>> {
+    client.photon().extremities_for_testing(room_id).await
+}
+
+/// Capture every client's to-device traffic for as long as the guard lives.
+async fn capture_all(
+    server: &MatrixMockServer,
+    queue: &Queue,
+    clients: &[&Client],
+) -> impl Drop + use<> {
+    let senders: Vec<&UserId> = clients.iter().map(|c| c.user_id().unwrap()).collect();
+    server.capture_put_to_device_traffic_from(&senders, queue.clone()).await
+}
+
+/// [`relay`] under the name these tests use.
+async fn deliver(server: &MatrixMockServer, queue: &Queue, client: &Client) -> usize {
+    relay(server, queue, client).await
+}
+
+async fn rotate(client: &Client, room_id: &OwnedRoomId) {
+    client.photon().rotate_leaf(room_id).await.unwrap();
+}
+
+/// Cut `client` off from the arbiter while `f` runs, so that what it
+/// commits goes out without a ruling.
+async fn cut_off<F: Future>(arbiter: &MockArbiter, client: &Client, f: F) -> F::Output {
+    arbiter.cut.lock().unwrap().push(client.user_id().unwrap().to_owned());
+    let out = f.await;
+    arbiter.cut.lock().unwrap().retain(|u| u != client.user_id().unwrap());
+    out
+}
+
+/// Make a fork: every client rotates its leaf on the epoch they share.
+/// The first reaches the arbiter, so its commit carries a ruling; the rest
+/// are cut off from it.
+async fn fork(arbiter: &MockArbiter, clients: &[&Client], room_id: &OwnedRoomId) {
+    rotate(clients[0], room_id).await;
+    for client in &clients[1..] {
+        cut_off(arbiter, client, rotate(client, room_id)).await;
+    }
+}
+
+/// Send `ruling` to the room as `courier`, attached to a commit event as
+/// rulings are. The commit's base is an epoch nobody holds, so nobody
+/// applies it: only the ruling is taken from it.
+async fn post_ruling(courier: &Client, room_id: &OwnedRoomId, ruling: serde_json::Value) {
+    let content = json!({
+        "epoch": 99,
+        "commit": "",
+        "base": Base64::<ruma::serde::base64::Standard>::new(vec![0u8; 32]),
+        "ruling": ruling,
+    });
+    courier.photon().send_event(room_id, COMMIT_TYPE, None, &content).await.unwrap();
+}
+
+async fn send(client: &Client, room_id: &OwnedRoomId, text: &str) {
+    client
+        .get_room(room_id)
+        .unwrap()
+        .send(RoomMessageEventContent::text_plain(text))
+        .await
+        .unwrap();
+}
+
+/// Carl, with KeyPackages published, who never commits of his own accord.
+async fn carl_for(server: &MatrixMockServer, alice: &Client, bob: &Client) -> Client {
+    let carl = server.set_up_carl_for_encryption(alice, bob).await;
+    carl.photon().set_require_cross_signed_devices(false);
+    carl.photon().set_commit_delay_ms(u64::MAX / 2);
+    carl.photon().top_up_key_packages().await.unwrap();
+    carl
+}
+
+/// Alice, bob and carl in one room. Alice (leaf 0) makes the commits that
+/// reconcile the group with the room; the others are set never to.
+async fn joined_trio(
+    server: &MatrixMockServer,
+    queue: &Queue,
+) -> (Client, Client, Client, OwnedRoomId, MockArbiter) {
+    let (alice, bob, room_id, arbiter) = joined_pair_with(server, queue).await;
+    let carl = carl_for(server, &alice, &bob).await;
+    {
+        let _traffic = capture_all(server, queue, &[&alice, &bob, &carl]).await;
+        alice.get_room(&room_id).unwrap().invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+        alice.photon().reconcile(&room_id).await.unwrap();
+        deliver(server, queue, &bob).await;
+        deliver(server, queue, &carl).await;
+        carl.get_room(&room_id).unwrap().join().await.unwrap();
+        deliver(server, queue, &alice).await;
+        deliver(server, queue, &bob).await;
+        // Bob may have seen the commit adding carl before the invite it
+        // reacts to, and refused it until the room moved: a reconcile
+        // retries it.
+        bob.photon().reconcile(&room_id).await.unwrap();
+    }
+    let mut all = vec![device(&alice), device(&bob), device(&carl)];
+    all.sort();
+    for client in [&alice, &bob, &carl] {
+        assert_eq!(
+            group(client, &room_id).await,
+            (2, all.clone()),
+            "{}",
+            client.user_id().unwrap()
+        );
+    }
+    (alice, bob, carl, room_id, arbiter)
+}
+
+/// Have every client reconcile and deliver what that sends to the rest,
+/// until two rounds pass with nothing sent, then assert that all hold the
+/// same single extremity.
+async fn settle(
+    server: &MatrixMockServer,
+    queue: &Queue,
+    clients: &[&Client],
+    room_id: &OwnedRoomId,
+) {
+    let mut quiet_rounds = 0;
+    for _ in 0..8 {
+        let mut quiet = true;
+        for client in clients {
+            client.photon().reconcile(room_id).await.unwrap();
+            for other in clients.iter().filter(|c| c.user_id() != client.user_id()) {
+                quiet &= deliver(server, queue, other).await == 0;
+            }
+        }
+        quiet_rounds = if quiet { quiet_rounds + 1 } else { 0 };
+        if quiet_rounds == 2 {
+            break;
+        }
+    }
+    let first = extremities(clients[0], room_id).await;
+    assert_eq!(first.len(), 1, "one extremity");
+    for client in &clients[1..] {
+        assert_eq!(extremities(client, room_id).await, first, "{}", client.user_id().unwrap());
+    }
+}
+
+/// Three concurrent commits on one epoch converge on the branch the arbiter
+/// ruled on, and every member reads the messages sent on all three
+/// branches.
+#[async_test]
+async fn test_a_three_way_fork_converges_on_the_ruled_branch() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, carl, room_id, arbiter) = joined_trio(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+    let all = [&alice, &bob, &carl];
+
+    // Three concurrent rotations on epoch 2, alice's ruled.
+    fork(&arbiter, &all, &room_id).await;
+    for client in all {
+        send(client, &room_id, &format!("from {}", client.user_id().unwrap())).await;
+    }
+    let alices_branch = extremities(&alice, &room_id).await[0].clone();
+    for client in all {
+        assert!(deliver(&server, &queue, client).await >= 4, "two commits and two messages");
+        assert_eq!(timeline_bodies(client, &room_id).await.len(), 3);
+    }
+
+    settle(&server, &queue, &all, &room_id).await;
+    for client in all {
+        assert_eq!(resolution_base(client, &room_id).await, alices_branch);
+        assert_eq!(group(client, &room_id).await.0, 4);
+    }
+    send(&carl, &room_id, "merged").await;
+    assert_eq!(deliver(&server, &queue, &alice).await, 1);
+    assert_eq!(deliver(&server, &queue, &bob).await, 1);
+    assert_eq!(timeline_bodies(&alice, &room_id).await.last().unwrap(), "merged");
+    assert_eq!(timeline_bodies(&bob, &room_id).await.last().unwrap(), "merged");
+}
+
+/// Two members that each resolve the same fork, without seeing the other's
+/// resolution, fork again; that second fork is ruled on and resolved like
+/// any other.
+#[async_test]
+async fn test_a_fork_of_a_fork_collapses() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+    let both = [&alice, &bob];
+
+    // A fork, seen by both. The ruling alice's commit carries names her
+    // branch; the elected resolver resolves on it when it gets round to it.
+    fork(&arbiter, &both, &room_id).await;
+    let (e2a, e2b) = (extremities(&alice, &room_id).await, extremities(&bob, &room_id).await);
+    let (resolver, other) = if e2a[0] < e2b[0] { (&alice, &bob) } else { (&bob, &alice) };
+    for client in both {
+        assert_eq!(deliver(&server, &queue, client).await, 1);
+    }
+
+    // The other rotates before any resolution reaches it: a resolution of
+    // its own, on the ruled branch too. It cannot reach the arbiter just
+    // then, so the arbiter never hears of it and the ruling the resolver
+    // sees still names the branch it holds; the resolver's resolution
+    // forks the other's.
+    arbiter.cut.lock().unwrap().push(other.user_id().unwrap().to_owned());
+    rotate(other, &room_id).await;
+    assert_eq!(resolution_base(other, &room_id).await, e2a[0]);
+    let others_resolution = extremities(other, &room_id).await[0].clone();
+    resolver.photon().reconcile(&room_id).await.unwrap();
+    assert_eq!(resolution_base(resolver, &room_id).await, e2a[0]);
+    let resolvers_resolution = extremities(resolver, &room_id).await[0].clone();
+    assert_ne!(others_resolution, resolvers_resolution);
+    arbiter.cut.lock().unwrap().clear();
+
+    // The fork of resolutions is ruled like any other (the first reported
+    // wins) and collapses to one extremity, built on a resolution.
+    settle(&server, &queue, &both, &room_id).await;
+    let base = resolution_base(other, &room_id).await;
+    assert!(base == others_resolution || base == resolvers_resolution, "built on a resolution");
+    assert_eq!(group(&alice, &room_id).await.0, 4);
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(4));
+}
+
+/// A commit made while a fork is open resolves the fork, and is built on
+/// the branch the arbiter ruled on, not on the committer's own branch.
+#[async_test]
+async fn test_a_rotation_during_a_fork_builds_on_the_ruled_branch() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+
+    fork(&arbiter, &[&alice, &bob], &room_id).await;
+    let alices_branch = extremities(&alice, &room_id).await[0].clone();
+    assert_eq!(deliver(&server, &queue, &bob).await, 1);
+
+    // Bob rotates: the resolution (his rotation, or the one his task made
+    // first if he is the fork's elected resolver) is built on alice's
+    // branch (the ruling's), not his own, and the commit on it is ruled
+    // in turn.
+    rotate(&bob, &room_id).await;
+    assert_eq!(resolution_base(&bob, &room_id).await, alices_branch);
+    assert_eq!(extremities(&bob, &room_id).await.len(), 1);
+    assert!(bob.photon().ruling_for_testing(&room_id).await.map(|(i, _)| i) >= Some(2));
+}
+
+/// A resolver that learns from the arbiter of a ruled commit it does not
+/// hold waits for it once. When that commit arrives, its branch, the only
+/// ruled one, wins the fork.
+#[async_test]
+async fn test_a_ruled_commit_on_its_way_wins_the_fork_when_it_arrives() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, carl, room_id, arbiter) = joined_trio(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+
+    // Carl commits and the arbiter rules on it; alice and bob have not
+    // seen his commit when, cut off from the arbiter, they fork between
+    // themselves.
+    rotate(&carl, &room_id).await;
+    let mut carls = [hold(&queue, &alice), hold(&queue, &bob)];
+    for client in [&alice, &bob] {
+        cut_off(&arbiter, client, rotate(client, &room_id)).await;
+    }
+    let (e2a, e2b) = (extremities(&alice, &room_id).await, extremities(&bob, &room_id).await);
+    for client in [&alice, &bob] {
+        assert_eq!(deliver(&server, &queue, client).await, 1);
+    }
+    let (resolver, carls) =
+        if e2a[0] < e2b[0] { (&alice, &mut carls[0]) } else { (&bob, &mut carls[1]) };
+
+    // The resolver asks the arbiter what is latest before resolving: a
+    // ruled commit it does not hold is on its way, so it waits one delay
+    // for it, once (its spawned reconcile may have been that once, in
+    // which case this one resolves the two unruled branches).
+    resolver.photon().reconcile(&room_id).await.unwrap();
+
+    // Carl's commit reaches it: a fork whose only ruled branch is carl's,
+    // which wins; whoever's turn it is resolves on it (carl has not seen
+    // the fork, so this member does when its delay is up).
+    release(&queue, resolver, std::mem::take(carls));
+    assert_eq!(deliver(&server, &queue, resolver).await, 1);
+    assert!(extremities(resolver, &room_id).await.len() >= 2);
+    resolver.photon().reconcile_now_for_testing(&room_id).await.unwrap();
+    assert_eq!(extremities(resolver, &room_id).await.len(), 1);
+    assert_eq!(resolution_base(resolver, &room_id).await, extremities(&carl, &room_id).await[0]);
+}
+
+/// An arbiter cannot stall committers by ruling, every time it is asked,
+/// on a new commit that nobody made. A committer waits for a ruled commit
+/// it does not hold only once for each commit it actually receives, so the
+/// phantom rulings cost one delay.
+#[async_test]
+async fn test_an_arbiter_naming_phantoms_cannot_stall_a_commit() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+    arbiter.phantoms.store(true, Ordering::Relaxed);
+
+    let before = extremities(&alice, &room_id).await;
+    rotate(&alice, &room_id).await;
+    assert_eq!(extremities(&alice, &room_id).await, before, "waited once");
+    rotate(&alice, &room_id).await;
+    assert_ne!(extremities(&alice, &room_id).await, before, "then committed anyway");
+    // Receiving alice's commit allows bob one more wait, and no more.
+    assert_eq!(deliver(&server, &queue, &bob).await, 1);
+    let before = extremities(&bob, &room_id).await;
+    rotate(&bob, &room_id).await;
+    assert_eq!(extremities(&bob, &room_id).await, before);
+    rotate(&bob, &room_id).await;
+    assert_ne!(extremities(&bob, &room_id).await, before);
+}
+
+/// A commit that arrives without a ruling is reported to the arbiter by
+/// each member that receives it, and all get the same ruling. If the
+/// arbiter will not rule on a commit, every member sees that refusal, not
+/// only the commit's author.
+#[async_test]
+async fn test_an_unruled_commit_is_reported_by_whoever_receives_it() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, carl, room_id, arbiter) = joined_trio(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+
+    cut_off(&arbiter, &carl, rotate(&carl, &room_id)).await;
+    let (name, _) = last_commit(&carl, &room_id).await;
+    assert_ne!(alice.photon().ruling_for_testing(&room_id).await.map(|r| r.1), Some(name.clone()));
+    assert_eq!(deliver(&server, &queue, &alice).await, 1);
+    assert_eq!(alice.photon().ruling_for_testing(&room_id).await.map(|r| r.1), Some(name.clone()));
+
+    // The arbiter censors it: bob, receiving it next, sees the refusal.
+    arbiter.censored.lock().unwrap().push(name.clone());
+    assert_eq!(bob.photon().unruled_for_testing(), 0);
+    assert_eq!(deliver(&server, &queue, &bob).await, 1);
+    assert_eq!(bob.photon().unruled_for_testing(), 1);
+    assert_ne!(bob.photon().ruling_for_testing(&room_id).await.map(|r| r.1), Some(name));
+}
+
+/// Rotate `client`'s leaf until a commit goes out. A committer that learns
+/// from the arbiter of a ruled commit it does not hold waits once for it
+/// before committing anyway.
+async fn rotate_through_the_wait(client: &Client, room_id: &OwnedRoomId) {
+    let before = extremities(client, room_id).await;
+    for _ in 0..4 {
+        rotate(client, room_id).await;
+        if extremities(client, room_id).await != before {
+            return;
+        }
+    }
+    panic!("never committed");
+}
+
+/// A member that is far behind commits on an old epoch, and the arbiter
+/// rules on that commit after a branch of commits built on the same epoch
+/// but before the branch's latest commit. The fork goes to the branch that
+/// was ruled on first, not to the extremity that was ruled on first, so a
+/// late commit cannot reset the room to an old epoch (`docs/boson/DESIGN.md`
+/// §3.2).
+#[async_test]
+async fn test_a_late_commit_on_an_old_epoch_does_not_unseat_the_branch_ruled_before_it() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, carl, room_id, _arbiter) = joined_trio(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+
+    // Alice commits twice, both ruled; bob follows, carl hears nothing.
+    rotate(&alice, &room_id).await;
+    rotate(&alice, &room_id).await;
+    assert_eq!(deliver(&server, &queue, &bob).await, 2);
+    let _stale = hold(&queue, &carl);
+
+    // Carl commits on the epoch he is still at: ruled, after alice's two.
+    rotate_through_the_wait(&carl, &room_id).await;
+    let carls = hold(&queue, &alice);
+    assert_eq!(carls.len(), 1);
+
+    // Alice commits again: ruled after carl's.
+    rotate_through_the_wait(&alice, &room_id).await;
+    let alices = extremities(&alice, &room_id).await;
+    assert_eq!(alices.len(), 1);
+
+    // Carl's commit reaches alice: a fork of her branch of three ruled
+    // commits against his one, ruled before her latest but after her
+    // first. Her branch wins; carl's rotation is redone on it.
+    release(&queue, &alice, carls);
+    assert_eq!(deliver(&server, &queue, &alice).await, 1);
+    assert_eq!(extremities(&alice, &room_id).await.len(), 2);
+    alice.photon().reconcile_now_for_testing(&room_id).await.unwrap();
+    assert_eq!(extremities(&alice, &room_id).await.len(), 1);
+    assert_eq!(resolution_base(&alice, &room_id).await, alices[0]);
+}
+
+/// When the arbiter rotates its signing key, members fetch its keys again
+/// and go on verifying its rulings; no ruling is dropped.
+#[async_test]
+async fn test_a_rotated_arbiter_key_is_fetched_again() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+
+    // A fork resolved on the ruling, which primes the key cache.
+    fork(&arbiter, &[&alice, &bob], &room_id).await;
+    settle(&server, &queue, &[&alice, &bob], &room_id).await;
+    let (first, _) = alice.photon().ruling_for_testing(&room_id).await.unwrap();
+
+    // The arbiter rotates its key. The next fork's rulings are signed by
+    // the new one, which the cached keys do not verify: fetched again, they
+    // do, and nobody drops a ruling.
+    arbiter.rotate_key();
+    fork(&arbiter, &[&alice, &bob], &room_id).await;
+    settle(&server, &queue, &[&alice, &bob], &room_id).await;
+    let (second, _) = alice.photon().ruling_for_testing(&room_id).await.unwrap();
+    assert!(second > first, "no new ruling verified after the key rotation");
+    for client in [&alice, &bob] {
+        assert_eq!(client.photon().dropped_rulings_for_testing(), 0);
+    }
+}
+
+/// Clients of the arbiter's own homeserver can verify its rulings.
+/// Synapse's notary returns no keys from `/_matrix/key/v2/query` when asked
+/// for its own server name, so a client falls back to
+/// `/_matrix/key/v2/server`, where a homeserver serves its own keys.
+#[async_test]
+async fn test_the_arbiters_own_clients_verify_its_rulings_without_a_notary() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+
+    // After the rotation the cached key does not verify new rulings, and
+    // the notary returns no keys when asked again.
+    arbiter.no_notary.store(true, Ordering::Relaxed);
+    arbiter.rotate_key();
+    fork(&arbiter, &[&alice, &bob], &room_id).await;
+    settle(&server, &queue, &[&alice, &bob], &room_id).await;
+    assert!(alice.photon().ruling_for_testing(&room_id).await.is_some(), "no ruling verified");
+    for client in [&alice, &bob] {
+        assert_eq!(client.photon().dropped_rulings_for_testing(), 0);
+    }
+}
+
+/// A second ruling with an index already used, naming a different commit,
+/// proves that the arbiter equivocated. The member that sees it stops
+/// following rulings, and later forks still resolve by the rule for rooms
+/// without an arbiter (`docs/boson/DESIGN.md` §3.4 and §3.5).
+#[async_test]
+async fn test_an_equivocating_arbiter_is_ignored_from_then_on() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+
+    // A fork resolved on the ruling, which both hold.
+    fork(&arbiter, &[&alice, &bob], &room_id).await;
+    settle(&server, &queue, &[&alice, &bob], &room_id).await;
+    let (index, canonical) = alice.photon().ruling_for_testing(&room_id).await.unwrap();
+
+    // Bob posts a second ruling with that index, naming something else,
+    // signed by the arbiter (the arbiter equivocated; bob only relays it).
+    // Alice verifies it, sees the conflict, and stops following rulings.
+    let second = arbiter.sign(
+        alice.user_id().unwrap().server_name().as_str(),
+        json!({ "room_id": arbiter_room(&room_id), "index": index, "canonical": "elsewhere", "ts": 2 }),
+    );
+    post_ruling(&bob, &room_id, second).await;
+    assert_eq!(deliver(&server, &queue, &alice).await, 1);
+    assert_eq!(alice.photon().equivocations_for_testing(), 1);
+    assert_eq!(alice.photon().ruling_for_testing(&room_id).await, Some((index, canonical)));
+
+    // The next fork still resolves, by the rule for a room without an
+    // arbiter.
+    fork(&arbiter, &[&alice, &bob], &room_id).await;
+    settle(&server, &queue, &[&alice, &bob], &room_id).await;
+    assert_eq!(alice.photon().equivocations_for_testing(), 1);
+}
+
+/// A ruling whose `prev` is not the hash of the ruling a member already
+/// holds for the preceding index counts as an equivocation.
+#[async_test]
+async fn test_a_ruling_off_the_chain_is_an_equivocation() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+
+    fork(&arbiter, &[&alice, &bob], &room_id).await;
+    settle(&server, &queue, &[&alice, &bob], &room_id).await;
+    let (index, canonical) = alice.photon().ruling_for_testing(&room_id).await.unwrap();
+
+    // The next ruling names the canonical alice already holds, which any
+    // honest chain may, but its `prev` is not the ruling she holds: the
+    // arbiter keeps a second chain for someone else. One broken link is
+    // enough to convict it.
+    let next = arbiter.sign(
+        alice.user_id().unwrap().server_name().as_str(),
+        json!({ "room_id": arbiter_room(&room_id), "index": index + 1, "canonical": canonical, "prev": "elsewhere", "ts": 2 }),
+    );
+    post_ruling(&bob, &room_id, next).await;
+    assert_eq!(deliver(&server, &queue, &alice).await, 1);
+    assert_eq!(alice.photon().equivocations_for_testing(), 1);
+    assert_eq!(alice.photon().ruling_for_testing(&room_id).await, Some((index, canonical)));
+}
+
+/// The ruling the arbiter gives a committer travels in the commit event, so
+/// members that never contacted the arbiter hold it too.
+#[async_test]
+async fn test_a_commit_carries_its_ruling() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, _) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+
+    // Alice commits; the arbiter's acceptance comes with a signed ruling,
+    // which rides in the commit event, so bob (who asked the arbiter
+    // nothing) holds it too.
+    rotate(&alice, &room_id).await;
+    assert_eq!(deliver(&server, &queue, &bob).await, 1);
+    let (commit, _) = last_commit(&alice, &room_id).await;
+    assert_eq!(bob.photon().ruling_for_testing(&room_id).await.map(|(_, c)| c), Some(commit));
+    assert_eq!(bob.photon().equivocations_for_testing(), 0);
+}
+
+/// If the member elected to resolve a fork never does, another member
+/// resolves it after a delay, on the ruled branch.
+#[async_test]
+async fn test_a_fork_whose_resolver_is_gone_is_resolved_by_the_rest() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+    for client in [&alice, &bob] {
+        client.photon().set_commit_delay_ms(0);
+    }
+
+    // A fork whose elected resolver never sees it (its deliveries are
+    // lost, so to the room it looks offline). The other member resolves
+    // on the ruled branch after its fallback delay (zero here).
+    fork(&arbiter, &[&alice, &bob], &room_id).await;
+    let (e2a, e2b) = (extremities(&alice, &room_id).await, extremities(&bob, &room_id).await);
+    let (resolver, other) = if e2a[0] < e2b[0] { (&alice, &bob) } else { (&bob, &alice) };
+    lose(&queue, resolver);
+    assert_eq!(deliver(&server, &queue, other).await, 1);
+    let ruled = e2a[0].clone();
+    for _ in 0..50 {
+        if extremities(other, &room_id).await.len() == 1 {
+            break;
+        }
+        other.photon().reconcile(&room_id).await.unwrap();
+        matrix_sdk_common::sleep::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(extremities(other, &room_id).await.len(), 1, "the fallback never resolved");
+    assert_eq!(resolution_base(other, &room_id).await, ruled);
+}
+
+/// A ruling that the arbiter did not sign is ignored, and the fork resolves
+/// on the branch the arbiter did rule on.
+#[async_test]
+async fn test_a_forged_ruling_is_ignored() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+
+    // Bob posts a "ruling" naming his own branch, signed by nobody, before
+    // alice has even seen the fork.
+    fork(&arbiter, &[&alice, &bob], &room_id).await;
+    let alices_branch = extremities(&alice, &room_id).await[0].clone();
+    let (bobs_commit, _) = last_commit(&bob, &room_id).await;
+    let forged = json!({
+        "room_id": arbiter_room(&room_id),
+        "index": 99,
+        "canonical": bobs_commit,
+        "ts": 1,
+        "signatures": { "example.org": { "ed25519:mock": "bm90IGEgc2lnbmF0dXJl" } },
+    });
+    post_ruling(&bob, &room_id, forged).await;
+    for client in [&alice, &bob] {
+        assert!(deliver(&server, &queue, client).await >= 1);
+    }
+    // (Alice reports bob's unruled commit herself when it reaches her, so
+    // it may well be ruled by now: by the arbiter, not at 99.)
+    assert_ne!(alice.photon().ruling_for_testing(&room_id).await.map(|(i, _)| i), Some(99));
+
+    settle(&server, &queue, &[&alice, &bob], &room_id).await;
+    assert_eq!(resolution_base(&alice, &room_id).await, alices_branch);
+    assert_eq!(resolution_base(&bob, &room_id).await, alices_branch);
+}
+
+/// A fork can be resolved while nobody can reach the arbiter. The arbiter
+/// then rules on the next commit, built on a resolution it never heard of,
+/// like any other.
+#[async_test]
+async fn test_a_commit_after_a_heal_is_ruled_on_the_resolution() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+
+    // A fork the arbiter heard of (alice's branch canonical), resolved
+    // while nobody could reach the arbiter, so the arbiter hears nothing
+    // of the resolution.
+    fork(&arbiter, &[&alice, &bob], &room_id).await;
+    arbiter
+        .cut
+        .lock()
+        .unwrap()
+        .extend([alice.user_id().unwrap().to_owned(), bob.user_id().unwrap().to_owned()]);
+    settle(&server, &queue, &[&alice, &bob], &room_id).await;
+    assert_eq!(group(&alice, &room_id).await.0, 3);
+
+    // The arbiter is back. Alice commits on the resolution it never heard
+    // of. It rules on her commit like any other (it does not validate
+    // what it orders), so the latest ruling names the latest commit.
+    arbiter.cut.lock().unwrap().clear();
+    rotate(&alice, &room_id).await;
+    let (latest, _) = last_commit(&alice, &room_id).await;
+    assert_eq!(alice.photon().ruling_for_testing(&room_id).await.map(|(_, c)| c), Some(latest));
+}
+
+/// A commit from a kicked user's device, which the arbiter rules on because
+/// it cannot tell members from non-members, is applied by no member.
+#[async_test]
+async fn test_a_kicked_device_moves_nobody() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, carl, room_id, _arbiter) = joined_trio(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+
+    // Alice kicks carl; carl never hears of it and keeps his leaf.
+    alice.get_room(&room_id).unwrap().kick_user(carl.user_id().unwrap(), None).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    lose(&queue, &carl);
+    deliver(&server, &queue, &bob).await;
+
+    // Carl commits. The arbiter cannot tell him from a member and rules on
+    // it, but it moves no member: the DAG soft-fails an event from a user
+    // who is not joined, and a commit from a device the room does not want
+    // is refused at the merge point.
+    rotate(&carl, &room_id).await;
+    deliver(&server, &queue, &bob).await;
+    assert_eq!(extremities(&bob, &room_id).await.len(), 1);
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(3));
+}
+
+/// When the commit removing a kicked user's device is on the branch that
+/// loses a fork, the device is removed again on the branch that wins.
+#[async_test]
+async fn test_a_kick_on_the_losing_branch_is_redone_on_the_canonical_one() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, carl, room_id, arbiter) = joined_trio(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+
+    // Bob's rotation is ruled; alice's kick of carl, cut off, forks it.
+    rotate(&bob, &room_id).await;
+    alice.get_room(&room_id).unwrap().kick_user(carl.user_id().unwrap(), None).await.unwrap();
+    cut_off(&arbiter, &alice, alice.photon().reconcile(&room_id)).await.unwrap();
+    assert_eq!(group(&alice, &room_id).await.1.len(), 2);
+    assert_eq!(deliver(&server, &queue, &bob).await, 2, "the kick and the commit");
+    assert!(deliver(&server, &queue, &alice).await >= 1);
+    assert!(deliver(&server, &queue, &carl).await >= 2);
+    assert_eq!(bobs_group(&carl, &room_id).await, None, "carl is out on alice's branch");
+
+    // The resolution lands on bob's branch, where carl is still a leaf, and
+    // removes him again (in the resolution itself if bob resolves, since he
+    // sees the difference; a commit later if alice does).
+    settle(&server, &queue, &[&alice, &bob], &room_id).await;
+    let mut two = vec![device(&alice), device(&bob)];
+    two.sort();
+    assert_eq!(group(&alice, &room_id).await.1, two);
+    assert_eq!(group(&bob, &room_id).await.1, two);
+    assert!(group(&bob, &room_id).await.0 >= 4, "resolved on bob's branch, then removed");
+    assert_eq!(bobs_group(&carl, &room_id).await, None);
+}
+
+/// A device added on the branch that loses a fork is added again on the
+/// winning branch, with a new Welcome.
+#[async_test]
+async fn test_an_add_on_the_losing_branch_is_rewelcomed() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let carl = carl_for(&server, &alice, &bob).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+
+    // Bob's rotation is ruled; alice, cut off, adds carl on a fork of it.
+    rotate(&bob, &room_id).await;
+    alice.get_room(&room_id).unwrap().invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    cut_off(&arbiter, &alice, alice.photon().reconcile(&room_id)).await.unwrap();
+    deliver(&server, &queue, &carl).await;
+    assert_eq!(bobs_group(&carl, &room_id).await, Some(2), "joined on alice's branch");
+    carl.get_room(&room_id).unwrap().join().await.unwrap();
+    deliver(&server, &queue, &alice).await;
+    deliver(&server, &queue, &bob).await;
+
+    // The resolution lands on bob's branch, without carl; alice re-adds him
+    // with a fresh Welcome, and he starts over on the canonical branch.
+    settle(&server, &queue, &[&alice, &bob, &carl], &room_id).await;
+    let mut all = vec![device(&alice), device(&bob), device(&carl)];
+    all.sort();
+    assert_eq!(group(&alice, &room_id).await.1, all);
+    assert_eq!(group(&carl, &room_id).await, group(&bob, &room_id).await);
+    send(&carl, &room_id, "third time lucky").await;
+    assert_eq!(deliver(&server, &queue, &alice).await, 1);
+    assert_eq!(deliver(&server, &queue, &bob).await, 1);
+    assert_eq!(timeline_bodies(&alice, &room_id).await.last().unwrap(), "third time lucky");
+    assert_eq!(timeline_bodies(&bob, &room_id).await.last().unwrap(), "third time lucky");
+}
+
+/// In a fork two commits deep on each side, every member reads the messages
+/// sent on both branches, and the fork resolves on the ruled branch.
+#[async_test]
+async fn test_a_deep_fork_keeps_every_branchs_messages() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+
+    // Each side rotates twice, chatting at each epoch, before hearing from
+    // the other; bob is cut off from the arbiter meanwhile.
+    for client in [&alice, &bob] {
+        for n in 1..=2 {
+            cut_off(&arbiter, &bob, rotate(client, &room_id)).await;
+            send(client, &room_id, &format!("{} at {n}", client.user_id().unwrap())).await;
+        }
+    }
+    let alices_branch = extremities(&alice, &room_id).await[0].clone();
+    for client in [&alice, &bob] {
+        assert_eq!(deliver(&server, &queue, client).await, 4);
+        assert_eq!(timeline_bodies(client, &room_id).await.len(), 4);
+    }
+
+    settle(&server, &queue, &[&alice, &bob], &room_id).await;
+    assert_eq!(resolution_base(&alice, &room_id).await, alices_branch);
+    assert_eq!(group(&alice, &room_id).await.0, 4);
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(4));
+}

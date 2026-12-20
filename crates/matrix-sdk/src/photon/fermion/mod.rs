@@ -42,7 +42,8 @@ use openmls_traits::{
     types::SignatureScheme,
 };
 use ruma::{
-    DeviceId, EventId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
+    DeviceId, EventId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId,
+    RoomId, UserId,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -187,6 +188,13 @@ pub(crate) struct Epochs {
     /// without it.
     #[serde(default)]
     pub(crate) equivocated: bool,
+    /// Whether we are waiting one delay for a commit the arbiter's latest
+    /// rulings named that we do not hold. Cleared when a commit is
+    /// applied: each wait is paid for by a commit that arrived, so an
+    /// arbiter naming phantoms costs one delay per real commit, not a
+    /// delay per name.
+    #[serde(default)]
+    pub(crate) waited: bool,
 }
 
 /// A verified ruling, as [`Epochs::rulings`] keeps it.
@@ -227,7 +235,14 @@ impl Epochs {
             refused: Vec::new(),
             rulings: Vec::new(),
             equivocated: false,
+            waited: false,
         }
+    }
+
+    /// Whether we hold the epoch the arbiter calls `name` (as an
+    /// extremity, in the past, or tainted).
+    pub(crate) fn holds_named(&self, name: &str) -> bool {
+        self.started.iter().any(|(e, _, n)| n == name && self.holds(e))
     }
 
     /// The index of the ruling naming `epoch`'s commit, if we hold one and
@@ -400,6 +415,7 @@ impl Epochs {
             return true;
         }
         self.refused.retain(|r| r.event_id != event_id);
+        self.waited = false;
         // Never forget a commit whose base we still hold: the DAG walk
         // would apply it again, onto a past epoch, and open a fork of the
         // room as it was then. Each applied commit opened one epoch, which
@@ -794,6 +810,13 @@ pub(crate) struct State {
     /// How many commits we refused, ever (a test probe: a refusal is
     /// forgotten once the commit merges).
     refusals: AtomicUsize,
+    /// How many rulings failed to verify, ever (a test probe).
+    dropped_rulings: AtomicUsize,
+    /// How many arbiter equivocations we saw, ever (a test probe).
+    equivocations: AtomicUsize,
+    /// How many commits we held that the arbiter would not rule when we
+    /// reported them, ever (a test probe; see `Photon::rule_unruled`).
+    unruled: AtomicUsize,
     parked: member::Parked,
     inline_limit: blob::InlineLimit,
     /// The room our Welcomes claim to be for, if a test says so.
@@ -811,6 +834,9 @@ pub(crate) struct State {
     /// How many forks in a row we resolved in each room without seeing it
     /// whole in between: what the wait before the next doubles by.
     restless: std::sync::Mutex<BTreeMap<OwnedRoomId, u32>>,
+    /// Each arbiter's verified signing keys (current and old) and when the
+    /// key object said they stop being valid (ms since the Unix epoch).
+    server_keys: Mutex<BTreeMap<OwnedServerName, (Vec<vodozemac::Ed25519PublicKey>, u64)>>,
 }
 
 impl Default for State {
@@ -819,6 +845,9 @@ impl Default for State {
             mls: Default::default(),
             reconciling: Default::default(),
             refusals: AtomicUsize::new(0),
+            dropped_rulings: AtomicUsize::new(0),
+            equivocations: AtomicUsize::new(0),
+            unruled: AtomicUsize::new(0),
             parked: Default::default(),
             inline_limit: Default::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -828,6 +857,7 @@ impl Default for State {
             key_package_grace_ms: AtomicU64::new(KEY_PACKAGE_GRACE_MS),
             delayed: Default::default(),
             restless: Default::default(),
+            server_keys: Default::default(),
         }
     }
 }
@@ -1291,6 +1321,24 @@ impl Photon {
     #[cfg(any(test, feature = "testing"))]
     pub fn refusals_for_testing(&self) -> usize {
         self.state().fermion.refusals.load(Ordering::Relaxed)
+    }
+
+    /// Test access to how many rulings failed to verify, ever.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn dropped_rulings_for_testing(&self) -> usize {
+        self.state().fermion.dropped_rulings.load(Ordering::Relaxed)
+    }
+
+    /// Test access to how many commits we held the arbiter would not rule.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn unruled_for_testing(&self) -> usize {
+        self.state().fermion.unruled.load(Ordering::Relaxed)
+    }
+
+    /// Test access to how many arbiter equivocations we saw, ever.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn equivocations_for_testing(&self) -> usize {
+        self.state().fermion.equivocations.load(Ordering::Relaxed)
     }
 
     /// Test access to a room's group.

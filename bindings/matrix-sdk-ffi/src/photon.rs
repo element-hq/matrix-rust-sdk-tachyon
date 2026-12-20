@@ -25,6 +25,11 @@ impl Client {
         Ok(())
     }
 
+    /// Whether rooms created from now on name an arbiter (the default).
+    pub fn photon_set_arbiter_rooms(&self, arbiter: bool) {
+        self.inner.photon().set_arbiter_rooms(arbiter);
+    }
+
     /// Create a photon room and return its id. Invite, join, send and kick
     /// then work through the ordinary room APIs.
     pub async fn photon_create_room(&self, name: Option<String>) -> Result<String, ClientError> {

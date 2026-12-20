@@ -197,6 +197,9 @@ pub(crate) struct PhotonState {
     /// Only talk to devices cross-signed by their owner (and require our own
     /// cross-signing). Off in tests.
     require_cross_signed: AtomicBool,
+    /// Whether rooms we create name an arbiter on our homeserver. Without
+    /// one, forks resolve by epoch id (MSC §5.5).
+    arbiter_rooms: AtomicBool,
     /// Each user's eligible devices, cached because verifying their
     /// cross-signing for every message is expensive. A user's entry is
     /// dropped whenever a key query returns them.
@@ -241,6 +244,7 @@ impl PhotonState {
     pub(crate) fn new() -> Self {
         Self {
             require_cross_signed: AtomicBool::new(true),
+            arbiter_rooms: AtomicBool::new(true),
             ask_patience_ms: AtomicU64::new(repair::ASK_PATIENCE_MS),
             ask_timeout_ms: AtomicU64::new(repair::ASK_TIMEOUT_MS),
             ..Default::default()
@@ -447,6 +451,17 @@ impl Photon {
 
     fn require_cross_signed(&self) -> bool {
         self.state().require_cross_signed.load(Ordering::Relaxed)
+    }
+
+    /// Whether rooms created from now on name an arbiter (default). Without
+    /// one, forks resolve by epoch id (MSC §5.5).
+    pub fn set_arbiter_rooms(&self, arbiter: bool) {
+        self.state().arbiter_rooms.store(arbiter, Ordering::Relaxed);
+    }
+
+    #[cfg_attr(not(feature = "experimental-fermion"), allow(dead_code))]
+    pub(crate) fn arbiter_rooms(&self) -> bool {
+        self.state().arbiter_rooms.load(Ordering::Relaxed)
     }
 
     /// Test access to a room's DAG.

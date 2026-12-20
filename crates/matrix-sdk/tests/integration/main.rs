@@ -37,6 +37,8 @@ mod encryption;
 mod event_cache;
 #[cfg(feature = "experimental-fermion")]
 mod fermion;
+#[cfg(feature = "experimental-fermion")]
+mod fermion_fork;
 mod has_encrypted_rooms;
 mod latest_event;
 mod matrix_auth;

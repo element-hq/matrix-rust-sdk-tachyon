@@ -9,6 +9,25 @@
 //! DAG as `org.matrix.experimental.fermion.v1.commit` after the membership
 //! and device changes it reacts to, and each added device is sent a
 //! Welcome, Olm-encrypted.
+//!
+//! The arbiter is the homeserver named in the room's arbiter state event,
+//! which counts only if the room's creator sent it. It judges nothing: a
+//! committer reports its commit's name before fanning out and gets back a
+//! signed *ruling*, the arbiter's receipt saying the commit is the Nth it
+//! has heard of in the room, which rides in the commit's event
+//! ([`CommitContent::ruling`]) so every member who receives the commit
+//! holds it. A commit made cut off from the arbiter carries no ruling, and
+//! whoever receives it reports it. Concurrent commits fork; the fork is
+//! resolved by the author of its lowest extremity, on the branch the
+//! arbiter heard of first ([`super::Epochs::winner`]), and a branch
+//! without a ruling loses to any with one. A ruling's authority is its
+//! signature, checked against the arbiter's federation signing key, not
+//! its courier; rulings that contradict each other are an equivocation,
+//! after which the arbiter's rulings are ignored for the room. The arbiter
+//! never joins the group and cannot read a commit; every receiver
+//! validates every commit's membership changes itself (see
+//! [`super::member`]), so a commit from a stranger or a kicked device gets
+//! a ruling like any other and is refused by everyone.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,18 +39,24 @@ use matrix_sdk_common::{executor::spawn, sleep::sleep};
 use openmls::prelude::*;
 use openmls_traits::{dmls_traits::DmlsEpoch, types::SignatureScheme};
 use ruma::{
-    OwnedRoomId, OwnedUserId, RoomId,
+    OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName,
+    canonical_json::to_canonical_value,
     events::{StaticEventContent as _, macros::EventContent, room::member::MembershipState},
     serde::Base64,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, instrument, warn};
+use vodozemac::{Ed25519PublicKey, Ed25519Signature};
 
-use super::{Wanted, blob::Blob, device_of, mls_err};
+use super::{Wanted, blob::Blob, device_of, mls_err, now_ms};
 use crate::{
     encryption::identities::Device,
     photon::{Photon, Result, event::PduWire, members},
 };
+
+/// The state event naming the arbiter server; sent by the creator at
+/// genesis and honoured only if the creator sent it.
+pub const ARBITER_TYPE: &str = "org.matrix.experimental.fermion.v1.arbiter";
 
 /// A commit, as a room event.
 pub const COMMIT_TYPE: &str = "org.matrix.experimental.fermion.v1.commit";
@@ -39,6 +64,72 @@ pub const COMMIT_TYPE: &str = "org.matrix.experimental.fermion.v1.commit";
 /// How much of the commit's ancestry a Welcome carries (JSON bytes, before
 /// packing): the same as one repair answer.
 const WELCOME_HISTORY_BYTES: usize = 40 * 1024;
+
+/// The arbiter's receipt for a commit, signed with its federation key (a
+/// signed JSON object: `signatures` maps the server to key ids to
+/// signatures over the canonical JSON of the rest).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Ruling {
+    /// The room, as the arbiter knows it ([`super::arbiter_room`]).
+    pub room_id: OwnedRoomId,
+    /// Its number in the room: the order the arbiter heard of the commits.
+    pub index: u64,
+    /// The commit's name (its hash, see [`super::commit_name`]).
+    pub canonical: String,
+    /// The previous ruling's name (see [`ruling_name`]): the rulings of a
+    /// room form a hash chain, so one that is not the next link of the one
+    /// held is an equivocation. Absent at index 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
+    /// The signatures, by server and key id.
+    pub signatures: BTreeMap<OwnedServerName, BTreeMap<String, String>>,
+    /// The rest (`ts`), covered by the signatures.
+    #[serde(flatten)]
+    pub rest: BTreeMap<String, serde_json::Value>,
+}
+
+/// The canonical JSON a signed object's signatures cover.
+fn signable(object: &impl Serialize) -> Option<String> {
+    let serde_json::Value::Object(mut object) = serde_json::to_value(object).ok()? else {
+        return None;
+    };
+    object.remove("signatures");
+    object.remove("unsigned");
+    Some(to_canonical_value(object).ok()?.to_string())
+}
+
+/// A ruling's name, as the next one's `prev` carries it: the hash of its
+/// canonical JSON, signatures included, encoded like a commit's name.
+pub fn ruling_name(ruling: &Ruling) -> Option<String> {
+    Some(super::commit_name(to_canonical_value(ruling).ok()?.to_string().as_bytes()))
+}
+
+/// Whether `server` signed `object` with one of `keys`.
+pub(super) fn signed_by(
+    object: &impl Serialize,
+    server: &ServerName,
+    keys: &[Ed25519PublicKey],
+) -> bool {
+    let Ok(serde_json::Value::Object(object)) = serde_json::to_value(object) else {
+        return false;
+    };
+    let Some(sigs) = object.get("signatures").and_then(|s| s.get(server.as_str())) else {
+        return false;
+    };
+    let Some(signable) = signable(&object) else { return false };
+    sigs.as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, s)| Ed25519Signature::from_base64(s.as_str()?).ok())
+        .any(|sig| keys.iter().any(|key| key.verify(signable.as_bytes(), &sig).is_ok()))
+}
+
+/// The content of [`ARBITER_TYPE`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArbiterContent {
+    /// The homeserver that orders the room's commits.
+    pub server_name: OwnedServerName,
+}
 
 /// The content of [`COMMIT_TYPE`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,6 +149,12 @@ pub struct CommitContent {
     /// The extremities it closes besides `base` (a fork's other branches).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolves: Vec<Base64>,
+    /// The arbiter's ruling on this commit, if its author could ask; a
+    /// commit without one was made cut off from the arbiter and loses any
+    /// fork to one with. The commit's event id covers the ruling, so the
+    /// ruling names the commit by its hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruling: Option<Ruling>,
 }
 
 /// A Welcome for a device just added to a room's group, Olm-encrypted from
@@ -92,11 +189,286 @@ pub struct WelcomePayload {
     pub history_cut: bool,
 }
 
+/// `POST …/rooms/{room_id}/commits`: report a commit to the room's arbiter
+/// through our own homeserver.
+pub mod report {
+    use ruma::{
+        OwnedRoomId, OwnedServerName,
+        api::{
+            IncomingResponse, Metadata, OutgoingBodyJson, OutgoingRequest,
+            auth_scheme::AccessToken,
+            error::{DeserializationError, IntoHttpError},
+            path_builder::PathBuilder,
+        },
+        exports::http,
+        metadata,
+    };
+    use serde::{Deserialize, Serialize};
+
+    use crate::RumaApiError;
+
+    metadata! {
+        @for Request,
+        method: POST,
+        rate_limited: false,
+        authentication: AccessToken,
+        history: {
+            unstable => "/_matrix/client/unstable/org.matrix.experimental.fermion.v1/rooms/{room_id}/commits",
+        },
+    }
+
+    /// The request.
+    #[derive(Clone, Debug)]
+    pub struct Request {
+        /// The room.
+        pub room_id: OwnedRoomId,
+        /// The body.
+        pub body: RequestBody,
+    }
+
+    /// The request body.
+    #[derive(Clone, Debug, Serialize, OutgoingBodyJson)]
+    pub struct RequestBody {
+        /// The arbiter server.
+        pub arbiter: OwnedServerName,
+        /// The epoch the commit is built on.
+        pub base: String,
+        /// The epoch it starts: the commit's hash.
+        pub epoch: String,
+        /// The other extremities it resolves.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub resolves: Vec<String>,
+    }
+
+    impl OutgoingRequest for Request {
+        type Body = RequestBody;
+        type EndpointError = RumaApiError;
+        type IncomingResponse = Response;
+
+        fn try_into_http_request_inner(
+            self,
+            base_url: &str,
+            path_builder_input: <Self::PathBuilder as PathBuilder>::Input<'_>,
+        ) -> Result<http::Request<Self::Body>, IntoHttpError> {
+            let url = Self::make_endpoint_url(path_builder_input, base_url, &[&self.room_id], "")?;
+            Ok(http::Request::builder().method(Self::METHOD).uri(url).body(self.body)?)
+        }
+    }
+
+    /// The response.
+    #[derive(Clone, Debug, Deserialize)]
+    pub struct Response {
+        /// The ruling on this commit.
+        #[serde(default)]
+        pub ruling: Option<super::Ruling>,
+    }
+
+    impl IncomingResponse for Response {
+        type EndpointError = RumaApiError;
+
+        fn try_from_http_response_inner(
+            response: http::Response<&[u8]>,
+        ) -> Result<Self, DeserializationError> {
+            Ok(serde_json::from_slice(response.body())?)
+        }
+    }
+
+    /// `GET …/rooms/{room_id}/commits?arbiter=…`: the room's latest
+    /// rulings, newest last. A committer asks before building, and waits
+    /// for a commit they name that it does not hold.
+    #[derive(Clone, Debug)]
+    pub struct Latest {
+        /// The room.
+        pub room_id: OwnedRoomId,
+        /// The arbiter server.
+        pub arbiter: OwnedServerName,
+    }
+
+    metadata! {
+        @for Latest,
+        method: GET,
+        rate_limited: false,
+        authentication: AccessToken,
+        history: {
+            unstable => "/_matrix/client/unstable/org.matrix.experimental.fermion.v1/rooms/{room_id}/commits",
+        },
+    }
+
+    impl OutgoingRequest for Latest {
+        type Body = ruma::api::EmptyBody;
+        type EndpointError = RumaApiError;
+        type IncomingResponse = LatestResponse;
+
+        fn try_into_http_request_inner(
+            self,
+            base_url: &str,
+            path_builder_input: <Self::PathBuilder as PathBuilder>::Input<'_>,
+        ) -> Result<http::Request<Self::Body>, IntoHttpError> {
+            let query = format!("arbiter={}", self.arbiter);
+            let url =
+                Self::make_endpoint_url(path_builder_input, base_url, &[&self.room_id], &query)?;
+            Ok(http::Request::builder().method(Self::METHOD).uri(url).body(ruma::api::EmptyBody)?)
+        }
+    }
+
+    /// The latest rulings, oldest first.
+    #[derive(Clone, Debug, Deserialize)]
+    pub struct LatestResponse {
+        /// The rulings.
+        #[serde(default)]
+        pub rulings: Vec<super::Ruling>,
+    }
+
+    impl IncomingResponse for LatestResponse {
+        type EndpointError = RumaApiError;
+
+        fn try_from_http_response_inner(
+            response: http::Response<&[u8]>,
+        ) -> Result<Self, DeserializationError> {
+            Ok(serde_json::from_slice(response.body())?)
+        }
+    }
+}
+
+/// `GET /_matrix/key/v2/query/{server_name}`: a server's signing keys, as
+/// our homeserver knows them (the federation key query, which a client can
+/// make too).
+pub mod server_keys {
+    use ruma::{
+        OwnedServerName,
+        api::{
+            EmptyBody, IncomingResponse, Metadata, OutgoingRequest,
+            auth_scheme::NoAuthentication,
+            error::{DeserializationError, IntoHttpError},
+            path_builder::PathBuilder,
+        },
+        exports::http,
+        metadata,
+    };
+    use serde::Deserialize;
+
+    use crate::RumaApiError;
+
+    metadata! {
+        @for Request,
+        method: GET,
+        rate_limited: false,
+        authentication: NoAuthentication,
+        history: {
+            unstable => "/_matrix/key/v2/query/{server_name}",
+        },
+    }
+
+    /// The request.
+    #[derive(Clone, Debug)]
+    pub struct Request {
+        /// The server whose keys are wanted.
+        pub server_name: OwnedServerName,
+    }
+
+    impl OutgoingRequest for Request {
+        type Body = EmptyBody;
+        type EndpointError = RumaApiError;
+        type IncomingResponse = Response;
+
+        fn try_into_http_request_inner(
+            self,
+            base_url: &str,
+            path_builder_input: <Self::PathBuilder as PathBuilder>::Input<'_>,
+        ) -> Result<http::Request<Self::Body>, IntoHttpError> {
+            let url =
+                Self::make_endpoint_url(path_builder_input, base_url, &[&self.server_name], "")?;
+            Ok(http::Request::builder().method(Self::METHOD).uri(url).body(EmptyBody)?)
+        }
+    }
+
+    /// The response: each entry a signed key object (`server_name`,
+    /// `verify_keys`, `signatures`, …).
+    #[derive(Clone, Debug, Deserialize)]
+    pub struct Response {
+        /// The keys.
+        pub server_keys: Vec<serde_json::Value>,
+    }
+
+    impl IncomingResponse for Response {
+        type EndpointError = RumaApiError;
+
+        fn try_from_http_response_inner(
+            response: http::Response<&[u8]>,
+        ) -> Result<Self, DeserializationError> {
+            Ok(serde_json::from_slice(response.body())?)
+        }
+    }
+
+    /// `GET /_matrix/key/v2/server`: our homeserver's own key object.
+    #[derive(Clone, Debug)]
+    pub struct Own;
+
+    metadata! {
+        @for Own,
+        method: GET,
+        rate_limited: false,
+        authentication: NoAuthentication,
+        history: {
+            unstable => "/_matrix/key/v2/server",
+        },
+    }
+
+    impl OutgoingRequest for Own {
+        type Body = EmptyBody;
+        type EndpointError = RumaApiError;
+        type IncomingResponse = OwnResponse;
+
+        fn try_into_http_request_inner(
+            self,
+            base_url: &str,
+            path_builder_input: <Self::PathBuilder as PathBuilder>::Input<'_>,
+        ) -> Result<http::Request<Self::Body>, IntoHttpError> {
+            let url = Self::make_endpoint_url(path_builder_input, base_url, &[], "")?;
+            Ok(http::Request::builder().method(Self::METHOD).uri(url).body(EmptyBody)?)
+        }
+    }
+
+    /// The signed key object.
+    #[derive(Clone, Debug, Deserialize)]
+    #[serde(transparent)]
+    pub struct OwnResponse(pub serde_json::Value);
+
+    impl IncomingResponse for OwnResponse {
+        type EndpointError = RumaApiError;
+
+        fn try_from_http_response_inner(
+            response: http::Response<&[u8]>,
+        ) -> Result<Self, DeserializationError> {
+            Ok(serde_json::from_slice(response.body())?)
+        }
+    }
+}
+
 impl Photon {
     /// How long a member other than the lowest leaf waits before committing
     /// a difference itself.
     pub fn set_commit_delay_ms(&self, ms: u64) {
         self.state().fermion.commit_delay_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// The content of the room's arbiter event, if its creator sent one.
+    pub(crate) async fn arbiter(&self, room_id: &RoomId) -> Result<Option<ArbiterContent>> {
+        let found = self
+            .with_dag(room_id, |dag| {
+                let state = dag.current_state()?;
+                let creator = dag.get(dag.create_id())?.map(|c| c.wire.sender.clone());
+                let Some(id) = state.get(&(ARBITER_TYPE.to_owned(), String::new())) else {
+                    return Ok(None);
+                };
+                let Some(pdu) = dag.get(id)? else { return Ok(None) };
+                if Some(&pdu.wire.sender) != creator.as_ref() {
+                    return Ok(None);
+                }
+                Ok(Some(serde_json::from_str::<ArbiterContent>(pdu.wire.content.get())?))
+            })
+            .await?;
+        Ok(found.flatten())
     }
 
     /// Reconcile on a fresh task, so an injection (which may itself be a
@@ -410,7 +782,8 @@ impl Photon {
 
     /// Commit on the winning extremity ([`super::Epochs::winner`]),
     /// resolving every other extremity we hold: add `packages`, remove
-    /// `removals`, and rotate our leaf. It is
+    /// `removals`, and rotate our leaf. The arbiter is told first and the
+    /// commit carries its ruling (none if it could not be reached). Then
     /// authored into the DAG and fanned out under the epoch it closes (so
     /// every current member can read it) before it is merged, whatever the
     /// fan-out did, since our DAG holds it now and peers can fetch it; then
@@ -426,7 +799,58 @@ impl Photon {
     ) -> Result<()> {
         let me = self.member_id().await?;
         let Some(held) = self.epochs(room_id).await? else { return Ok(()) };
+        let arbiter = self.arbiter(room_id).await?;
+        // Ask what the arbiter heard of last: a commit it names that we do
+        // not hold is on its way, and committing now would fork it. Wait
+        // one delay for it, unless we are already waiting (the budget is
+        // one wait per commit that arrives, see `Epochs::waited`, so an
+        // arbiter naming phantoms cannot stall us); the arbiter is
+        // advisory here, its answer unverified, since the worst it can do
+        // is cost a delay.
+        if let Some(arbiter) = &arbiter
+            && !held.waited
+        {
+            let request = report::Latest {
+                room_id: super::arbiter_room(room_id),
+                arbiter: arbiter.server_name.clone(),
+            };
+            match self.client.send(request).await {
+                Ok(latest) => {
+                    // Only what is newer than the latest ruling we hold:
+                    // older ones we lack are from before we joined.
+                    let known = held.rulings.iter().map(|r| r.index).max();
+                    let unheld = latest
+                        .rulings
+                        .iter()
+                        .filter(|r| known.is_none_or(|k| r.index > k))
+                        .map(|r| &r.canonical)
+                        .find(|c| !held.holds_named(c));
+                    if let Some(name) = unheld {
+                        info!(%room_id, %name, "fermion: a ruled commit is on its way; waiting");
+                        self.with_loaded(|mls| {
+                            if let Some(held) = mls.epochs.get_mut(room_id) {
+                                held.waited = true;
+                                mls.epochs_dirty = true;
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                        self.reconcile_delayed(room_id, 1).await;
+                        return Ok(());
+                    }
+                }
+                Err(error) => {
+                    debug!(%room_id, ?error, "fermion: could not ask the arbiter what is latest")
+                }
+            }
+        }
+        // Read again: a commit may have landed while we asked.
+        let Some(held) = self.epochs(room_id).await? else { return Ok(()) };
         let base = held.winner().clone();
+        let Some(base_name) = held.name_of(&base).map(str::to_owned) else {
+            warn!(%room_id, "fermion: our epoch has no name for the arbiter");
+            return Ok(());
+        };
         // Weigh the changes again (`weighed`: they came from a reconcile).
         // Choosing them, claiming key packages and asking the arbiter took a
         // while, and the commit seals the room at the state we hold when it
@@ -468,6 +892,9 @@ impl Photon {
         let cutoff = u64::from(ruma::MilliSecondsSinceUnixEpoch::now().0).saturating_sub(delay);
         let refused: Vec<_> = held.refused.iter().filter(|r| r.at <= cutoff).collect();
         resolves.extend(refused.iter().filter_map(|r| r.epoch.clone()));
+        let mut resolve_names: Vec<String> =
+            resolves.iter().filter_map(|e| held.name_of(e).map(str::to_owned)).collect();
+        resolve_names.extend(refused.iter().map(|r| r.name.clone()).filter(|n| !n.is_empty()));
         let Some((epoch, commit, welcome)) = self
             .with_group_at(room_id, &base, |group, provider, signer| {
                 let bundle = group
@@ -492,20 +919,34 @@ impl Photon {
         else {
             return Ok(());
         };
-        let name = super::commit_name(&commit);
+        let names = (base_name, super::commit_name(&commit));
         let (commit, packed) = self.commit_parts(commit).await?;
-        let content = CommitContent {
+        let mut content = CommitContent {
             epoch,
             commit,
             packed,
             base: Base64::new(base.0.clone()),
             resolves: resolves.iter().map(|e| Base64::new(e.0.clone())).collect(),
+            ruling: None,
         };
         // No event of ours is built on the old epoch and encrypted under
         // the new one: receivers apply commits after their parents.
         let sending = self.state().sending.lock().await;
+        let mut ruling = None;
+        if let Some(arbiter) = &arbiter {
+            match self.report(room_id, arbiter, &names, &resolve_names).await {
+                // The commit carries the ruling, verified or not: receivers
+                // verify it themselves, and our key fetch failing should not
+                // keep it from them.
+                Ok(response) => ruling = response.ruling,
+                // Unreachable: commit anyway, without a ruling; the fork
+                // this may make is resolved when it is back.
+                Err(error) => warn!(%room_id, ?error, "fermion: could not ask the arbiter"),
+            }
+        }
+        content.ruling = ruling.clone();
         let pdu = self.build_event(room_id, COMMIT_TYPE, None, &content).await?;
-        info!(%room_id, epoch, added = added.len(), removed = removals.len(), resolves = resolves.len(), "fermion: committing");
+        info!(%room_id, epoch, added = added.len(), removed = removals.len(), resolves = resolves.len(), ruled = content.ruling.is_some(), "fermion: committing");
         self.stamp_own(room_id, &pdu.event_id, Some(&base)).await?;
         let mut recipients = self.accept_built(room_id, &pdu).await?;
         // The removed get the commit too.
@@ -522,13 +963,18 @@ impl Photon {
             &base,
             &resolves,
             &me,
-            &name,
+            &names.1,
             &pdu.event_id,
             |group, provider, _| group.merge_pending_commit(provider).map_err(mls_err),
         )
         .await?;
         sent?;
         drop(sending);
+        if let (Some(arbiter), Some(ruling)) = (&arbiter, &ruling)
+            && self.verified(room_id, arbiter, ruling).await
+        {
+            self.note_ruling(room_id, ruling).await?;
+        }
         let Some(welcome) = welcome else { return Ok(()) };
         let want: Vec<_> = pdu.prev_events.iter().chain(&pdu.prev_state_events).cloned().collect();
         // The history is what each added user may read, so one payload per
@@ -558,5 +1004,285 @@ impl Photon {
             self.send_to_devices(&devices, FermionWelcomeContent::TYPE, &content).await?;
         }
         Ok(())
+    }
+
+    /// Report a commit to the arbiter by the names of the epoch it is built
+    /// on and the one it starts: its ruling.
+    pub(crate) async fn report(
+        &self,
+        room_id: &RoomId,
+        arbiter: &ArbiterContent,
+        (base, epoch): &(String, String),
+        resolves: &[String],
+    ) -> Result<report::Response> {
+        let request = report::Request {
+            room_id: super::arbiter_room(room_id),
+            body: report::RequestBody {
+                arbiter: arbiter.server_name.clone(),
+                base: base.clone(),
+                epoch: epoch.clone(),
+                resolves: resolves.to_vec(),
+            },
+        };
+        Ok(self.client.send(request).await.map_err(crate::Error::from)?)
+    }
+
+    /// A commit arrived without a ruling (its author was cut off from the
+    /// arbiter, or the arbiter would not rule it): report it ourselves.
+    /// The arbiter receipts a commit once however many report it, so every
+    /// member that holds it asks and gets the same ruling. A commit the
+    /// arbiter will not rule is refused to every member that asks, so a
+    /// censoring arbiter is seen by the whole room (each member counts the
+    /// refusal in `unruled`).
+    pub(crate) async fn rule_unruled(&self, room_id: &RoomId, content: &CommitContent) {
+        let Ok(Some(arbiter)) = self.arbiter(room_id).await else { return };
+        let Ok(commit) = self.commit_bytes(content).await else { return };
+        let name = super::commit_name(&commit);
+        let Ok(Some(held)) = self.epochs(room_id).await else { return };
+        if held.rulings.iter().any(|r| r.canonical == name) {
+            return;
+        }
+        let epoch = |b: &Base64| DmlsEpoch(b.clone().into_inner());
+        let base = held.name_of(&epoch(&content.base)).unwrap_or_default().to_owned();
+        let names = (base, name.clone());
+        let resolves: Vec<String> = content
+            .resolves
+            .iter()
+            .filter_map(|e| held.name_of(&epoch(e)))
+            .map(str::to_owned)
+            .collect();
+        match self.report(room_id, &arbiter, &names, &resolves).await {
+            Ok(report::Response { ruling: Some(ruling) }) => {
+                if let Err(error) = self.on_ruling(room_id, &ruling).await {
+                    warn!(%room_id, ?error, "fermion: reading a relayed ruling failed");
+                }
+            }
+            Ok(_) => {
+                self.state().fermion.unruled.fetch_add(1, Ordering::Relaxed);
+                warn!(%room_id, %name, "fermion: the arbiter would not rule a commit we hold");
+            }
+            Err(error) => debug!(%room_id, ?error, "fermion: could not report another's commit"),
+        }
+    }
+
+    /// A server's ed25519 signing keys (the arbiter's), fetched through our
+    /// homeserver and kept until the key object's `valid_until_ts` (or
+    /// until `fresh` asks again, after a signature failed against what we
+    /// hold: a key rotated before the old one expired): the current and
+    /// old keys of each key object that carries the server's own signature
+    /// by a current key.
+    async fn server_keys(&self, server: &ServerName, fresh: bool) -> Result<Vec<Ed25519PublicKey>> {
+        let mut cache = self.state().fermion.server_keys.lock().await;
+        if !fresh
+            && let Some((keys, valid_until)) = cache.get(server)
+            && now_ms() < *valid_until
+        {
+            return Ok(keys.clone());
+        }
+        debug!(%server, fresh, held = cache.contains_key(server), "fermion: fetching the arbiter's keys");
+        let request = server_keys::Request { server_name: server.to_owned() };
+        let mut objects = self.client.send(request).await.map_err(crate::Error::from)?.server_keys;
+        // Synapse's notary answers nothing for its own name, which would
+        // leave the arbiter's own users unable to verify a ruling. A
+        // homeserver serves its own keys at `/server`, and the name check
+        // below keeps out anyone else's.
+        if objects.is_empty() {
+            objects.push(self.client.send(server_keys::Own).await.map_err(crate::Error::from)?.0);
+        }
+        let mut keys = Vec::new();
+        let mut valid_until = u64::MAX;
+        let parse = |set: Option<&serde_json::Value>| -> Vec<Ed25519PublicKey> {
+            set.and_then(|k| k.as_object())
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, k)| Ed25519PublicKey::from_base64(k.get("key")?.as_str()?).ok())
+                .collect()
+        };
+        for object in &objects {
+            if object.get("server_name").and_then(|n| n.as_str()) != Some(server.as_str()) {
+                continue;
+            }
+            let current = parse(object.get("verify_keys"));
+            if !signed_by(object, server, &current) {
+                continue;
+            }
+            keys.extend(current);
+            keys.extend(parse(object.get("old_verify_keys")));
+            if let Some(until) = object.get("valid_until_ts").and_then(|t| t.as_u64()) {
+                valid_until = valid_until.min(until);
+            }
+        }
+        if keys.is_empty() {
+            warn!(%server, "fermion: no verifiable signing key for the arbiter");
+        } else {
+            cache.insert(server.to_owned(), (keys.clone(), valid_until));
+        }
+        Ok(keys)
+    }
+
+    /// Whether a ruling is the room's arbiter's: for this room, and signed
+    /// by the arbiter server.
+    pub(crate) async fn verified(
+        &self,
+        room_id: &RoomId,
+        arbiter: &ArbiterContent,
+        ruling: &Ruling,
+    ) -> bool {
+        if ruling.room_id != super::arbiter_room(room_id) {
+            return false;
+        }
+        for fresh in [false, true] {
+            match self.server_keys(&arbiter.server_name, fresh).await {
+                Ok(keys) if signed_by(ruling, &arbiter.server_name, &keys) => return true,
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(%room_id, ?error, "fermion: could not fetch the arbiter's keys");
+                    return false;
+                }
+            }
+        }
+        self.state().fermion.dropped_rulings.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
+    /// A ruling as the arbiter made it: without `unsigned`, and with only
+    /// the arbiter's signatures that verify. Its name covers the
+    /// signatures, so whoever carried it could otherwise add one, rename
+    /// it, and have the arbiter's next ruling read as an equivocation.
+    async fn only_arbiter_signed(&self, room_id: &RoomId, ruling: &Ruling) -> Ruling {
+        let mut ruling = ruling.clone();
+        ruling.rest.remove("unsigned");
+        let Ok(Some(arbiter)) = self.arbiter(room_id).await else { return ruling };
+        let keys = self.server_keys(&arbiter.server_name, false).await.unwrap_or_default();
+        let Some(signable) = signable(&ruling) else { return ruling };
+        ruling.signatures.retain(|server, _| *server == arbiter.server_name);
+        for signatures in ruling.signatures.values_mut() {
+            signatures.retain(|_, signature| {
+                Ed25519Signature::from_base64(signature).is_ok_and(|signature| {
+                    keys.iter().any(|key| key.verify(signable.as_bytes(), &signature).is_ok())
+                })
+            });
+        }
+        ruling
+    }
+
+    /// Remember a verified ruling: whether it is news. One with an index we
+    /// hold naming another commit, or whose `prev` is not the name of the
+    /// one before it (or which the one after it does not name), is an
+    /// equivocation: no honest arbiter signs both, so its rulings are
+    /// ignored from then on (the room resolves forks as it would without
+    /// an arbiter, `docs/boson/MSC.md` §5.5).
+    pub(crate) async fn note_ruling(&self, room_id: &RoomId, ruling: &Ruling) -> Result<bool> {
+        enum Noted {
+            Old,
+            New,
+            Equivocation,
+        }
+        let ruling = &self.only_arbiter_signed(room_id, ruling).await;
+        let noted = self
+            .with_loaded(|mls| {
+                let Some(held) = mls.epochs.get_mut(room_id) else { return Ok(Noted::Old) };
+                let name = ruling_name(ruling);
+                let at = |index: u64| held.rulings.iter().find(|r| r.index == index);
+                if let Some(same) = at(ruling.index) {
+                    if same.canonical == ruling.canonical || held.equivocated {
+                        return Ok(Noted::Old);
+                    }
+                    warn!(%room_id, index = ruling.index, held = %same.canonical, named = %ruling.canonical, "fermion: two rulings at one index");
+                } else if ruling.index.checked_sub(1).and_then(at).is_some_and(|before| Some(&before.name) != ruling.prev.as_ref())
+                    || at(ruling.index + 1).is_some_and(|after| after.prev != name)
+                {
+                    if held.equivocated {
+                        return Ok(Noted::Old);
+                    }
+                    warn!(%room_id, index = ruling.index, named = %ruling.canonical, prev = ?ruling.prev, "fermion: a ruling off the chain");
+                } else {
+                    if held.rulings.len() >= super::APPLIED {
+                        held.rulings.remove(0);
+                    }
+                    held.rulings.push(super::Ruled {
+                        index: ruling.index,
+                        name: name.unwrap_or_default(),
+                        canonical: ruling.canonical.clone(),
+                        prev: ruling.prev.clone(),
+                    });
+                    mls.epochs_dirty = true;
+                    return Ok(Noted::New);
+                }
+                held.equivocated = true;
+                mls.epochs_dirty = true;
+                Ok(Noted::Equivocation)
+            })
+            .await?;
+        match noted {
+            Noted::Old => Ok(false),
+            Noted::New => Ok(true),
+            Noted::Equivocation => {
+                self.state().fermion.equivocations.fetch_add(1, Ordering::Relaxed);
+                warn!(%room_id, index = ruling.index, "fermion: the arbiter equivocated; ignoring its rulings");
+                Ok(false)
+            }
+        }
+    }
+
+    /// A commit carrying a ruling landed in the DAG (ours included): keep
+    /// the ruling if it is the arbiter's, and if it is news and the room is
+    /// forked, look at the fork again, in case we are its resolver.
+    pub(crate) async fn on_ruling(&self, room_id: &RoomId, ruling: &Ruling) -> Result<()> {
+        let Some(arbiter) = self.arbiter(room_id).await? else { return Ok(()) };
+        if !self.verified(room_id, &arbiter, ruling).await {
+            warn!(%room_id, index = ruling.index, "fermion: a commit's ruling does not verify");
+            return Ok(());
+        }
+        if self.note_ruling(room_id, ruling).await? && !self.siblings(room_id).await?.is_empty() {
+            self.reconcile_later(room_id);
+        }
+        Ok(())
+    }
+
+    /// Test access: the index and commit name of the latest ruling we hold.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn ruling_for_testing(&self, room_id: &RoomId) -> Option<(u64, String)> {
+        let held = self.epochs(room_id).await.unwrap()?;
+        held.rulings.iter().max_by_key(|r| r.index).map(|r| (r.index, r.canonical.clone()))
+    }
+}
+
+/// The raw content of the arbiter event for genesis.
+pub(crate) fn arbiter_content(
+    server_name: &ServerName,
+) -> Result<Box<serde_json::value::RawValue>> {
+    Ok(serde_json::value::to_raw_value(&ArbiterContent { server_name: server_name.to_owned() })?)
+}
+
+#[cfg(test)]
+mod tests {
+    use ruma::{owned_room_id, server_name};
+    use serde_json::json;
+    use vodozemac::Ed25519Keypair;
+
+    use super::*;
+
+    #[test]
+    fn a_ruling_counts_only_with_the_arbiters_signature() {
+        let key = Ed25519Keypair::new();
+        let server = server_name!("arbiter.example");
+        let mut ruling = Ruling {
+            room_id: owned_room_id!("!room:arbiter.example"),
+            index: 3,
+            canonical: "$commit".to_owned(),
+            prev: None,
+            signatures: BTreeMap::new(),
+            rest: [("ts".to_owned(), json!(1))].into(),
+        };
+        let keys = [key.public_key()];
+        assert!(!signed_by(&ruling, server, &keys));
+        let signature = key.sign(signable(&ruling).unwrap().as_bytes()).to_base64();
+        ruling.signatures.insert(server.to_owned(), [("ed25519:a".to_owned(), signature)].into());
+        assert!(signed_by(&ruling, server, &keys));
+        assert!(!signed_by(&ruling, server_name!("other.example"), &keys));
+        assert!(!signed_by(&ruling, server, &[Ed25519Keypair::new().public_key()]));
+        ruling.canonical = "$forged".to_owned();
+        assert!(!signed_by(&ruling, server, &keys));
     }
 }
