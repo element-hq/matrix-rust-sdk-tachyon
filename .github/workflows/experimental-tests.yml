@@ -1,0 +1,64 @@
+name: Experimental tests
+
+# Test-only CI for the experimental photon feature. Runs the Rust
+# test suite on the crates that feature touches and nothing else - no
+# benchmarks, bindings generation, publishing or other deploy steps.
+#
+# `contents: read` is required so the default GITHUB_TOKEN can check out this
+# private repository (the upstream workflows use `permissions: {}`, which is fine
+# on the public repo but denies checkout on a private one).
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: experimental-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  INSTA_UPDATE: no
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
+        with:
+          toolchain: stable
+
+      - name: Install libsqlite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+
+      - name: Load cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/matthew/experimental-integration' }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf # v2.87.2
+        with:
+          tool: nextest
+
+      - name: Test
+        run: |
+          cargo nextest run \
+            -p matrix-sdk -p matrix-sdk-ui -p matrix-sdk-base \
+            --features matrix-sdk/e2e-encryption,matrix-sdk/sqlite,matrix-sdk/testing,matrix-sdk/experimental-photon \
+            --no-fail-fast \
+            -E 'not (test(test_open_test_vector))'

@@ -21,6 +21,8 @@ mod live_locations_observer;
 mod notification;
 mod notification_settings;
 mod password_strength;
+#[cfg(feature = "experimental-photon")]
+mod photon;
 mod platform;
 mod qr_code;
 mod room;
