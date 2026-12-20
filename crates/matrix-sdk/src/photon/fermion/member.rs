@@ -23,7 +23,7 @@ use openmls::{
     prelude::{tls_codec::Deserialize as _, *},
 };
 use openmls_traits::dmls_traits::DmlsEpoch;
-use ruma::{OwnedRoomId, RoomId, events::ToDeviceEvent};
+use ruma::{OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId, events::ToDeviceEvent};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
@@ -330,8 +330,12 @@ impl Photon {
         let Some(commits) = self
             .with_dag(room_id, |dag| {
                 let mut commits = Vec::new();
-                for pdu in dag.linearize()? {
-                    if pdu.wire.event_type == COMMIT_TYPE {
+                // Soft-failed ones too (a commit that raced its author's
+                // kick): `judge` refuses them, and their epoch is held
+                // tainted, since a member who had not heard may have
+                // followed one and built on it.
+                for pdu in dag.all_events()? {
+                    if pdu.wire.event_type == COMMIT_TYPE && !pdu.rejected {
                         commits.push(pdu.clone());
                     }
                 }
@@ -627,68 +631,50 @@ impl Photon {
                                 Proposal::Add(_) | Proposal::Remove(_) | Proposal::ExternalInit(_)
                             )
                         });
-                        let own_old_leaf = |index: LeafNodeIndex| {
-                            external
-                                && group
-                                    .members()
-                                    .find(|m| m.index == index)
-                                    .is_some_and(|m| device_of(&m.credential) == signer)
-                        };
-                        let refusal = if tainted_base {
-                            Some("continues a branch we refused")
-                        } else if bound.is_none() {
-                            Some("from a device the room does not want")
-                        } else if unadmitted {
-                            Some("joins our device group on no device's say-so")
-                        } else if usurps {
-                            Some("moves a user's leaf to a key it may not give way to")
-                        } else if external
-                            && was.is_none()
-                            && staged
-                                .update_path_leaf_node()
-                                .is_some_and(|leaf| !wanted.follows_said(&said, leaf.credential()))
-                        {
-                            Some("joins with a leaf the user's member event does not lead to")
-                        } else if uninspected {
-                            Some("carries a proposal fermion does not use")
-                        } else if external
-                            && group.members().any(|m| {
-                                device_of(&m.credential) == signer
-                                    && !staged
-                                        .remove_proposals()
-                                        .any(|r| r.remove_proposal().removed() == m.index)
-                            })
-                        {
-                            Some("joins as a device already in the group")
-                        } else if staged.add_proposals().any(|add| {
-                            let leaf = add.add_proposal().key_package().leaf_node();
-                            let key = leaf.signature_key().as_slice();
-                            !wanted.accepts(leaf.credential(), key)
-                                || !wanted.follows_said(&said, leaf.credential())
-                        }) {
-                            Some("adds a leaf not bound to a device the room wants")
-                        } else if staged.add_proposals().any(|add| {
-                            let added = device_of(
-                                add.add_proposal().key_package().leaf_node().credential(),
-                            );
-                            group.members().any(|m| device_of(&m.credential) == added)
-                        }) {
-                            Some("adds a device already in the group")
-                        } else if staged.remove_proposals().any(|remove| {
-                            let removed = remove.remove_proposal().removed();
-                            !own_old_leaf(removed)
-                                && group
-                                    .members()
-                                    .find(|m| m.index == removed)
-                                    .and_then(|m| device_of(&m.credential))
-                                    .is_some_and(|d| {
-                                        wanted.devices.contains_key(&d) && seen.contains(&d.0)
-                                    })
-                        }) {
-                            Some("removes a device the room wants")
-                        } else {
-                            None
-                        };
+                        let refusal = judge(&CommitFacts {
+                            tainted_base,
+                            external,
+                            bound: bound.is_some() && !pdu.soft_failed,
+                            unadmitted,
+                            usurps,
+                            strays: was.is_none()
+                                && staged.update_path_leaf_node().is_some_and(|leaf| {
+                                    !wanted.follows_said(&said, leaf.credential())
+                                }),
+                            uninspected,
+                            signer: signer.clone(),
+                            leaves: group
+                                .members()
+                                .map(|m| {
+                                    let device = device_of(&m.credential);
+                                    let kept = device.as_ref().is_some_and(|d| {
+                                        wanted.devices.contains_key(d) && seen.contains(&d.0)
+                                    });
+                                    let wanted =
+                                        wanted.bound(&m.credential, &m.signature_key).is_some();
+                                    LeafFacts { index: m.index.u32(), device, kept, wanted }
+                                })
+                                .collect(),
+                            adds: staged
+                                .add_proposals()
+                                .map(|add| {
+                                    let leaf = add.add_proposal().key_package().leaf_node();
+                                    let key = leaf.signature_key().as_slice();
+                                    AddFacts {
+                                        device: device_of(leaf.credential()),
+                                        wanted: wanted.accepts(leaf.credential(), key)
+                                            && wanted.follows_said(&said, leaf.credential()),
+                                    }
+                                })
+                                .collect(),
+                            removes: staged
+                                .remove_proposals()
+                                .map(|remove| remove.remove_proposal().removed().u32())
+                                .collect(),
+                        });
+                        if tainted_base && refusal.is_none() {
+                            info!(%room_id, epoch, "fermion: a commit mends a branch we refused");
+                        }
                         // Merged either way: a refused commit's epoch is held
                         // tainted, never sent from, resolved by our next commit.
                         // Sequenced, it is followed instead (see
@@ -844,6 +830,108 @@ impl Photon {
 
 /// Whether a Welcome's history carries the creator's arbiter event naming
 /// the room sequenced (see `ArbiterContent::vanilla_mls`).
+/// A device, as a leaf's credential names it.
+pub(crate) type LeafDevice = (OwnedUserId, OwnedDeviceId);
+
+/// A leaf of the group a commit is built on: the device its credential
+/// names, and whether that is a device the room wants whose user the
+/// committer had seen as a member (so that removing it is refused), and
+/// whether the leaf is bound to a device the room wants.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LeafFacts {
+    pub(crate) index: u32,
+    pub(crate) device: Option<LeafDevice>,
+    pub(crate) kept: bool,
+    pub(crate) wanted: bool,
+}
+
+/// A leaf a commit adds: the device its credential names, and whether it
+/// is bound to a device the room wants and follows from what that user's
+/// member event said.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AddFacts {
+    pub(crate) device: Option<LeafDevice>,
+    pub(crate) wanted: bool,
+}
+
+/// What a commit is and does, as far as [`judge`] needs: everything read
+/// from the MLS group, the commit and the room's state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct CommitFacts {
+    /// Its base is an epoch a commit we refused started, or one built on
+    /// such an epoch that did not mend it.
+    pub(crate) tainted_base: bool,
+    /// It is an external commit: its signer adds itself.
+    pub(crate) external: bool,
+    /// Its signer's leaf is bound to a device the room wants (the leaf it
+    /// adds, if external), and a path that replaces the leaf keeps it bound
+    /// to the same device.
+    pub(crate) bound: bool,
+    /// It joins our own device group on no device's say-so.
+    pub(crate) unadmitted: bool,
+    /// It moves its signer's leaf to a key that leaf may not give way to.
+    pub(crate) usurps: bool,
+    /// Its signer had no leaf, and the leaf its path gives it does not
+    /// follow from the user's member event.
+    pub(crate) strays: bool,
+    /// It carries a proposal other than an add, a remove or an external
+    /// init.
+    pub(crate) uninspected: bool,
+    pub(crate) signer: Option<LeafDevice>,
+    pub(crate) leaves: Vec<LeafFacts>,
+    pub(crate) adds: Vec<AddFacts>,
+    /// The leaves it removes, by index.
+    pub(crate) removes: Vec<u32>,
+}
+
+/// Why a member refuses a commit, if it does. A function of the facts
+/// alone, so that every member who reads the same facts decides the same.
+pub(crate) fn judge(facts: &CommitFacts) -> Option<&'static str> {
+    let CommitFacts { external, signer, leaves, adds, removes, .. } = facts;
+    let leaf = |index: u32| leaves.iter().find(|leaf| leaf.index == index);
+    // An external commit may remove its signer's old leaf (a resync).
+    let own_old_leaf =
+        |index: u32| *external && leaf(index).is_some_and(|leaf| leaf.device == *signer);
+    // A commit on a branch we refused stands if it mends the branch: every
+    // leaf it leaves is bound to a device the room wants, each to its own.
+    // Members who refused the branch on what they knew then and members
+    // who followed it come back together on such a commit, as a fork.
+    let stay = || leaves.iter().filter(|leaf| !removes.contains(&leaf.index));
+    let mends = stay().all(|leaf| leaf.wanted)
+        && stay().enumerate().all(|(at, leaf)| stay().take(at).all(|l| l.device != leaf.device));
+    if facts.tainted_base && !mends {
+        Some("continues a branch we refused")
+    } else if !facts.bound {
+        Some("from a device the room does not want")
+    } else if facts.unadmitted {
+        Some("joins our device group on no device's say-so")
+    } else if facts.usurps {
+        Some("moves a user's leaf to a key it may not give way to")
+    } else if *external && facts.strays {
+        Some("joins with a leaf the user's member event does not lead to")
+    } else if facts.uninspected {
+        Some("carries a proposal fermion does not use")
+    } else if *external
+        && leaves.iter().any(|leaf| leaf.device == *signer && !removes.contains(&leaf.index))
+    {
+        Some("joins as a device already in the group")
+    } else if *external && !adds.is_empty() {
+        // The MLS library refuses these too (ValSem242).
+        Some("adds a device in an external commit")
+    } else if adds.iter().any(|add| !add.wanted) {
+        Some("adds a leaf not bound to a device the room wants")
+    } else if adds.iter().any(|add| leaves.iter().any(|leaf| leaf.device == add.device)) {
+        Some("adds a device already in the group")
+    } else if removes
+        .iter()
+        .any(|&index| !own_old_leaf(index) && leaf(index).is_some_and(|l| l.kept))
+    {
+        Some("removes a device the room wants")
+    } else {
+        None
+    }
+}
+
 fn history_says_vanilla(history: &[PduWire]) -> bool {
     let pdus: Vec<Pdu> = history.iter().filter_map(|w| Pdu::from_wire(w.clone()).ok()).collect();
     let Some(creator) =

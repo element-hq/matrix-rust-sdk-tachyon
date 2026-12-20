@@ -1672,3 +1672,123 @@ async fn test_a_kick_received_before_its_commit_holds_sending_until_the_commit()
     deliver(&server, &queue, &alice).await;
     assert_eq!(timeline_bodies(&alice, &room_id).await.last().unwrap(), "to alice");
 }
+
+/// Dave, with KeyPackages published, known to `others`, who does nothing.
+async fn dave_for(server: &MatrixMockServer, others: &[&Client]) -> Client {
+    let dave = server
+        .client_builder_for_crypto_end_to_end(
+            &matrix_sdk::ruma::owned_user_id!("@dave:example.org"),
+            &matrix_sdk::ruma::owned_device_id!("DAVE_DEVICE"),
+        )
+        .build()
+        .await;
+    server.mock_sync().ok_and_run(&dave, |_| {}).await;
+    for other in others {
+        other.update_tracked_users_for_testing([dave.user_id().unwrap()]).await;
+        server.mock_sync().ok_and_run(other, |_| {}).await;
+    }
+    dave.photon().set_require_cross_signed_devices(false);
+    dave.photon().set_commit_delay_ms(u64::MAX / 2);
+    dave.photon().top_up_key_packages().await.unwrap();
+    dave
+}
+
+/// Two members who each refuse a commit the other accepted come back to
+/// one epoch. Bob refuses alice's add of dave (he has un-invited him, and
+/// alice has not heard) and accepts a commit of carl's that alice refuses
+/// (she has kicked carl, and bob has not heard). Bob ends on carl's
+/// branch and removes carl there, which mends it: alice, who holds the
+/// branch as refused, follows.
+#[async_test]
+#[cfg_attr(
+    feature = "experimental-hadron",
+    ignore = "written for joins by Welcome; not ported to joins by external commit"
+)]
+async fn test_refusals_that_cross_do_not_split_the_group() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, carl, room_id, _arbiter) = joined_trio(&server, &queue).await;
+    let dave = dave_for(&server, &[&alice, &bob, &carl]).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+    let bob_room = bob.get_room(&room_id).unwrap();
+    alice_room.update_power_levels(vec![(bob.user_id().unwrap(), int!(50))]).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    deliver(&server, &queue, &bob).await;
+    deliver(&server, &queue, &carl).await;
+    let shared = group(&alice, &room_id).await;
+    assert_eq!(group(&bob, &room_id).await, shared);
+    assert_eq!(group(&carl, &room_id).await, shared);
+
+    // Alice invites dave and adds him. Bob hears of the invite, un-invites
+    // dave, and only then gets the commit: he refuses it.
+    alice_room.invite_user_by_id(dave.user_id().unwrap()).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    assert_eq!(group(&alice, &room_id).await.1.len(), 4, "alice added dave");
+    let mut before = hold(&queue, &bob);
+    let commit = vec![before.pop().unwrap()];
+    release(&queue, &bob, before);
+    deliver(&server, &queue, &bob).await;
+    let start = extremities(&bob, &room_id).await;
+    bob_room.kick_user(dave.user_id().unwrap(), None).await.unwrap();
+    let mut for_alice = hold(&queue, &alice);
+    release(&queue, &bob, commit);
+    deliver(&server, &queue, &bob).await;
+    assert_eq!(extremities(&bob, &room_id).await, start, "bob refused alice's commit");
+
+    // Alice kicks carl, and bob has yet to hear. Carl, who has heard
+    // nothing, commits on the epoch all three began on: bob accepts it,
+    // alice refuses it.
+    lose(&queue, &carl);
+    alice_room.kick_user(carl.user_id().unwrap(), None).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    let for_bob = hold(&queue, &bob);
+    lose(&queue, &carl);
+    let alices = extremities(&alice, &room_id).await;
+    rotate_through_the_wait(&carl, &room_id).await;
+    deliver(&server, &queue, &alice).await;
+    deliver(&server, &queue, &bob).await;
+    assert_eq!(extremities(&alice, &room_id).await, alices, "alice refused carl's commit");
+    assert_ne!(extremities(&bob, &room_id).await, start, "bob accepted carl's commit");
+
+    // Everybody hears everything.
+    for_alice.extend(hold(&queue, &alice));
+    release(&queue, &alice, for_alice);
+    release(&queue, &bob, for_bob);
+    bob.photon().set_commit_delay_ms(0);
+    settle(&server, &queue, &[&alice, &bob], &room_id).await;
+    let mut two = vec![device(&alice), device(&bob)];
+    two.sort();
+    assert_eq!(group(&alice, &room_id).await.1, two);
+    assert_eq!(group(&bob, &room_id).await.1, two);
+}
+
+/// A commit by a device that is kicked concurrently, which the arbiter
+/// ruled on first and one member followed before hearing of the kick, does
+/// not part that member from the one who kicked: the kicker merges the
+/// commit as refused, and follows the member's removal built on it.
+#[async_test]
+async fn test_a_commit_racing_its_authors_kick_does_not_split_the_group() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, carl, room_id, _arbiter) = joined_trio(&server, &queue).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+
+    // Carl commits, and bob follows.
+    rotate(&carl, &room_id).await;
+    deliver(&server, &queue, &bob).await;
+    let for_alice = hold(&queue, &alice);
+
+    // Alice, who has not heard, kicks carl and removes his leaf.
+    alice.get_room(&room_id).unwrap().kick_user(carl.user_id().unwrap(), None).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    lose(&queue, &carl);
+    release(&queue, &alice, for_alice);
+
+    bob.photon().set_commit_delay_ms(0);
+    settle(&server, &queue, &[&alice, &bob], &room_id).await;
+    let mut two = vec![device(&alice), device(&bob)];
+    two.sort();
+    assert_eq!(group(&alice, &room_id).await.1, two);
+    assert_eq!(group(&bob, &room_id).await.1, two);
+}

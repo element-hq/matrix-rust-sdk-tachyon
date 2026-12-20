@@ -273,8 +273,25 @@ next commit `resolves` the epochs of the commits it refused at least a
 commit delay ago, so whoever holds one as an extremity (its author, or a
 member whose state accepted it) moves to the resolver. A commit
 continuing a refused branch is processed on the tainted partition and
-refused in turn, so a branch of any depth is resolved by one commit. The
+refused in turn, so a branch of any depth is resolved by one commit,
+unless it *mends* the branch: every leaf it leaves is bound to a device
+the room wants, each to its own. Such a commit stands as any other and
+its epoch is an extremity, so the branch joins a fork and is resolved as
+one. The
 delay is what keeps an honest early refusal from being resolved away.
+
+Mending is what brings back together members who judged a commit on
+different state. A refusal is made on what the refuser knows when the
+commit arrives, and two members can each refuse what the other followed
+(one has un-invited a user the commit adds; the other has kicked the
+author of a commit the first went on to build on). Each then sits on a
+branch the other holds tainted, with the same devices in both groups and
+so nothing to commit. Whichever branch a wanted member next commits on
+leaves only wanted leaves (a reconcile removes the rest), and the other
+side takes it up. For the same reason a commit whose event the DAG
+soft-fails (its author was kicked before it arrived) is merged, refused,
+and not dropped: a member who had not heard of the kick may have
+followed it and built the removal on it.
 
 The arbiter needs no proof of membership, because a ruling grants
 nothing. A stranger, a kicked device or a member lying about a commit it

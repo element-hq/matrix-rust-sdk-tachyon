@@ -133,7 +133,15 @@ Rules:
   branches stay live until a resolution supersedes them.
 - **Commit based on a tainted epoch** (one a refused commit started,
   §4): process and merge it there; the epoch it starts is tainted too,
-  and the commit counts as refused (§5.4), whatever it does.
+  and the commit counts as refused (§5.4), unless it *mends* the branch:
+  every leaf of the group it leaves is bound to a device the room wants,
+  each to its own, and it passes §4 otherwise. A commit that mends is
+  treated as one based on any other held epoch. Members who refused the
+  branch and members whose state accepted it so meet again.
+- **Commit whose event is soft-failed** (its sender was kicked before
+  it arrived): treat as refused, and merge it into a tainted partition
+  all the same. A member who had not heard of the kick may have followed
+  it and built on it.
 - **Commit based on an epoch not held**: leave it in the DAG; it is
   retried in DAG order after every merge, for when its base arrives. A
   commit that merged (into an extremity or a taint) is not retried.
@@ -316,8 +324,8 @@ ago (tainted on the resolver, live on whoever accepted them), so a
 member that holds one as an extremity (its author, or a member whose
 state accepted it) moves to the resolver by the ordinary rule of §3; a
 commit continuing a refused branch is processed on the tainted
-partition and refused in turn (§3), so a branch of any depth is resolved
-in one commit. The delay is what keeps an honest refusal (a kick commit
+partition and refused in turn unless it mends the branch (§3), so a
+branch of any depth is resolved in one commit. The delay is what keeps an honest refusal (a kick commit
 that beat its kick event) from being resolved away: by the time the
 member commits, the event has landed and the commit has merged.
 

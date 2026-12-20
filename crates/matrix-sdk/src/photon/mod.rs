@@ -1351,6 +1351,15 @@ impl Photon {
         };
         if verdict != Verdict::Accepted {
             info!(%event_id, ?verdict, "photon: event not shown");
+            // A soft-failed commit is still merged, refused (see
+            // `fermion::member::catch_up`).
+            #[cfg(feature = "experimental-fermion")]
+            if matches!(verdict, Verdict::SoftFailed(_))
+                && pdu.wire.event_type == fermion::arbiter::COMMIT_TYPE
+                && let Err(error) = self.catch_up(&room_id).await
+            {
+                warn!(%room_id, ?error, "fermion: following commits failed");
+            }
             return Ok(Ingested::Ignored(format!("{verdict:?}")));
         }
         debug!(%event_id, %sender, "photon trace: accepted live");

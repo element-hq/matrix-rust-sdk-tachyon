@@ -95,7 +95,8 @@ path derived from the leaf key.
   event's sender, every Add wanted, every Remove unwanted, only Add,
   Remove and ExternalInit proposals. A commit that fails is merged into
   a *tainted* partition (readable, never built on) and resolved away by
-  the refuser's next commit. **built**
+  the refuser's next commit, unless a later commit on it leaves only
+  wanted leaves (`docs/boson/DESIGN.md` §3.3). **built**
 - **Forks.** Commits name the epoch they build on (`base`) and those
   they close (`resolves`). A concurrent commit makes a sibling epoch,
   not an error; both stay readable. A fork is closed only by a commit (a

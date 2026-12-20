@@ -108,7 +108,15 @@ arbiter's log.
 device list is behind the room's refuses an honest commit and taints it,
 rather than retrying it: the honest committer is moved onto the refuser's
 resolution and its change is redone by the next reconcile. Costs an
-epoch, not correctness.
+epoch, not correctness: a commit on the refused branch that leaves only
+wanted leaves stands (`DESIGN.md` §3.3), so members who followed the
+branch and members who refused it meet again.
+
+**A kicked device's commit is merged by everyone who receives it**, as
+a refused epoch (held an hour, readable, never sent from), where before
+a member who had heard of the kick dropped it. A kicked device can so
+cost each member a merge and a retained partition per commit, on epochs
+it still holds.
 
 **Validation uses current state, not the state at the commit.** A commit
 is checked against the receiver's resolved state once its parents are in,
