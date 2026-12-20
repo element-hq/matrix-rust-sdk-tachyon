@@ -66,6 +66,14 @@ impl Client {
     /// Create the room if needed and persist the photon marker before the
     /// processors clone and save its `RoomInfo`.
     async fn mark_photon(&self, room_id: &RoomId, state: RoomState) -> Result<()> {
+        // Not a room a server told us of: what it said of the room (its
+        // creator and type among it) would pass for the room's own.
+        if self.get_room(room_id).is_some_and(|room| !room.is_photon()) {
+            return Err(crate::HttpError::Photon(
+                "a room the server knows is not a photon room".into(),
+            )
+            .into());
+        }
         let room = self.base_client().get_or_create_room(room_id, state);
         if !room.is_photon() {
             room.update_and_save_room_info(|mut info| {
@@ -105,7 +113,28 @@ impl Client {
         self.photon_process_response(room_id, response).await
     }
 
+    /// Runs on the runtime's own threads where there is one: a caller over
+    /// FFI is polled on the host's thread (512 KiB of stack on iOS), which
+    /// the sync processors under here overflow.
     async fn photon_process_response(
+        &self,
+        room_id: OwnedRoomId,
+        response: http::Response,
+    ) -> Result<()> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let client = self.clone();
+            matrix_sdk_common::executor::spawn(async move {
+                client.photon_process_response_here(room_id, response).await
+            })
+            .await
+            .map_err(|e| crate::Error::UnknownError(Box::new(e)))?
+        }
+        #[cfg(target_family = "wasm")]
+        self.photon_process_response_here(room_id, response).await
+    }
+
+    async fn photon_process_response_here(
         &self,
         room_id: OwnedRoomId,
         response: http::Response,
@@ -283,5 +312,53 @@ mod tests {
         assert!(room.is_photon());
         assert_eq!(room.state(), RoomState::Invited);
         assert_eq!(room.name().as_deref(), Some("photon"));
+    }
+}
+
+/// A photon room lives on its members' devices: whatever a homeserver
+/// says of a room with its id is not of the room, and would be shown as
+/// if it were (forged events, state, a leave that makes it go dark). These
+/// take it out of a server's sync response before anything reads it.
+impl Client {
+    fn is_photon_room(&self, room_id: &RoomId) -> bool {
+        self.get_room(room_id).is_some_and(|room| room.is_photon())
+    }
+
+    /// `response` without what it says of photon rooms, if it says anything.
+    pub(crate) fn without_photon_rooms(&self, response: &http::Response) -> Option<http::Response> {
+        let ext = &response.extensions;
+        let named = response
+            .rooms
+            .keys()
+            .chain(ext.account_data.rooms.keys())
+            .chain(ext.receipts.rooms.keys())
+            .chain(ext.typing.rooms.keys())
+            .any(|id| self.is_photon_room(id));
+        if !named {
+            return None;
+        }
+        tracing::warn!("photon: a server's sync names a photon room; that part is dropped");
+        let mut response = response.clone();
+        response.rooms.retain(|id, _| !self.is_photon_room(id));
+        response.extensions.account_data.rooms.retain(|id, _| !self.is_photon_room(id));
+        response.extensions.receipts.rooms.retain(|id, _| !self.is_photon_room(id));
+        response.extensions.typing.rooms.retain(|id, _| !self.is_photon_room(id));
+        Some(response)
+    }
+
+    /// The same for the `/sync` of sync v2.
+    pub(crate) fn drop_photon_rooms(
+        &self,
+        response: &mut ruma::api::client::sync::sync_events::v3::Response,
+    ) {
+        let rooms = &mut response.rooms;
+        let before = rooms.join.len() + rooms.leave.len() + rooms.invite.len() + rooms.knock.len();
+        rooms.join.retain(|id, _| !self.is_photon_room(id));
+        rooms.leave.retain(|id, _| !self.is_photon_room(id));
+        rooms.invite.retain(|id, _| !self.is_photon_room(id));
+        rooms.knock.retain(|id, _| !self.is_photon_room(id));
+        if before != rooms.join.len() + rooms.leave.len() + rooms.invite.len() + rooms.knock.len() {
+            tracing::warn!("photon: a server's sync names a photon room; that part is dropped");
+        }
     }
 }

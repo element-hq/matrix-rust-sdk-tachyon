@@ -519,6 +519,9 @@ impl ClientInner {
             retention_configuration: SharedObservable::new(retention_configuration),
         };
 
+        #[cfg(feature = "experimental-photon")]
+        let _ = http_client.rooms.set(base_client.clone());
+
         let client = Self {
             server: StdRwLock::new(server),
             homeserver: StdRwLock::new(homeserver),
@@ -2124,11 +2127,26 @@ impl Client {
         // See who invited us to this room, if anyone. Note we have to do this
         // before making the `/join` request, otherwise we could race against
         // the sync.
+        #[cfg(feature = "experimental-photon")]
+        if let Some(room) = self.join_photon_room(room_id).await? {
+            return Ok(room);
+        }
         let pre_join_info = self.prepare_join_room_by_id(room_id).await;
 
         let request = join_room_by_id::v3::Request::new(room_id.to_owned());
         let response = self.send(request).await?;
         self.finish_join_room(&response.room_id, pre_join_info).await
+    }
+
+    /// A photon room we know of is joined among its members: no server
+    /// is asked (an app that joins by id, not by [`Room::join`], gets here).
+    #[cfg(feature = "experimental-photon")]
+    async fn join_photon_room(&self, room_id: &RoomId) -> Result<Option<Room>> {
+        let Some(room) = self.get_room(room_id).filter(|room| room.is_photon()) else {
+            return Ok(None);
+        };
+        self.photon().join(room_id).await?;
+        Ok(Some(room))
     }
 
     /// Join a room by `RoomOrAliasId`.
@@ -2151,6 +2169,10 @@ impl Client {
             Ok(room_id) => room_id,
             Err(room_alias) => &self.resolve_room_alias(room_alias).await?.room_id,
         };
+        #[cfg(feature = "experimental-photon")]
+        if let Some(room) = self.join_photon_room(room_id).await? {
+            return Ok(room);
+        }
         let pre_join_info = self.prepare_join_room_by_id(room_id).await;
         let request = assign!(join_room_by_id_or_alias::v3::Request::new(alias.to_owned()), {
             via: server_names.to_owned(),
@@ -2448,7 +2470,7 @@ impl Client {
         observer: RequestObserver,
     ) -> HttpResult<Request::IncomingResponse>
     where
-        Request: OutgoingRequest + Debug,
+        Request: OutgoingRequest + Debug + 'static,
         Request::Authentication: SupportedAuthScheme,
         Request::PathBuilder: SupportedPathBuilder,
         for<'a> <Request::PathBuilder as PathBuilder>::Input<'a>: SendOutsideWasm + SyncOutsideWasm,

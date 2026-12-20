@@ -28,13 +28,14 @@ use ruma::{
     serde::{Base64, Raw},
 };
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::{CIPHERSUITE, mls_err as mls, verify_identity};
 use crate::photon::{Photon, Result};
 
 /// The one-time key algorithm KeyPackages are published under.
-pub const KEY_PACKAGE_ALGORITHM: &str = "org.matrix.experimental.fermion.v1.key_package";
+pub const KEY_PACKAGE_ALGORITHM: &str =
+    super::suite_name!("org.matrix.experimental.fermion.v1.key_package", "");
 
 /// How many packages to keep on the server.
 pub(super) const WANTED: u64 = 10;
@@ -88,6 +89,21 @@ impl Photon {
     // read the sync key counts instead if that gets noisy.
     pub async fn top_up_key_packages(&self) -> Result<()> {
         let count = self.upload_key_packages(0).await?;
+        // The server holds more of our packages than we hold bundles of
+        // (our store was lost, or a replacement after a change of our
+        // leaf's key never finished): an invite sealed to one of those is
+        // opened by nobody, and nothing tells the inviter. Take them all
+        // off and publish afresh.
+        // ponytail: counted, not compared, so packages a sibling device
+        // gave us the bundles of can hide ours being stale; the server
+        // lists no package ids to compare.
+        let ours = self
+            .with_loaded(|mls| Ok(mls.key_packages.iter().filter(|p| !p.fallback).count() as u64))
+            .await?;
+        if count > ours {
+            info!(on_the_server = count, ours, "hadron: the server has key packages we cannot open; replacing them");
+            return self.republish().await;
+        }
         if count * 2 < WANTED {
             self.upload_key_packages(WANTED - count).await?;
         }
@@ -110,7 +126,7 @@ impl Photon {
         });
     }
 
-    async fn republish(&self) -> Result<()> {
+    pub(crate) async fn republish(&self) -> Result<()> {
         let user = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
         let device = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
         let algorithm = OneTimeKeyAlgorithm::from(KEY_PACKAGE_ALGORITHM);
@@ -136,86 +152,105 @@ impl Photon {
         Ok(())
     }
 
+    /// Make `count` fresh one-time KeyPackages (and, with `fallback`, a
+    /// last-resort one), signed and ready to be handed out: each with its
+    /// key id and whether it is the last-resort one. None while our shared
+    /// leaf has no succession key (`require_pin`): such a leaf is accepted
+    /// in no room.
+    pub(crate) async fn make_key_packages(
+        &self,
+        count: u64,
+        fallback: bool,
+    ) -> Result<Vec<(ruma::OwnedOneTimeKeyId, Raw<OneTimeKey>, bool)>> {
+        let mut made = Vec::new();
+        if self.require_pin().await.is_err() {
+            return Ok(made);
+        }
+        let grace_ms = self.key_package_grace_ms();
+        let shared = self.shared_leaf();
+        let (packages, bundles) = self
+            .with_loaded(|state| {
+                let (provider, signer, credential) =
+                    (&state.provider, &state.signer, state.credential());
+                let mut packages = Vec::new();
+                let mut bundles = Vec::new();
+                for fallback in (0..count).map(|_| false).chain(fallback.then_some(true)) {
+                    let mut builder = KeyPackage::builder()
+                        .key_package_lifetime(Lifetime::new(lifetime_of(fallback)))
+                        .leaf_node_capabilities(super::capabilities(fallback));
+                    if fallback {
+                        builder = builder.mark_as_last_resort();
+                    }
+                    let bundle = builder
+                        .build(CIPHERSUITE, provider, signer, credential.clone())
+                        .map_err(mls)?;
+                    let package = bundle.key_package();
+                    let id = package.hash_ref(provider.crypto()).map_err(mls)?;
+                    let bytes = package.tls_serialize_detached().map_err(mls)?;
+                    packages.push((id, bytes, fallback));
+                    if shared {
+                        bundles.push((bundle, lifetime_of(fallback)));
+                    }
+                }
+                // One leaf per user: our other devices get the private
+                // halves, with the key the leaves sign with.
+                let bundles = match shared {
+                    true => Some(
+                        rmp_serde::to_vec(&(bundles, state.current_leaf_key()?))
+                            .map_err(mls)?,
+                    ),
+                    false => None,
+                };
+                for (id, _, fallback) in &packages {
+                    state.track_key_package(
+                        id.clone(),
+                        *fallback,
+                        lifetime_of(*fallback) * 1000,
+                        grace_ms,
+                    );
+                }
+                Ok((packages, bundles))
+            })
+            .await?;
+        if let Some(bundles) = bundles
+            && let Err(error) = self.share_key_packages(&bundles).await
+        {
+            warn!(?error, "hadron: could not give our devices our key packages");
+        }
+        for (id, bytes, fallback) in packages {
+            let mut published = PublishedKeyPackage {
+                key: Base64::new(bytes),
+                signatures: BTreeMap::new(),
+                fallback,
+                mailbox: self.reception_mailbox(lifetime_of(fallback)).await,
+            };
+            // One leaf per user: the leaf's own key signs, so the
+            // package says nothing of the device that published it
+            // and whoever is shown the leaf can check the rest.
+            published.signatures = match self.shared_leaf() {
+                true => self.sign_as_leaf(&published.signable()?).await?,
+                false => self.sign(&published.signable()?).await?,
+            };
+            let name: String = id.as_slice().iter().map(|b| format!("{b:02x}")).collect();
+            let key_id = OneTimeKeyId::from_parts(
+                OneTimeKeyAlgorithm::from(KEY_PACKAGE_ALGORITHM),
+                name.as_str().into(),
+            );
+            let key = Raw::from_json(serde_json::value::to_raw_value(&published)?);
+            made.push((key_id, key, fallback));
+        }
+        Ok(made)
+    }
+
     /// Publish `count` fresh KeyPackages (and, if any, a fresh fallback).
     /// Returns how many one-time ones the server now holds.
     pub(crate) async fn upload_key_packages(&self, count: u64) -> Result<u64> {
         let mut request = upload_keys::v3::Request::new();
-        // None while our shared leaf has no succession key
-        // (`require_pin`): such a leaf is accepted in no room.
-        if count > 0 && self.require_pin().await.is_ok() {
-            let grace_ms = self.key_package_grace_ms();
-            let shared = self.shared_leaf();
-            let (packages, bundles) = self
-                .with_loaded(|state| {
-                    let (provider, signer, credential) =
-                        (&state.provider, &state.signer, state.credential());
-                    let mut packages = Vec::new();
-                    let mut bundles = Vec::new();
-                    for fallback in (0..count).map(|_| false).chain([true]) {
-                        let mut builder = KeyPackage::builder()
-                            .key_package_lifetime(Lifetime::new(lifetime_of(fallback)))
-                            .leaf_node_capabilities(super::capabilities(fallback));
-                        if fallback {
-                            builder = builder.mark_as_last_resort();
-                        }
-                        let bundle = builder
-                            .build(CIPHERSUITE, provider, signer, credential.clone())
-                            .map_err(mls)?;
-                        let package = bundle.key_package();
-                        let id = package.hash_ref(provider.crypto()).map_err(mls)?;
-                        let bytes = package.tls_serialize_detached().map_err(mls)?;
-                        packages.push((id, bytes, fallback));
-                        if shared {
-                            bundles.push((bundle, lifetime_of(fallback)));
-                        }
-                    }
-                    // One leaf per user: our other devices get the private
-                    // halves, with the key the leaves sign with.
-                    let bundles = match shared {
-                        true => Some(
-                            rmp_serde::to_vec(&(bundles, state.current_leaf_key()?))
-                                .map_err(mls)?,
-                        ),
-                        false => None,
-                    };
-                    for (id, _, fallback) in &packages {
-                        state.track_key_package(
-                            id.clone(),
-                            *fallback,
-                            lifetime_of(*fallback) * 1000,
-                            grace_ms,
-                        );
-                    }
-                    Ok((packages, bundles))
-                })
-                .await?;
-            if let Some(bundles) = bundles
-                && let Err(error) = self.share_key_packages(&bundles).await
-            {
-                warn!(?error, "hadron: could not give our devices our key packages");
-            }
-            for (id, bytes, fallback) in packages {
-                let mut published = PublishedKeyPackage {
-                    key: Base64::new(bytes),
-                    signatures: BTreeMap::new(),
-                    fallback,
-                    mailbox: self.reception_mailbox(lifetime_of(fallback)).await,
-                };
-                // One leaf per user: the leaf's own key signs, so the
-                // package says nothing of the device that published it
-                // and whoever is shown the leaf can check the rest.
-                published.signatures = match self.shared_leaf() {
-                    true => self.sign_as_leaf(&published.signable()?).await?,
-                    false => self.sign(&published.signable()?).await?,
-                };
-                let name: String = id.as_slice().iter().map(|b| format!("{b:02x}")).collect();
-                let key_id = OneTimeKeyId::from_parts(
-                    OneTimeKeyAlgorithm::from(KEY_PACKAGE_ALGORITHM),
-                    name.as_str().into(),
-                );
+        if count > 0 {
+            for (key_id, key, fallback) in self.make_key_packages(count, true).await? {
                 let keys =
                     if fallback { &mut request.fallback_keys } else { &mut request.one_time_keys };
-                keys.insert(key_id, Raw::from_json(serde_json::value::to_raw_value(&published)?));
+                keys.insert(key_id, key);
             }
         }
         let response = self.client.send(request).await.map_err(crate::Error::from)?;
@@ -227,6 +262,14 @@ impl Photon {
             .into();
         debug!(uploaded = count, held, "fermion: key packages on the server");
         Ok(held)
+    }
+
+    /// Test access: lose the bundles of every KeyPackage we published, as
+    /// a device whose store was deleted has.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn forget_key_packages_for_testing(&self) {
+        self.with_loaded(|mls| Ok(mls.retire_key_packages(0))).await.unwrap();
+        self.with_loaded(|mls| Ok(assert!(mls.key_packages.is_empty()))).await.unwrap();
     }
 
     /// Sign `message` with the key we make shared leaves with, as
@@ -252,7 +295,7 @@ impl Photon {
 
     /// Sign `message` with our device key, as `{user: {"ed25519:DEVICE":
     /// sig}}`.
-    pub(super) async fn sign(
+    pub(crate) async fn sign(
         &self,
         message: &str,
     ) -> Result<BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceKeyId, String>>> {
@@ -329,7 +372,7 @@ impl Photon {
                 .cloned();
             let found = match found {
                 None if device.device().is_none() && !as_nobody_only => {
-                    self.claim_from_a_device(device.user_id()).await?
+                    self.claim_from_a_device(device).await?
                 }
                 found => found,
             };
@@ -349,10 +392,25 @@ impl Photon {
 
     /// One leaf per user, on a homeserver that does not answer a claim
     /// for device `*`: each of the user's devices published the leaf's
-    /// packages under its own name, so ask them one at a time (a claim of
-    /// all at once would spend a package of each). Only cross-signed
+    /// packages under its own name, so ask each of them. Only cross-signed
     /// devices: the package is checked against the master key either way.
-    async fn claim_from_a_device(&self, user: &ruma::UserId) -> Result<Option<Raw<OneTimeKey>>> {
+    ///
+    /// A session nobody uses any more may still be listed, with packages
+    /// of a line the user's leaf has left (they recovered since, with
+    /// nobody to ask): an invite sealed to one of those is opened by
+    /// nobody. So every device is asked and the package of the latest
+    /// recovery is taken, and of those the one made last: a device in use
+    /// keeps its packages fresh, and a line's later key has later ones.
+    // ponytail: a guess between lines of one recovery (a user whose
+    // devices never joined one device group); nothing an inviter is shown
+    // says which line they read. A device
+    /// may also publish packages we cannot use (an older build on another
+    /// ciphersuite, say): the last refused package is returned only if
+    /// none will do.
+    async fn claim_from_a_device(&self, adding: &super::Adding) -> Result<Option<Raw<OneTimeKey>>> {
+        let user = adding.user_id();
+        let mut refused = None;
+        let mut best: Option<((u64, u64), Raw<OneTimeKey>)> = None;
         let devices = self.client.encryption().get_user_devices(user).await?;
         debug!(%user, listed = devices.devices().count(), "hadron: claiming a key package from a device by name");
         for device in devices.devices().filter(|d| d.is_cross_signed_by_owner()) {
@@ -373,11 +431,21 @@ impl Photon {
                 .remove(user)
                 .and_then(|mut devices| devices.remove(device.device_id()))
                 .and_then(|keys| keys.into_values().next());
-            if found.is_some() {
-                return Ok(found);
+            if let Some(found) = found {
+                match self.verify_key_package(adding, &found).await {
+                    Ok((package, _)) => {
+                        let leaf = package.leaf_node().credential().serialized_content();
+                        let rank = (super::rank_of(leaf).0, package.life_time().not_before());
+                        debug!(device = %device.device_id(), ?rank, "hadron: a device's key package");
+                        if best.as_ref().is_none_or(|(held, _)| rank > *held) {
+                            best = Some((rank, found));
+                        }
+                    }
+                    Err(_) => refused = Some(found),
+                }
             }
         }
-        Ok(None)
+        Ok(best.map(|(_, found)| found).or(refused))
     }
 
     /// Check a claimed package is signed by `device` and that its leaf's
@@ -480,6 +548,21 @@ mod tests {
         Mock, ResponseTemplate,
         matchers::{method, path_regex},
     };
+
+    /// What an account keeps on its server by name is named for the
+    /// ciphersuite, so no build is handed another's.
+    #[test]
+    fn test_names_follow_the_ciphersuite() {
+        let pq = cfg!(feature = "experimental-hadron-pq");
+        for name in [
+            super::KEY_PACKAGE_ALGORITHM,
+            crate::photon::Photon::SUCCESSION_SECRET,
+            crate::photon::Photon::DEVICES_SECRET,
+            crate::photon::Photon::LEAF_SECRET,
+        ] {
+            assert_eq!(name.contains(".xwing"), pq, "{name}");
+        }
+    }
 
     use super::*;
     use crate::test_utils::{

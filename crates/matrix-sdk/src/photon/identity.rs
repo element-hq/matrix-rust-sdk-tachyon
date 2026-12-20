@@ -66,6 +66,20 @@ pub fn leaf_in(pdu: &Pdu) -> Option<String> {
         .then(|| Some(content.get(INVITED_LEAF)?.as_str()?.to_owned()))?
 }
 
+/// The line of the shared leaf that a member event names ([`leaf_in`]), by
+/// its first key.
+pub(crate) fn line_in(pdu: &Pdu) -> Option<String> {
+    #[cfg(feature = "experimental-fermion")]
+    {
+        leaf_in(pdu).and_then(|leaf| super::fermion::line_of(&leaf))
+    }
+    #[cfg(not(feature = "experimental-fermion"))]
+    {
+        let _ = pdu;
+        None
+    }
+}
+
 /// Whether `invite` may replace `prior`, the member event currently in its
 /// slot. If `prior` names a leaf, an invite must name that leaf or one that
 /// may succeed it, so that a second invite cannot name the user by a leaf
@@ -784,12 +798,50 @@ pub fn member_users_in(
 /// The alias under which the base store and the UI see each member key:
 /// its first locator. Mxid-shaped member ids need no alias and have no
 /// entry.
+///
+/// An address is the alias of one member only. A user who reset their
+/// identity is in the room under two keys (the old one, which left or
+/// was removed, and the new one): aliased alike, their two member events
+/// took the same state key, and the room showed whichever was applied
+/// last (a user who had just joined saw themselves removed). The member
+/// most in the room has the address ([`one_per_address`]); the others are
+/// shown by their member ids.
+// ponytail: by membership alone, so a member who claims another's address
+// and is joined is shown under it while the other is not; the locators are
+// checked against cross-signing where devices are found, not here. Prefer
+// the key the crypto store holds for the address if this is to be relied on.
 pub fn aliases(dag: &mut RoomDag) -> Result<BTreeMap<String, String>> {
-    Ok(member_locators(dag)?
-        .iter()
-        .filter(|(member, _)| is_member_key(member))
-        .filter_map(|(member, locators)| Some((member.to_string(), locators.first()?.to_string())))
-        .collect())
+    let state = dag.current_state()?;
+    let mut claims = Vec::new();
+    for (member, locators) in member_locators(dag)?.iter().filter(|(m, _)| is_member_key(m)) {
+        let Some(alias) = locators.first() else { continue };
+        let membership = match state.get(&("m.room.member".to_owned(), member.to_string())) {
+            Some(id) => dag.get(id)?.and_then(|pdu| super::membership_of(&pdu.wire.content)),
+            None => None,
+        };
+        claims.push((member.to_string(), alias.to_string(), membership));
+    }
+    Ok(one_per_address(claims))
+}
+
+/// Of the members (id, alias, membership) that claim one alias, the one
+/// most in the room: joined, else invited, else the rest; the lowest id of
+/// equals.
+fn one_per_address(
+    mut claims: Vec<(String, String, Option<MembershipState>)>,
+) -> BTreeMap<String, String> {
+    let rank = |membership: &Option<MembershipState>| match membership {
+        Some(MembershipState::Join) => 0,
+        Some(MembershipState::Invite) => 1,
+        _ => 2,
+    };
+    claims.sort_by(|a, b| (rank(&a.2), &a.0).cmp(&(rank(&b.2), &b.0)));
+    let mut taken = std::collections::BTreeSet::new();
+    claims
+        .into_iter()
+        .filter(|(_, alias, _)| taken.insert(alias.clone()))
+        .map(|(member, alias, _)| (member, alias))
+        .collect()
 }
 
 /// The `unsigned` field that holds the original values of the fields
@@ -886,6 +938,25 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn test_an_address_is_the_alias_of_the_member_most_in_the_room() {
+        use ruma::events::room::member::MembershipState::{Invite, Join, Leave};
+        let claims = |old, new| {
+            vec![
+                ("@old:key.invalid".to_owned(), "@a:x".to_owned(), old),
+                ("@new:key.invalid".to_owned(), "@a:x".to_owned(), new),
+                ("@b:key.invalid".to_owned(), "@b:x".to_owned(), Some(Leave)),
+            ]
+        };
+        let aliases = super::one_per_address(claims(Some(Leave), Some(Join)));
+        assert_eq!(aliases.get("@new:key.invalid").map(String::as_str), Some("@a:x"));
+        assert!(!aliases.contains_key("@old:key.invalid"));
+        // Alone at its address, a member who left keeps it.
+        assert_eq!(aliases.get("@b:key.invalid").map(String::as_str), Some("@b:x"));
+        let aliases = super::one_per_address(claims(Some(Invite), Some(Leave)));
+        assert!(aliases.contains_key("@old:key.invalid") && !aliases.contains_key("@new:key.invalid"));
+    }
 
     #[test]
     fn member_id_is_urlsafe_and_reserved() {

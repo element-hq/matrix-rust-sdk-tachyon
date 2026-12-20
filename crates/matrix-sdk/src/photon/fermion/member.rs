@@ -480,7 +480,10 @@ impl Photon {
         // added back by the next reconcile.
         // And the leaf their member events name there for each user: a
         // leaf new to the group must follow it.
-        let (seen, named) = self
+        // And what its heads stand on: the seal only moves forward.
+        // ponytail: walks the state DAG behind each commit, as moving the
+        // seal does; keep the sealed set between commits if it shows.
+        let (seen, named, behind_heads) = self
             .with_dag(room_id, |dag| {
                 let state = dag.state_at(&pdu.prev_state_events)?;
                 Ok((
@@ -493,6 +496,7 @@ impl Photon {
                         ],
                     )?,
                     identity::named_leaves_in(dag, &state)?,
+                    dag.state_ancestors(&pdu.prev_state_events)?,
                 ))
             })
             .await?
@@ -523,6 +527,9 @@ impl Photon {
                     return Ok(None);
                 }
                 let tainted_base = held.is_tainted(&base);
+                let base_taint = held.taint_of(&base);
+                // Why we refused this commit, for those built on it.
+                let mut taint = None;
                 let vanilla = held.vanilla;
                 // Hadron: the epoch an external commit started, if this is one.
                 let mut joined = None;
@@ -654,8 +661,25 @@ impl Photon {
                                 _ => true,
                             });
                         let uninspected = uninspected || seals == external;
-                        let refusal = judge(&CommitFacts {
+                        // The seal it sets must stand on the one its base
+                        // had: else any member could seal the room at
+                        // state from before a ban or a demotion, and what
+                        // came after would be void until someone sealed
+                        // it again.
+                        let unseals = !external
+                            && super::sealed(group).is_some_and(|seal| {
+                                !seal.iter().all(|head| behind_heads.contains(head))
+                            });
+                        let facts = CommitFacts {
                             tainted_base,
+                            unseals,
+                            unmendable_base: base_taint.fixed,
+                            lost: base_taint
+                                .lost
+                                .iter()
+                                .filter(|device| wanted.devices.contains_key(*device))
+                                .cloned()
+                                .collect(),
                             external,
                             bound: bound.is_some() && !pdu.soft_failed,
                             unadmitted,
@@ -696,7 +720,11 @@ impl Photon {
                                 .remove_proposals()
                                 .map(|remove| remove.remove_proposal().removed().u32())
                                 .collect(),
-                        });
+                        };
+                        let refusal = judge(&facts);
+                        if let Some(reason) = refusal {
+                            taint = Some(Taint::after(&base_taint, &facts, reason));
+                        }
                         if tainted_base && refusal.is_none() {
                             info!(%room_id, epoch, "fermion: a commit mends a branch we refused");
                         }
@@ -730,6 +758,12 @@ impl Photon {
                 // Not refused: tried again when the key arrives (`on_leaf_key`).
                 let outcome = outcome
                     .filter(|o| !matches!(o, Err((reason, ..)) if reason == AWAITS_LEAF_KEY));
+                if let (Some(Err((_, Some(epoch), _))), Some(why), Some(held)) =
+                    (&outcome, taint, mls.epochs.get_mut(room_id))
+                {
+                    held.note_taint(epoch.clone(), why);
+                    mls.epochs_dirty = true;
+                }
                 if let (Some(epoch), Some(held)) = (joined, mls.epochs.get_mut(room_id)) {
                     held.note_external(epoch);
                     mls.epochs_dirty = true;
@@ -894,6 +928,15 @@ pub(crate) struct CommitFacts {
     /// Its base is an epoch a commit we refused started, or one built on
     /// such an epoch that did not mend it.
     pub(crate) tainted_base: bool,
+    /// It moves the seal to state that is not built on what its base
+    /// sealed.
+    pub(crate) unseals: bool,
+    /// The refused branch it is on was refused for what no later commit
+    /// undoes ([`mendable`]).
+    pub(crate) unmendable_base: bool,
+    /// Devices the room still wants whose leaves the refused branch it
+    /// is on removed.
+    pub(crate) lost: Vec<LeafDevice>,
     /// It is an external commit: its signer adds itself.
     pub(crate) external: bool,
     /// Its signer's leaf is bound to a device the room wants (the leaf it
@@ -917,6 +960,53 @@ pub(crate) struct CommitFacts {
     pub(crate) removes: Vec<u32>,
 }
 
+/// Why a tainted epoch's branch was refused, as far as mending it goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Taint {
+    /// For something no later commit undoes.
+    pub(crate) fixed: bool,
+    /// The devices whose leaves it removed while the room wanted them.
+    pub(crate) lost: Vec<LeafDevice>,
+}
+
+/// Whether a commit on a branch refused for `reason` can mend it: only
+/// where members who read the room's state at different times may have
+/// judged the commit differently, so that some followed it. What every
+/// member refuses alike (a device let into our device group by nobody, a
+/// leaf moved to a key it may not give way to) stays refused: a commit
+/// built on it would otherwise stand with what was refused still in it.
+fn mendable(reason: &str) -> bool {
+    matches!(
+        reason,
+        "continues a branch we refused"
+            | "from a device the room does not want"
+            | "adds a leaf not bound to a device the room wants"
+            | "removes a device the room wants"
+    )
+}
+
+impl Taint {
+    /// The taint of the epoch that a commit refused for `reason` opens on
+    /// a base of taint `base`.
+    pub(crate) fn after(base: &Taint, facts: &CommitFacts, reason: &str) -> Taint {
+        let mut lost = base.lost.clone();
+        lost.extend(facts.loses());
+        Taint { fixed: base.fixed || !mendable(reason), lost }
+    }
+}
+
+impl CommitFacts {
+    /// The devices whose leaves the commit removes that [`judge`] would
+    /// refuse it for removing.
+    fn loses(&self) -> impl Iterator<Item = LeafDevice> + '_ {
+        self.leaves
+            .iter()
+            .filter(|leaf| self.removes.contains(&leaf.index) && leaf.kept && !leaf.behind)
+            .filter(|leaf| !(self.external && leaf.device == self.signer))
+            .filter_map(|leaf| leaf.device.clone())
+    }
+}
+
 /// Why a member refuses a commit, if it does. A function of the facts
 /// alone, so that every member who reads the same facts decides the same.
 pub(crate) fn judge(facts: &CommitFacts) -> Option<&'static str> {
@@ -934,7 +1024,18 @@ pub(crate) fn judge(facts: &CommitFacts) -> Option<&'static str> {
     // it is not a leaf the state wants, and may be removed (G8). Whoever
     // removes it adds it again where its user has a KeyPackage; where
     // not, their device adds itself.
-    let mends = stay().all(|leaf| leaf.wanted)
+    // Nor does it mend a branch refused for what a commit cannot undo,
+    // or one that removed a wanted device's leaf, until that device has
+    // a leaf again under the key the room's state has for it: else any
+    // member could drop another by one refused commit and a second on it.
+    let back = |device: &LeafDevice| {
+        stay().any(|leaf| leaf.device.as_ref() == Some(device) && !leaf.behind)
+            || adds.iter().any(|add| add.wanted && add.device.as_ref() == Some(device))
+            || (*external && facts.bound && signer.as_ref() == Some(device))
+    };
+    let mends = !facts.unmendable_base
+        && facts.lost.iter().all(back)
+        && stay().all(|leaf| leaf.wanted)
         && stay().enumerate().all(|(at, leaf)| stay().take(at).all(|l| l.device != leaf.device));
     if facts.tainted_base && !mends {
         Some("continues a branch we refused")
@@ -948,6 +1049,8 @@ pub(crate) fn judge(facts: &CommitFacts) -> Option<&'static str> {
         Some("joins with a leaf the user's member event does not lead to")
     } else if facts.uninspected {
         Some("carries a proposal fermion does not use")
+    } else if facts.unseals {
+        Some("moves the seal off what its base sealed")
     } else if *external
         && leaves.iter().any(|leaf| leaf.device == *signer && !removes.contains(&leaf.index))
     {

@@ -92,6 +92,17 @@ pub enum HttpError {
     /// [`HttpError`] into an [`Arc`] to be able to clone it.
     #[error(transparent)]
     Cached(Arc<HttpError>),
+
+    /// A photon room is not on the server: the photon layer did what was
+    /// asked itself and failed.
+    #[cfg(feature = "experimental-photon")]
+    #[error("photon: {0}")]
+    Photon(String),
+
+    /// A portable transport stood in for the homeserver and failed.
+    #[cfg(feature = "experimental-portable")]
+    #[error("portable transport: {0}")]
+    Transport(String),
 }
 
 #[rustfmt::skip] // stop rustfmt breaking the `<code>` in docs across multiple lines

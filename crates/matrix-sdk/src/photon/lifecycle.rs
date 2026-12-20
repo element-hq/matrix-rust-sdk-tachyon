@@ -416,7 +416,14 @@ impl Photon {
                 }
                 invite_shell(dag, &me, sender)
             })
-            .await?;
+            .await
+            // A room we are not in whose stored copy cannot be read (it
+            // has been left without its create event before now) is
+            // replaced by the bundle's.
+            .unwrap_or_else(|error| {
+                warn!(%room_id, ?error, "photon: the room we hold cannot take the invite; replacing it");
+                None
+            });
         let held = merged.is_some();
         let stripped = match merged {
             Some(shell) => shell,

@@ -357,6 +357,42 @@ impl SendQueue {
         // Reload some extra rooms that might not have been awaken yet, but
         // could have requests from previous sessions.
         self.respawn_tasks_for_rooms_with_unsent_requests().await;
+
+        #[cfg(feature = "experimental-photon")]
+        if enabled {
+            self.unwedge_photon_redactions_sent_to_the_server().await;
+        }
+    }
+
+    /// Redactions in photon rooms used to be sent to the server, which
+    /// answered that it knows no such room, and the request stayed wedged
+    /// at the head of its room's queue with nothing in the timeline to
+    /// retry it from. Try those again: they are events of the room now.
+    // ponytail: goes by the server's error text; remove once no client that
+    // hit this is left.
+    #[cfg(feature = "experimental-photon")]
+    async fn unwedge_photon_redactions_sent_to_the_server(&self) {
+        let Ok(room_ids) = self.client.state_store().load_rooms_with_unsent_requests().await else {
+            return;
+        };
+        for room_id in room_ids {
+            let Some(room) = self.client.get_room(&room_id).filter(|room| room.is_photon()) else {
+                continue;
+            };
+            let Ok(requests) = self.client.state_store().load_send_queue_requests(&room_id).await
+            else {
+                continue;
+            };
+            let queue = self.for_room(room);
+            for request in requests {
+                let stuck = matches!(request.kind, QueuedRequestKind::Redaction { .. })
+                    && matches!(&request.error, Some(QueueWedgeError::GenericApiError { msg })
+                        if msg.contains("room_version"));
+                if stuck && let Err(err) = queue.unwedge_request(&request.transaction_id).await {
+                    warn!(txn_id = %request.transaction_id, "error when unwedging a redaction: {err}");
+                }
+            }
+        }
     }
 
     /// Returns whether the send queue is enabled, at a client-wide granularity.
@@ -1286,35 +1322,42 @@ impl RoomSendQueue {
                         ))
                     })?;
 
+                    // A photon room has no `m.room.encryption` event, and its media
+                    // goes to a media repository all the same.
+                    #[cfg(feature = "experimental-photon")]
+                    let photon = room.is_photon();
+                    #[cfg(not(feature = "experimental-photon"))]
+                    let photon = false;
                     #[cfg(feature = "e2e-encryption")]
-                    let media_source = if room.latest_encryption_state().await?.is_encrypted() {
-                        trace!("upload will be encrypted (encrypted room)");
+                    let media_source =
+                        if photon || room.latest_encryption_state().await?.is_encrypted() {
+                            trace!("upload will be encrypted (encrypted room)");
 
-                        let mut cursor = std::io::Cursor::new(data);
-                        let mut req = room
-                            .client
-                            .upload_encrypted_file(&mut cursor)
-                            .with_request_config(RequestConfig::short_retry());
-                        if let Some(progress) = progress {
-                            req = req.with_send_progress_observable(progress);
-                        }
-                        let encrypted_file = req.await?;
+                            let mut cursor = std::io::Cursor::new(data);
+                            let mut req = room
+                                .client
+                                .upload_encrypted_file(&mut cursor)
+                                .with_request_config(RequestConfig::short_retry());
+                            if let Some(progress) = progress {
+                                req = req.with_send_progress_observable(progress);
+                            }
+                            let encrypted_file = req.await?;
 
-                        MediaSource::Encrypted(Box::new(encrypted_file))
-                    } else {
-                        trace!("upload will be in clear text (room without encryption)");
+                            MediaSource::Encrypted(Box::new(encrypted_file))
+                        } else {
+                            trace!("upload will be in clear text (room without encryption)");
 
-                        let request_config = RequestConfig::short_retry()
-                            .timeout(Media::reasonable_upload_timeout(&data));
-                        let mut req =
-                            room.client().media().upload(&mime, data, Some(request_config));
-                        if let Some(progress) = progress {
-                            req = req.with_send_progress_observable(progress);
-                        }
-                        let res = req.await?;
+                            let request_config = RequestConfig::short_retry()
+                                .timeout(Media::reasonable_upload_timeout(&data));
+                            let mut req =
+                                room.client().media().upload(&mime, data, Some(request_config));
+                            if let Some(progress) = progress {
+                                req = req.with_send_progress_observable(progress);
+                            }
+                            let res = req.await?;
 
-                        MediaSource::Plain(res.content_uri)
-                    };
+                            MediaSource::Plain(res.content_uri)
+                        };
 
                     #[cfg(not(feature = "e2e-encryption"))]
                     let media_source = {

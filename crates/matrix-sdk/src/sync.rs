@@ -151,6 +151,12 @@ impl Client {
         &self,
         response: sync_events::v3::Response,
     ) -> Result<BaseSyncResponse> {
+        #[cfg(feature = "experimental-photon")]
+        let response = {
+            let mut response = response;
+            self.drop_photon_rooms(&mut response);
+            response
+        };
         subscribe_to_room_latest_events(
             self,
             response.rooms.join.keys().chain(response.rooms.leave.keys()),

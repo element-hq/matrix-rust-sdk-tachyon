@@ -140,6 +140,22 @@ impl Photon {
         Ok(())
     }
 
+    /// Drop a room we left and forget: the copy in memory with the stored
+    /// one. (Left in memory, a later invite was merged into it and only
+    /// what the invite added was stored: a room with no create event at
+    /// the next start.)
+    pub(crate) async fn forget_dag(&self, room_id: &RoomId) -> Result<()> {
+        let mut dags = self.state().dags.lock().await;
+        dags.remove(room_id);
+        self.store().await?.photon_remove_room(room_id).await.map_err(store_error)
+    }
+
+    /// Drop the copy of a room held in memory, as a restart does.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn unload_for_testing(&self, room_id: &RoomId) {
+        self.state().dags.lock().await.remove(room_id);
+    }
+
     /// Write the DAG's unsaved changes and the new events' contents, in one
     /// transaction.
     async fn save(&self, dag: &mut RoomDag) -> Result<()> {
@@ -247,6 +263,14 @@ impl Photon {
     /// invited. Without this filter any current member could fetch the
     /// room's earlier history in plaintext, which would defeat MLS forward
     /// secrecy.
+    ///
+    /// Where the reader's member event names a shared leaf, messages are
+    /// theirs to read only from where a member event of theirs first named
+    /// a leaf of the same line (`identity::line_in`): a leaf a recovery
+    /// put in place of another is given nothing from before it, so the
+    /// recovery key alone opens no history (`docs/hadron/INVARIANTS.md`
+    /// S21). A member event that names no leaf (an invite by someone who
+    /// knew none) is not held to this.
     pub(crate) async fn events_for(
         &self,
         room_id: &RoomId,
@@ -257,6 +281,21 @@ impl Photon {
         max_chunks: usize,
         reader: Option<&UserId>,
     ) -> Result<(Vec<Vec<PduWire>>, bool)> {
+        // The line of the leaf the reader's member event names now.
+        let line = match reader {
+            Some(user) => self
+                .with_dag(room_id, |dag| {
+                    let state = dag.current_state()?;
+                    let Some(id) = state.get(&("m.room.member".to_owned(), user.to_string()))
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(dag.get(id)?.and_then(|pdu| super::identity::line_in(&pdu)))
+                })
+                .await?
+                .flatten(),
+            None => None,
+        };
         let store = self.store().await?;
         // The reader's membership row covering the last event visited, and
         // whether that membership may read.
@@ -309,7 +348,8 @@ impl Photon {
                 Some(_) if record.state => true,
                 Some(user) => {
                     if !row.as_ref().is_some_and(|(r, _)| r.covers(&record.time)) {
-                        row = membership_at(&store, room_id, user, &record.time).await?;
+                        row = membership_at(&store, room_id, user, &record.time, line.as_deref())
+                            .await?;
                     }
                     row.as_ref().is_some_and(|(_, may)| *may)
                 }
@@ -541,12 +581,13 @@ fn is_commit(pdu: &Pdu) -> bool {
 }
 
 /// `user`'s membership row live at `time`, and whether it was joined or
-/// invited then.
+/// invited then, by a leaf of `line` if it names a leaf and a line is given.
 async fn membership_at(
     store: &EventCacheStoreLockGuard,
     room_id: &RoomId,
     user: &UserId,
     time: &str,
+    line: Option<&str>,
 ) -> Result<Option<(PhotonStateRow, bool)>> {
     let rows = store.photon_state_at(room_id, time).await.map_err(store_error)?;
     let Some(row) =
@@ -558,8 +599,14 @@ async fn membership_at(
         .await?
         .into_iter()
         .next()
-        .and_then(|(pdu, _)| super::membership_of(&pdu.wire.content))
-        .is_some_and(|m| matches!(m, MembershipState::Join | MembershipState::Invite));
+        .is_some_and(|(pdu, _)| {
+            matches!(
+                super::membership_of(&pdu.wire.content),
+                Some(MembershipState::Join | MembershipState::Invite)
+            ) && line.is_none_or(|line| {
+                super::identity::line_in(&pdu).is_none_or(|theirs| theirs == line)
+            })
+        });
     Ok(Some((row, may)))
 }
 

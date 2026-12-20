@@ -89,6 +89,10 @@ pub struct HttpClient {
     pub(crate) request_config: RequestConfig,
     concurrent_request_semaphore: MaybeSemaphore,
     next_request_id: Arc<AtomicU64>,
+    /// The client's rooms, once it has them: no request that names a
+    /// photon room is sent (see [`HttpClient::names_photon_room`]).
+    #[cfg(feature = "experimental-photon")]
+    pub(crate) rooms: Arc<std::sync::OnceLock<matrix_sdk_base::BaseClient>>,
 }
 
 impl HttpClient {
@@ -100,7 +104,37 @@ impl HttpClient {
                 request_config.max_concurrent_requests,
             ),
             next_request_id: AtomicU64::new(0).into(),
+            #[cfg(feature = "experimental-photon")]
+            rooms: Default::default(),
         }
+    }
+
+    /// Whether `request` names a photon room, in its path, query or body.
+    /// A homeserver is told nothing of such a room, its id included, and
+    /// most of what a client can ask a server about a room names it
+    /// (tags, `m.direct`, a report, a push rule, a room's state...): this
+    /// refuses them all in one place, whoever makes them.
+    // ponytail: every photon room is looked for in every request; keep the
+    // ids in a set if a client with many rooms shows it.
+    #[cfg(feature = "experimental-photon")]
+    fn names_photon_room(&self, request: &http::Request<Bytes>) -> bool {
+        let Some(base) = self.rooms.get() else { return false };
+        let path = request.uri().path_and_query().map_or("", |path| path.as_str());
+        let path = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+        // Without MLS a room's messages go as Megolm in a to-device message
+        // that carries the room id in the clear (docs/photon/MSC.md): that
+        // build tells a server the id and nothing else. With MLS no
+        // to-device message names it.
+        #[cfg(not(feature = "experimental-fermion"))]
+        if path.contains("/sendToDevice/") {
+            return false;
+        }
+        // (A body that is not text is a file, which names nothing.)
+        let body = std::str::from_utf8(request.body()).unwrap_or_default();
+        base.rooms().iter().filter(|room| room.is_photon()).any(|room| {
+            let id = room.room_id().as_str();
+            path.contains(id) || body.contains(id)
+        })
     }
 
     /// The underlying [`reqwest::Client`].
@@ -245,6 +279,15 @@ impl HttpClient {
         }
 
         record_request_uri_and_size(&request);
+
+        #[cfg(feature = "experimental-photon")]
+        if self.names_photon_room(&request) {
+            return Err(HttpError::Photon(format!(
+                "{} {} names a photon room, which no server is told of",
+                request.method(),
+                request.uri().path().split('/').take(5).collect::<Vec<_>>().join("/"),
+            )));
+        }
 
         // will be automatically dropped at the end of this function
         let _handle = self.concurrent_request_semaphore.acquire().await;

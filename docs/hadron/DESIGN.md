@@ -47,6 +47,21 @@ Layers, each a cargo feature that implies the one before:
 | Hadron | `experimental-hadron` | Devices add themselves by external commit; rooms saved to account data. One leaf per user (virtual clients), device group, succession key, sealed inbox. | `photon/fermion/{hadron,shared,inbox}.rs` |
 | PQ | `experimental-hadron-pq` | X-Wing ciphersuite. | the MLS library |
 
+A build speaks one ciphersuite, and a group, a leaf and a KeyPackage of
+one are of no use to a build of the other. So everything an account
+keeps or publishes on its server by name is named for the ciphersuite
+(`fermion/mod.rs: suite_name!`): the one-time key algorithm KeyPackages
+are published under, the account data of saved rooms, the saved device
+group, the wrapped snapshot key and admissions (§7), and the secrets
+naming the succession key, the device group and the leaf's line (§6).
+The first ciphersuite (X25519) has the bare names; X-Wing's carry
+`.xwing` (`…fermion.v1.key_package.xwing`, `…hadron.xwing.rooms`). An
+account used from builds of both is two users of hadron who share a
+Matrix identity: each has its own leaf, device group, succession key and
+rooms, and a claim for a KeyPackage is never answered with one the
+claimer cannot use. A user on one cannot invite a user who is only on
+the other.
+
 The MLS library is a fork of OpenMLS (`element-hq/openmls-dmls`): one
 storage partition per epoch,
 epochs named by an exporter secret, puncturable `init_secret`, external
@@ -70,7 +85,10 @@ path derived from the leaf key.
   periodically, a device asks for the ancestors of what it cannot place
   and accepts only what is hash-reachable from what it asked for.
   History is gated per user: state always, messages only where that
-  user was joined or invited. **built**
+  user was joined or invited, and (one leaf per user) only where their
+  member event named a leaf of the line theirs is on now, so a leaf a
+  recovery put in place of another is given nothing from before it
+  (§7, `INVARIANTS.md` S21). **built**
 - **Size**: an event is at most 65,535 bytes. A commit bigger than
   24KiB (a fork resolution re-adding many devices, or one in a large
   room whose members never committed, §6.5) travels as an encrypted
@@ -296,7 +314,9 @@ epoch the commit is built on. Holding the cross-signing keys is not
 enough (every device caches them), nor is the succession key (§7). The
 sibling signs when the app calls `admit_device` and leaves the signature
 in account data. The signature names the device group, and the new
-device takes it only from a device it has itself verified, so it joins
+device takes it only from a device it has itself verified (or one that
+showed it the leaf in answer to its recovery, which counts for this
+alone and is not local trust), so it joins
 that sibling's group whatever account data points at. A device admits,
 at its next resync, every device of the user's it holds as locally
 verified (the user verified it from here). **built**; **shortcut**:
@@ -305,7 +325,8 @@ real interactive verification; the new device picks the signature up on
 its next `restore_rooms`.
 
 **shortcut**: two first devices starting at once make two device groups
-(the lowest room id is used); the room shows in the room list; a device
+(the lowest room id is used); the room is left out of the room list service's
+lists but shows to a client that lists `Client::rooms` itself; a device
 left on a losing branch of it has to join again.
 
 ### 6.3 The leaf's line
@@ -562,6 +583,16 @@ from the tree of a room they share, whichever is later. One who does
 not know takes it, and the Welcome is one nobody but the device that
 left opens once the day is up; the invitee then adds itself (§5).
 
+The same is done when the leaf is pinned to a new succession key
+(recovery set up or its key reset), before that returns. And a device
+checks each time it tops its packages up: if the server holds more of
+its one-time packages than it holds private halves of (its store was
+lost, or a replacement never finished), it takes them all off and
+publishes afresh. Without that an invite sealed to one of them is opened
+by nobody, and nothing tells the inviter. **built**; **shortcut**:
+counted, not compared (the server lists no package ids), so halves a
+sibling device shared can hide a device's own stale packages.
+
 ## 7. Saved rooms and recovery
 
 Each device writes its rooms to the user's account data, sealed: a list
@@ -615,7 +646,9 @@ old device group (`INVARIANTS.md` S14).
 recovery key is being changed): the device unlocks the succession key,
 unwraps the snapshot key and enters each room by an external
 commit that replaces the leaf with a new line the succession key vouches
-for. No group secret is ever in secret storage.
+for. No group secret is ever in secret storage. Members give the new
+line no messages from before it (S21): the recovery key keeps the
+account and its rooms, not what was said in them.
 
 Nobody can tell that device which device group is the user's, so it
 joins none: it **starts a new device group**, saves it, and names it in

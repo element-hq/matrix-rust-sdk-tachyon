@@ -2381,11 +2381,25 @@ impl Client {
                 //
                 // Delete the SQLite files, as well as the write-ahead log (WAL)
                 // and shared-memory (SHM) files, if they exist.
+                // A photon room is held nowhere but in the state store and
+                // the event cache store: no server gives it back. With any,
+                // only the media goes (sessions were expired above, so the
+                // sync still starts over).
+                // ponytail: the other rooms' caches stay too; give photon
+                // a database of its own if a real clear is needed with
+                // photon rooms around.
+                #[cfg(feature = "experimental-photon")]
+                let keep = self.inner.rooms().iter().any(|room| room.is_photon());
+                #[cfg(not(feature = "experimental-photon"))]
+                let keep = false;
                 for (dir, database_name) in [
                     (store_path, STATE_STORE_DATABASE_NAME),
                     (cache_path, EVENT_CACHE_STORE_DATABASE_NAME),
                     (cache_path, MEDIA_STORE_DATABASE_NAME),
-                ] {
+                ]
+                .into_iter()
+                .filter(|(_, name)| !keep || *name == MEDIA_STORE_DATABASE_NAME)
+                {
                     for suffix in ["", "-wal", "-shm"] {
                         let file_path = dir.join(format!("{database_name}{suffix}"));
                         if file_path.exists() {

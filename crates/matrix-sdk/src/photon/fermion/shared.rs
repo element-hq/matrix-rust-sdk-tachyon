@@ -21,8 +21,8 @@
 //! ([`Photon::rekey_leaves`], [`Photon::age_leaf_keys`]), and the
 //! succession key, kept only in secret storage, which alone can replace
 //! the leaf when no device hands it over ([`Photon::recover_with`]).
-// Shortcut: the room shows in the room list like any other; filter rooms
-// of `DEVICES_TYPE` in the client.
+// The room list service (`matrix-sdk-ui`) leaves rooms of `DEVICES_TYPE` out;
+// a client listing `Client::rooms` itself has to do the same.
 // Shortcut: first devices starting at once each make a device group and the
 // lowest room id is used; a device in only the other is not heard.
 
@@ -132,7 +132,7 @@ pub enum LeafBody {
 /// The account data event type under which a device's [`Admit`] is left
 /// for it: this prefix, then its device id. Not sealed: it is a signature
 /// over public values.
-const ADMIT_TYPE_PREFIX: &str = "org.matrix.experimental.hadron.admit.";
+const ADMIT_TYPE_PREFIX: &str = super::suite_name!("org.matrix.experimental.hadron", ".admit.");
 
 /// What admits a device to its user's device group (where it is then given
 /// their leaf in every room): the signature of a device already in the
@@ -331,14 +331,16 @@ impl Photon {
     // Not the name of the saved device group itself (`hadron.rs:
     // DEVICES_SNAPSHOT_TYPE`): secret storage keeps a secret in the
     // account data of its name, and each wrote over the other.
-    pub const DEVICES_SECRET: &'static str = "org.matrix.experimental.hadron.device_group";
+    pub const DEVICES_SECRET: &'static str =
+        super::suite_name!("org.matrix.experimental.hadron", ".device_group");
     /// The secret storage name under which the first key of our leaf's
     /// line is recorded (base64), beside [`Self::DEVICES_SECRET`]: a login
     /// with the recovery key takes the answer only of a leaf of that line
     /// ([`Self::on_entered`]). Whoever holds the self-signing key can make
     /// a line and pin it to our succession key; none but a device that
     /// held our leaf can sign with a key of this one.
-    pub const LEAF_SECRET: &'static str = "org.matrix.experimental.hadron.leaf";
+    pub const LEAF_SECRET: &'static str =
+        super::suite_name!("org.matrix.experimental.hadron", ".leaf");
 
     /// Test access: how long a login with the recovery key asks our
     /// devices to let it in before it replaces our leaf (0: not at all).
@@ -628,7 +630,8 @@ impl Photon {
     }
 
     /// The secret storage name of the succession key.
-    pub const SUCCESSION_SECRET: &str = "org.matrix.experimental.hadron.succession";
+    pub const SUCCESSION_SECRET: &str =
+        super::suite_name!("org.matrix.experimental.hadron", ".succession");
 
     /// Make a succession key for our user (signed by the master key,
     /// which this device has to hold) and pin our leaves to it: the leaf's
@@ -659,13 +662,22 @@ impl Photon {
             .ok_or_else(|| mls_err("a succession key we cannot read back"))?;
         let (signer, identity) = self.with_loaded(|mls| mls.next_leaf_key(Some(pin))).await?;
         let identity = self.witnessed(identity).await;
+        let grace_ms = self.key_package_grace_ms();
         self.with_loaded(|mls| {
             mls.adopt_leaf_key(signer, identity);
+            mls.retire_key_packages(grace_ms);
             Ok(())
         })
         .await?;
         info!("hadron: pinning our leaf to a new succession key");
         self.rotate_leaves().await?;
+        // The packages on the server are of the line we just left: an
+        // inviter who took one would add a leaf no room of ours accepts.
+        // (Here and now, not in the background as when the key merely
+        // ages: until it is done we cannot be invited.)
+        if let Err(error) = self.republish().await {
+            warn!(?error, "hadron: could not replace our key packages");
+        }
         // A recovery is judged against our member event at its position
         // in the DAG (`RoomDag::authentic`). So each room, and each room
         // as saved, has to hold a member event of ours naming the new
@@ -675,7 +687,7 @@ impl Photon {
                 warn!(room_id = %room.room_id(), ?error, "hadron: could not say our leaf's new key");
             }
         }
-        if let Err(error) = self.save_snapshots().await {
+        if let Err(error) = self.save_snapshots_over(true).await {
             warn!(?error, "hadron: could not save our rooms under the new succession key");
         }
         Ok(secret)
@@ -919,18 +931,22 @@ impl Photon {
         if slot().take().is_none() {
             return Ok(Ingested::Ignored("we stopped asking".into()));
         }
-        peer.set_local_trust(crate::encryption::LocalTrust::Verified)
-            .await
-            .map_err(crate::Error::from)?;
+        let vouched = || self.state().fermion.vouched.lock().unwrap();
+        vouched().insert(peer.device_id().to_owned());
         self.client
             .state_store()
             .set_custom_value_no_read(DEVICE_GROUP_KEY, group.as_bytes().to_vec())
             .await?;
-        if let Err(error) = self.take_up_device_group(group, events, ticket).await {
-            // No good: go on asking (and, in time, replace our leaf).
-            let _ = peer.set_local_trust(crate::encryption::LocalTrust::Unset).await;
+        let taken = self.take_up_device_group(group, events, ticket).await;
+        // No good (a join that fails is only logged): go on asking (and,
+        // in time, replace our leaf). An answer that lets us into nothing
+        // must not stop the asking, or whoever holds an old key of the
+        // line could.
+        if taken.is_err() || !self.in_group(group).await? {
+            vouched().remove(peer.device_id());
             slot().get_or_insert(entering);
-            return Err(error);
+            taken?;
+            return Ok(Ingested::Dropped("it let us into nothing".into()));
         }
         info!(%group, "hadron: a device of ours let this one in");
         self.restore_rooms_soon();
@@ -1182,8 +1198,9 @@ impl Photon {
         let mut verified = BTreeMap::new();
         for (id, signature) in admit.signatures.remove(me).unwrap_or_default() {
             let by = self.client.encryption().get_device(me, id.key_name()).await;
+            let vouched = self.state().fermion.vouched.lock().unwrap().contains(id.key_name());
             if by.ok().flatten().is_some_and(|by| {
-                by.is_locally_trusted()
+                (by.is_locally_trusted() || vouched)
                     && by.ed25519_key().is_some_and(|key| {
                         crate::photon::identity::verifies(&key, &signed, &signature)
                     })
@@ -1338,6 +1355,26 @@ impl Photon {
         };
         let ours = self.with_loaded(|mls| Ok(mls.identity.clone())).await?;
         let ours: Credential = BasicCredential::new(ours).into();
+        // A leaf with no pin gives way to any succession key (`recovers`):
+        // that is for a user who never set recovery up. A device in no
+        // device group yet makes its leaves with no pin whatever its user
+        // set up, and there the master key alone would lead it into a
+        // group of its holder's making. So it takes this only from a line
+        // the succession key it was given vouched for.
+        if identity_of(&ours).is_none_or(|ours| ours.pin().is_none()) {
+            let settled = match self.device_group().await {
+                Some(ours) => self.in_group(&ours).await?,
+                None => false,
+            };
+            let given =
+                self.state().fermion.entering.lock().unwrap().clone().and_then(|entering| {
+                    crate::photon::identity::succession_public(&entering.secret)
+                });
+            let by = identity_of(&theirs).and_then(|theirs| theirs.succession_key);
+            if !settled && (given.is_none() || given.map(|k| k.key) != by.map(|k| k.key)) {
+                return Ok(Ingested::Dropped("not by our succession key".into()));
+            }
+        }
         let word = admit_signable(&me, &own, &key, group);
         if identity_of(&ours).is_some_and(|i| i.key.as_bytes() == leaf_key)
             || !super::recovered(&ours, &theirs)
@@ -1346,16 +1383,14 @@ impl Photon {
         {
             return Ok(Ingested::Dropped("not by a leaf ours gives way to".into()));
         }
-        peer.set_local_trust(crate::encryption::LocalTrust::Verified)
-            .await
-            .map_err(crate::Error::from)?;
+        self.state().fermion.vouched.lock().unwrap().insert(peer.device_id().to_owned());
         info!(%group, device = %peer.device_id(), "hadron: let back in after a recovery");
         self.client
             .state_store()
             .set_custom_value_no_read(DEVICE_GROUP_KEY, group.as_bytes().to_vec())
             .await?;
         if let Err(error) = self.take_up_device_group(group, events, ticket).await {
-            let _ = peer.set_local_trust(crate::encryption::LocalTrust::Unset).await;
+            self.state().fermion.vouched.lock().unwrap().remove(peer.device_id());
             return Err(error);
         }
         // Ask for our leaf in each room: the other device holds it.

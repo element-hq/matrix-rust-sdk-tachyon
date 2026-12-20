@@ -359,6 +359,14 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
         } = self;
 
         let fut = async move {
+            // Nothing can hold an event of a photon room back for us, and
+            // the server must not be handed it.
+            #[cfg(feature = "experimental-photon")]
+            if room.is_photon() {
+                return Err(
+                    crate::HttpError::Photon("no delayed events in a photon room".into()).into()
+                );
+            }
             let PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info: _ } =
                 prepare_message_like_event(room, event_type, content, transaction_id).await?;
 
@@ -699,6 +707,12 @@ impl<'a> IntoFuture for SendDelayedRawStateEvent<'a> {
         } = self;
 
         let fut = async move {
+            #[cfg(feature = "experimental-photon")]
+            if room.is_photon() {
+                return Err(
+                    crate::HttpError::Photon("no delayed events in a photon room".into()).into()
+                );
+            }
             let PreparedStateEvent { event_type, state_key, content } =
                 prepare_state_event(room, event_type, state_key, content).await?;
 

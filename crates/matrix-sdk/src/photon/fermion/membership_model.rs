@@ -91,7 +91,9 @@
 //! - `Room::follows`: the last rounds of reconciling (members in order, then
 //!   whoever is joined without the group adds itself).
 //!
-//! Not modelled: lines of keys that part (a recovery, a witness),
+//! Not modelled: a commit that cites heads its base's seal is not behind
+//! (no script makes one, so `unseals` is computed and never true by an
+//! honest member's doing), lines of keys that part (a recovery, a witness),
 //! `unadmitted` and `uninspected` (never set; every leaf is its user's), a
 //! user with no KeyPackage to claim, device
 //! lists (every user's devices are known), the arbiter and its rulings (a
@@ -115,7 +117,7 @@ use stateright::{Checker, Expectation, Model, Property};
 use super::{
     DmlsEpoch, Epochs,
     arbiter::{COMMIT_TYPE, Standing, difference},
-    member::{AddFacts, CommitFacts, LeafDevice, LeafFacts, judge},
+    member::{AddFacts, CommitFacts, LeafDevice, LeafFacts, Taint, judge},
 };
 use crate::photon::{
     dag::{RoomDag, Verdict},
@@ -453,6 +455,14 @@ impl Replica {
         let seen = users(&mut self.dag, Some(&pdu.prev_state_events), WANTED);
         // member.rs:471-487: and the leaf keys named there.
         let named = named(&mut self.dag, Some(&pdu.prev_state_events));
+        // member.rs (`behind_heads`): what the commit's heads stand on, and
+        // (`sealed(group)`) the heads its base was sealed at.
+        let behind = self.dag.state_ancestors(&pdu.prev_state_events).expect("heads we hold");
+        let base_seal = self
+            .held
+            .as_ref()
+            .and_then(|held| held.sealed_by(&ep(commit.base)).cloned())
+            .and_then(|id| Some(self.dag.get(&id).ok()??.prev_state_events.clone()));
         let Some(held) = &mut self.held else { return false };
         let (base, new, author) = (ep(commit.base), ep(commit.epoch), user(commit.author));
         // `Mls::apply`, mod.rs:1122.
@@ -462,9 +472,22 @@ impl Replica {
         let group = leaves(commits, commit.base);
         let was = keys(commits, commit.base);
         let follows = |at: usize, key: u8| key >= named.get(&at).copied().unwrap_or(0);
+        // member.rs (`base_taint`).
+        let base_taint = held.taint_of(&base);
         let facts = CommitFacts {
             // member.rs:513.
             tainted_base: held.is_tainted(&base),
+            unmendable_base: base_taint.fixed,
+            lost: base_taint
+                .lost
+                .iter()
+                .filter(|lost| wanted.iter().any(|at| device(*at) == **lost))
+                .cloned()
+                .collect(),
+            // member.rs (`unseals`): the seal a member's commit sets stands
+            // on the one its base had.
+            unseals: !commit.external
+                && base_seal.is_some_and(|seal| !seal.iter().all(|head| behind.contains(head))),
             // member.rs:544.
             external: commit.external,
             // member.rs:549-554 (a member's leaf at the base), 576-587 (an
@@ -507,7 +530,8 @@ impl Replica {
             // modelled.
             ..CommitFacts::default()
         };
-        let refused = judge(&facts).is_some();
+        let refusal = judge(&facts);
+        let refused = refusal.is_some();
         // A commit that removes us gives us no secret of its epoch: it
         // opens none here (`starts` is `None`, and `Mls::at` sees the
         // epoch unmoved).
@@ -544,6 +568,10 @@ impl Replica {
             Some(id),
             refused,
         );
+        // member.rs (`note_taint`).
+        if let Some(reason) = refusal {
+            held.note_taint(new.clone(), Taint::after(&base_taint, &facts, reason));
+        }
         // member.rs:708.
         if commit.external {
             held.note_external(new.clone());

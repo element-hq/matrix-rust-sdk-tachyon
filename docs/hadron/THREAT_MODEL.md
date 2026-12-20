@@ -170,12 +170,19 @@ What is left:
 
 Whoever holds it is the user: they read the succession key and the
 cross-signing keys, replace the leaf in every room and open the saved
-rooms. Nothing in hadron limits this, and nothing is meant to.
+rooms. Nothing in hadron limits this but one thing: a leaf that
+replaces another is given no messages from before it (S21), so a thief
+who finds no device of the user's online reads what is said from then
+on and not what was said before. Saved rooms hold state, not messages.
 While a device of the user's is online the thief need not even replace
 the leaf: that device lets theirs into the device group on the
 succession key's signature (S14), and no room sees a change. The
 user's devices see a new device in their device group, and the account
 a new device; rooms see nothing but a new slot when it first sends.
+That device is on the user's own line and is given the history like any
+other of theirs: S21 does not cover it. Closing that means a device
+asking its user before it lets one in on the succession key's word,
+which is the app's to do and is not done.
 Changing the recovery key *with* the old one carries the succession key
 over, so the thief's copy still works; only a reset *without* it makes
 a new succession key and retires the old (R9). **accepted**, and worth
@@ -183,7 +190,9 @@ telling users.
 
 The reverse: a user who loses the recovery key and every device has
 lost the account in every room. With a device left, they reset recovery
-and nothing is lost (R9).
+and nothing is lost (R9). A user who loses every device and keeps the
+recovery key keeps the account and their rooms, and loses what was said
+before they recovered (S21): nobody can tell them from the thief.
 
 ### 3.8 Rooms of a leaf per device
 

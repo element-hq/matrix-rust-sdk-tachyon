@@ -74,16 +74,17 @@ use crate::{
 };
 
 /// The account data event listing the user's rooms, sealed.
-const ROOMS_TYPE: &str = "org.matrix.experimental.hadron.rooms";
+const ROOMS_TYPE: &str = super::suite_name!("org.matrix.experimental.hadron", ".rooms");
 /// The account data event holding our device group as saved (where a
 /// user's devices share a leaf), sealed under the pointer key
 /// ([`Photon::pointer_key`]). It is all a new device can open before a
 /// device of ours has given it the leaf's key.
-const DEVICES_SNAPSHOT_TYPE: &str = "org.matrix.experimental.hadron.devices";
+const DEVICES_SNAPSHOT_TYPE: &str =
+    super::suite_name!("org.matrix.experimental.hadron", ".devices");
 /// The account data event holding the snapshot key, wrapped for the
 /// succession key ([`Wrapped`]): for a login with no device of ours to
 /// ask.
-const KEY_TYPE: &str = "org.matrix.experimental.hadron.key";
+const KEY_TYPE: &str = super::suite_name!("org.matrix.experimental.hadron", ".key");
 /// HPKE's `info` for the wrapped snapshot key, and the label the
 /// succession key's seal key pair is derived with ([`succession_seal`]).
 const WRAP_LABEL: &[u8] = b"org.matrix.experimental.hadron.snapshot_key";
@@ -126,7 +127,7 @@ pub(super) fn succession_seal(seed: &[u8]) -> Option<HpkeKeyPair> {
 /// state DAG and ticket, sealed). An HMAC of the room id under the
 /// snapshot key follows ([`room_type`]), so the server holding it cannot
 /// list our rooms.
-const ROOM_TYPE_PREFIX: &str = "org.matrix.experimental.hadron.room.";
+const ROOM_TYPE_PREFIX: &str = super::suite_name!("org.matrix.experimental.hadron", ".room.");
 /// The label the snapshot key is derived with.
 const KEY_LABEL: &[u8] = b"org.matrix.experimental.hadron.snapshot";
 /// The snapshot key is 32 bytes: the first 16 seal (AES-128-GCM), the
@@ -476,6 +477,14 @@ impl Photon {
                 return Err(Error::NotAuthorized(
                     "no device of ours has let this one in (`admit_device`)".into(),
                 ));
+            }
+            if let Err(error) = super::Mls::right_suite(&group) {
+                let _ = mls
+                    .provider
+                    .storage
+                    .storage_provider_for_epoch(epoch.clone())
+                    .delete_epoch_data();
+                return Err(error);
             }
             if !group.members().all(|m| wanted.accepts_in_tree(&m.credential, &m.signature_key)) {
                 let _ = mls
@@ -1157,6 +1166,15 @@ impl Photon {
     // Shortcut: the whole state DAG and ratchet tree per write, last writer
     // wins among our devices; split the two and send deltas if rooms grow.
     pub async fn save_snapshots(&self) -> Result<()> {
+        self.save_snapshots_over(false).await
+    }
+
+    /// [`Self::save_snapshots`]; with `over`, also where the list saved is
+    /// under a key we do not hold. That is for a device that has just
+    /// pinned our leaf to a new succession key: what was saved under the
+    /// line before can be opened by nobody the new recovery key lets in,
+    /// and left in place it stopped this device from ever saving its rooms.
+    pub(crate) async fn save_snapshots_over(&self, over: bool) -> Result<()> {
         if !cfg!(feature = "experimental-hadron") {
             return Ok(());
         }
@@ -1168,7 +1186,11 @@ impl Photon {
             Some(Some((_, listed))) => listed,
             // Saved under a key we do not hold (we are a new device, or
             // behind our other devices): do not write over it.
-            Some(None) => return Ok(()),
+            Some(None) if !over => {
+                debug!("hadron: the saved list of rooms is under a key we do not hold; not saving");
+                return Ok(());
+            }
+            Some(None) => RoomIndex::default(),
         };
         let changed = {
             let mut under = self.state().fermion.hadron.saved_under.lock().unwrap();
@@ -1312,6 +1334,22 @@ impl Photon {
                 self.rejoin(&room_id, ticket).await;
             }
             restored += 1;
+        }
+        // A recovery that found no room to replace our leaf in (`rejoin`)
+        // still has to: the leaf this login started with is pinned to no
+        // succession key, so it would publish no KeyPackages and nobody
+        // could invite us.
+        if self.state().fermion.succession.lock().unwrap().is_some()
+            && self.require_pin().await.is_err()
+        {
+            info!("hadron: no room to replace our leaf in; vouching for a new one");
+            let (signer, identity) = self.shared_signer(super::now_ms()).await?;
+            self.with_loaded(|mls| Ok(mls.adopt_leaf_key(signer, identity))).await?;
+            // At once, not at the next resync: nothing else of ours is
+            // there to be invited by.
+            if let Err(error) = self.top_up_key_packages().await {
+                warn!(?error, "hadron: could not publish our key packages");
+            }
         }
         // A device group we just started (a recovery with nobody to ask)
         // is saved at once, while we still hold the key that opens the

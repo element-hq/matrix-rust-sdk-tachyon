@@ -351,6 +351,21 @@ impl Photon {
     /// where our leaf is now under another key, tell the sender ours.
     async fn say_moved(&self, asker: &UserId, to: &[u8]) -> Result<()> {
         let member = self.member_id().await?;
+        // Looking takes a read of every room's member events, and anyone
+        // can send us what we cannot open: once per sender in a while.
+        // ponytail: per sender only, so many accounts still make us look
+        // often; keep the inbox keys we have named in a set if it shows.
+        {
+            let mut told = self.state().fermion.moved_said.lock().unwrap();
+            if told.len() > 1024 {
+                told.clear();
+            }
+            let last = told.entry((asker.to_owned(), Vec::new())).or_default();
+            if now_ms() < *last + MOVED_AGAIN_MS {
+                return Ok(());
+            }
+            *last = now_ms();
+        }
         for room in self.client.joined_rooms().into_iter().filter(|r| r.is_photon()) {
             let room_id = room.room_id();
             if !self.shared_in(room_id).await || !self.in_group(room_id).await? {
@@ -1087,8 +1102,21 @@ impl Photon {
                 })
                 .await?
                 .unwrap_or(false);
+            // And only one that gave us a reply key lately, under its own
+            // device key: the device named here is the word of whoever
+            // holds the old leaf key, which a device that was removed
+            // does, and the answer would else be sealed to the key all our
+            // devices ever shared, which it holds too.
+            let spoke = self
+                .state()
+                .fermion
+                .device_replies
+                .lock()
+                .unwrap()
+                .get(&signed.device)
+                .is_some_and(|(_, at)| now_ms().saturating_sub(*at) < DEVICE_REPLY_MS);
             let device = self.client.encryption().get_device(me, &signed.device).await;
-            device.map_err(crate::Error::from)?.filter(|_| ours)
+            device.map_err(crate::Error::from)?.filter(|_| ours && spoke)
         } else {
             None
         };

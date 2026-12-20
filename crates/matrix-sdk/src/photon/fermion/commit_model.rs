@@ -47,7 +47,7 @@ use stateright::{Checker, Model, Property};
 use super::{
     DmlsEpoch, Epochs,
     arbiter::{Standing, difference},
-    member::{AddFacts, CommitFacts, LeafDevice, LeafFacts, judge},
+    member::{AddFacts, CommitFacts, LeafDevice, LeafFacts, Taint, judge},
 };
 
 fn device(at: usize) -> LeafDevice {
@@ -170,10 +170,138 @@ fn a_commit_on_a_refused_branch_stands_only_if_it_mends_it() {
     assert!(mended > 1000 && not > 1000);
 }
 
+/// A branch refused for what no commit undoes is never mended, and one
+/// that removed a wanted device's leaf is mended only by a commit that
+/// leaves the device a leaf: else a device nobody admitted, or the
+/// removal of another member, would stand by a second commit on the
+/// first.
+#[test]
+fn a_refused_branch_is_not_mended_with_what_it_was_refused_for_in_it() {
+    let leaf = |at: usize| LeafFacts {
+        index: at as u32,
+        device: Some(device(at)),
+        kept: true,
+        wanted: true,
+        behind: false,
+    };
+    let facts = CommitFacts {
+        tainted_base: true,
+        bound: true,
+        signer: Some(device(0)),
+        leaves: vec![leaf(0)],
+        ..Default::default()
+    };
+    assert_eq!(judge(&facts), None);
+    let refused = Some("continues a branch we refused");
+    assert_eq!(judge(&CommitFacts { unmendable_base: true, ..facts.clone() }), refused);
+    let lost = CommitFacts { lost: vec![device(1)], ..facts.clone() };
+    assert_eq!(judge(&lost), refused);
+    let adds = vec![AddFacts { device: Some(device(1)), wanted: true }];
+    assert_eq!(judge(&CommitFacts { adds, ..lost.clone() }), None);
+    assert_eq!(judge(&CommitFacts { leaves: vec![leaf(0), leaf(1)], ..lost }), None);
+}
+
+/// The attack the mending rule is there for, over every pair of commits
+/// on every group of up to two devices among three, for every set of
+/// devices the room wants: a commit that is refused, then any commit on
+/// the epoch it opened, judged with the taint the first left
+/// ([`Taint::after`]). If the second stands, then the first was refused
+/// for something members may have judged differently, the group it leaves
+/// holds only devices the room wants, each once, and every wanted device
+/// that had a leaf before the two still has one. So no two commits do
+/// what one may not.
+#[test]
+fn two_commits_do_nothing_one_may_not() {
+    const DEVICES: usize = 3;
+    let (mut refused, mut mended) = (0u64, 0u64);
+    let all = || subsets(DEVICES);
+    let facts_on =
+        |group: &[usize], wanted: &[usize], signer, external, adds: &[usize], removes: &[usize]| {
+            CommitFacts {
+                external,
+                bound: wanted.contains(&signer) && (external || group.contains(&signer)),
+                signer: Some(device(signer)),
+                leaves: group
+                    .iter()
+                    .enumerate()
+                    .map(|(index, at)| LeafFacts {
+                        index: index as u32,
+                        device: Some(device(*at)),
+                        kept: wanted.contains(at),
+                        wanted: wanted.contains(at),
+                        behind: false,
+                    })
+                    .collect(),
+                adds: adds
+                    .iter()
+                    .map(|at| AddFacts { device: Some(device(*at)), wanted: wanted.contains(at) })
+                    .collect(),
+                removes: removes.iter().map(|i| *i as u32).collect(),
+                ..CommitFacts::default()
+            }
+        };
+    // The group a commit leaves, as devices by number (twice if twice).
+    let leaves = |group: &[usize], signer, external: bool, adds: &[usize], removes: &[usize]| {
+        let stay =
+            group.iter().enumerate().filter(|(i, _)| !removes.contains(i)).map(|(_, at)| *at);
+        stay.chain(adds.iter().copied()).chain(external.then_some(signer)).collect::<Vec<_>>()
+    };
+    for wanted in all() {
+        for group in all().filter(|group| (1..=2).contains(&group.len())) {
+            let commits = |group: Vec<usize>| {
+                (0..DEVICES).flat_map(move |signer| {
+                    let group = group.clone();
+                    [false, true].into_iter().flat_map(move |external| {
+                        let group = group.clone();
+                        subsets(DEVICES).filter(|adds| adds.len() <= 2).flat_map(move |adds| {
+                            let size = group.len();
+                            subsets(size)
+                                .map(move |removes| (signer, external, adds.clone(), removes))
+                        })
+                    })
+                })
+            };
+            for (signer, external, adds, removes) in commits(group.clone()) {
+                let first = facts_on(&group, &wanted, signer, external, &adds, &removes);
+                let Some(reason) = judge(&first) else { continue };
+                refused += 1;
+                let taint = Taint::after(&Taint::default(), &first, reason);
+                let between = leaves(&group, signer, external, &adds, &removes);
+                for (signer, external, adds, removes) in commits(between.clone()) {
+                    let second = CommitFacts {
+                        tainted_base: true,
+                        unmendable_base: taint.fixed,
+                        lost: taint.lost.clone(),
+                        ..facts_on(&between, &wanted, signer, external, &adds, &removes)
+                    };
+                    if judge(&second).is_some() {
+                        continue;
+                    }
+                    mended += 1;
+                    let case = || format!("{first:?}\nthen {second:?}");
+                    assert!(!taint.fixed, "{}", case());
+                    let after = leaves(&between, signer, external, &adds, &removes);
+                    assert!(after.iter().all(|at| wanted.contains(at)), "{}", case());
+                    let mut once = after.clone();
+                    once.sort();
+                    once.dedup();
+                    assert_eq!(once.len(), after.len(), "{}", case());
+                    for at in group.iter().filter(|at| wanted.contains(at)) {
+                        assert!(after.contains(at), "{}", case());
+                    }
+                }
+            }
+        }
+    }
+    assert!(refused > 1000 && mended > 100, "{mended} mended of {refused} refused");
+    println!("{mended} second commits stand on {refused} refused");
+}
+
 /// Each of these alone refuses a commit, whatever else it does.
 #[test]
 fn some_facts_refuse_a_commit_whatever_else_it_does() {
-    let spoil: [fn(&mut CommitFacts); 4] = [
+    let spoil: [fn(&mut CommitFacts); 5] = [
+        |facts| facts.unseals = true,
         |facts| facts.bound = false,
         |facts| facts.unadmitted = true,
         |facts| facts.usurps = true,
@@ -426,8 +554,17 @@ fn apply(world: &mut World, member: usize, at: usize) {
         return;
     }
     let wanted = wanted(m.known);
+    // member.rs: why the base's branch was refused, if it was.
+    let base_taint = m.held.taint_of(&base);
     let facts = CommitFacts {
         tainted_base: m.held.is_tainted(&base),
+        unmendable_base: base_taint.fixed,
+        lost: base_taint
+            .lost
+            .iter()
+            .filter(|lost| wanted.iter().any(|at| device(*at) == **lost))
+            .cloned()
+            .collect(),
         bound: wanted.contains(&sent.author),
         signer: Some(device(sent.author)),
         leaves: world.groups[&sent.base]
@@ -452,10 +589,14 @@ fn apply(world: &mut World, member: usize, at: usize) {
         removes: sent.removes.clone(),
         ..CommitFacts::default()
     };
-    let refused = judge(&facts).is_some();
+    let refusal = judge(&facts);
+    let refused = refusal.is_some();
     let resolves: Vec<_> = sent.resolves.iter().map(|e| ep(*e)).collect();
     let author = device(sent.author).0;
     m.held.advance(&base, &resolves, ep(sent.epoch), &author, &name, Some(&id), refused);
+    if let Some(reason) = refusal {
+        m.held.note_taint(ep(sent.epoch), Taint::after(&base_taint, &facts, reason));
+    }
     m.held.note_applied(&id);
     if refused {
         m.held.note_refused(&id, &name, &author, Some(ep(sent.epoch)));
