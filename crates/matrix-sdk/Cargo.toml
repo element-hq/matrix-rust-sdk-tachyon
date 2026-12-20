@@ -93,6 +93,11 @@ experimental-fermion = [
 # whose rooms are saved encrypted in the user's account data. A user's
 # devices share one MLS leaf. See docs/hadron/DESIGN.md.
 experimental-hadron = ["experimental-fermion"]
+# The seam portable transports plug into: something other than a Matrix
+# homeserver carrying hadron's traffic, or a second route beside it. The
+# transports are crates of their own (matrix-sdk-portable-*); see
+# docs/hadron/TRANSPORTS.md.
+experimental-portable = ["experimental-hadron"]
 # Hadron on the X-Wing ciphersuite (ML-KEM-768 with X25519) and libcrux, to
 # measure what post-quantum key agreement costs. Not wire compatible with
 # the default ciphersuite.

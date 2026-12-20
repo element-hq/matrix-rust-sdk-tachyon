@@ -58,6 +58,8 @@ mod notification;
 // MLS, and `fermion.rs` covers them instead.
 #[cfg(all(feature = "experimental-photon", not(feature = "experimental-fermion")))]
 mod photon;
+#[cfg(feature = "experimental-portable")]
+mod portable_route;
 mod refresh_token;
 mod room;
 mod room_preview;

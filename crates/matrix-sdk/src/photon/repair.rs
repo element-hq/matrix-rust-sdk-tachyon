@@ -49,7 +49,11 @@ impl Photon {
     pub async fn resync(&self) -> Result<()> {
         #[cfg(feature = "experimental-fermion")]
         {
-            self.top_up_key_packages().await?;
+            // Publishing needs the server; the announcements below go to
+            // whoever is reachable directly too, so they do not wait on it.
+            if let Err(error) = self.top_up_key_packages().await {
+                warn!(?error, "hadron: could not publish our key packages");
+            }
             self.restore_rooms_once().await;
             self.reconcile_all_later();
         }
@@ -165,6 +169,10 @@ impl Photon {
         {
             return Ok(Ingested::Dropped("a device of ours outside our device group".into()));
         }
+        #[cfg(feature = "experimental-portable")]
+        if !matches!(body, SyncBody::Direct { .. }) {
+            self.greet_direct(&room_id, &sender).await;
+        }
         match body {
             SyncBody::Heads { heads, epochs, reply } => {
                 self.on_heads(&room_id, &sender, &device, heads, epochs, reply).await
@@ -270,6 +278,12 @@ impl Photon {
                 self.on_entered(&room_id, &sender, &device, identity, signature, events, group)
                     .await
             }
+            #[cfg(feature = "experimental-portable")]
+            SyncBody::Direct { addr, signature, reply } => {
+                self.on_direct(&room_id, &sender, &device, addr, signature, reply).await
+            }
+            #[cfg(not(feature = "experimental-portable"))]
+            SyncBody::Direct { .. } => Ok(Ingested::Ignored("no route here".into())),
             #[cfg(not(feature = "experimental-fermion"))]
             _ => Ok(Ingested::Dropped("not spoken without MLS".into())),
         }

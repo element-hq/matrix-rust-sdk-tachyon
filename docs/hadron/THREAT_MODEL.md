@@ -38,6 +38,7 @@ rely on it), **reasoned** (follows from the design, no test shows it).
 | The user's cross-signing master key | Being the user: it is the member id, and the root every leaf and signing key chains to. | n/a (it is the root) |
 | The recovery key (secret storage) | Being the user after everything else is lost: it holds the succession key and the cross-signing keys. | n/a |
 | The user's own homeserver | Liveness: login, to-device delivery, device lists, account data, one-time keys. That a session it logged out stays logged out: it witnesses a leaf's move only for one that is logged in (S15). | Content, ordering, membership, other users' devices, which saved copy is newest (R8). |
+| A portable transport in the homeserver's place (`TRANSPORTS.md`) | Liveness, as a homeserver. | The same, and it logs nobody out: there is no witness, so S15 does not hold there. |
 | The arbiter (optional) | The order of concurrent commits, with fraud detectable. | Content, membership, validity of anything. |
 | Other homeservers, the network | Nothing. | |
 | The MLS library, the SDK, the device's OS and storage | Correctness. | Out of scope (§6). |
@@ -73,7 +74,10 @@ data and published keys.
 | Serve another master key for a user who is in a room. | Unseat a leaf of theirs or seat one of its own (a leaf is checked against the member id in the room's state, G1), so read a message. | Nothing. Where two members claim the address, the key it serves picks between them (§1a of `INVARIANTS.md`). | holds |
 | Read, drop, replay or make up an answer that says a user's inbox key moved (it goes unsealed, G13). | Have one taken that the user's leaf did not sign, or for a key the room's state does not name for them, or under a leaf theirs does not give way to (S1). Move anything in the room by it: it only says where to seal. | It learns that a user's leaf moved from one inbox key to another, and the leaf's public keys and their chain; no room id and no device. Dropped, it is a netsplit; replayed, it names a key the room no longer names, or the key already in use. | holds |
 | Hold back a user's saved rooms so that a recovery starts from before a member joined. | Keep that device from the room for good: the member's heads bring it up to date (G13). | As a netsplit. | holds |
+| Send, in sync, a room with the id of one of the user's rooms (an id it has learnt: §4 says where one leaks). | Have anything it says of that room shown or taken as state: a server's sync is stripped of rooms the client holds as its own, and a room a server told the client of is never taken up as one of them, nor as the user's device group. | Nothing. | holds since the audit of 2026-12-17; no test |
+| Store the media a room's events point to. | Read it: media is encrypted in such a room as in any encrypted one (it was not, before the audit of 2026-12-17: a room has no `m.room.encryption` event to say so). A room's avatar is still uploaded as it is (`KNOWN_ISSUES.md` §3). | Sizes and times of uploads and fetches. | holds for media; **open** for avatars |
 | See which of its users' devices exchange envelopes, and when. | See a room id, state, or content. | §4. | **open** |
+| Be asked about a room by a client that forgot what kind of room it was (a tag, `m.direct`, a report, a push rule named by the room, an avatar uploaded in the clear). | Be asked: no request that names a photon room in its path, query or body leaves the client, whoever made it, and an avatar is not uploaded. | `HttpClient::names_photon_room`, `Room::upload_avatar`; `hadron_shared::test_no_request_to_the_server_names_a_photon_room`. A file over the wire is not searched (it is not text), and an id an app hashes or splits before sending is the app's. | holds |
 
 ### 3.3 The arbiter
 
@@ -93,6 +97,8 @@ Replacing a misbehaving arbiter is **open**.
 | Fetch any commit event of the room, from before they joined too (G13): who committed, when, on which epoch, and the MLS commit, which names the leaves it adds and removes. | Open what a commit carries for the epoch it was made on, or fetch a message from before they joined. | **accepted**: the room's state, which every member is sent whole, says as much |
 | Read everything while a member. Fork, refuse honest commits, churn (staying on an epoch others refused costs each of them one commit, G10). Put a user out of the group between their member event naming a new leaf key and their commit moving the leaf (G8: a leaf behind the state may be removed), until their device adds itself again. | Add a device the room's state does not want, remove one it wants (G2, G4); roll another's leaf back to an older key. | holds; the remedy is the kick |
 | Make a commit that names, for the room's seal, state heads other than its event's: members refuse it, and it moves no seal for whoever does not hold the heads named. | Have a joiner seal the room's state elsewhere than the members on its epoch: the seal is in the group's context, which a ticket's GroupInfo is signed over (G11). | holds |
+| Commit at any time, with a seal built on the one its base had. | Seal the room at state from before a ban, a kick or a demotion, so that what came after is void until someone seals it again: a commit whose heads are not built on every head its base sealed is refused (G11). | holds since the audit of 2026-12-17; no test of the attack |
+| Have a commit refused, and commit again on it. | Have the second stand with what the first was refused for still in it: a device nobody admitted to a device group, a leaf under a key it may not take, another member's leaf removed and not put back (`docs/boson/DESIGN.md` §3.3). | holds since the audit of 2026-12-17; the rule is in the commit model, the attack in no test |
 | Write any event their power level allows. | Write as another user, whoever relays the event (E1). | holds |
 | Relay another's event with its content cut to the redacted form. | Alter it otherwise. | **accepted** (the first copy held wins) |
 | Prove to a third party what another member wrote (events are signed). | n/a | **accepted**: no deniability |
@@ -212,6 +218,18 @@ by the checks of §3.6.
 - **The arbiter** sees who commits, when, and the shape of the commit
   DAG, for a room it knows by a hash of its id.
 - **Timing and size** of traffic.
+- **Which ciphersuite an account uses**: its KeyPackages say so, and
+  so do the names its saved state and secrets are kept under
+  (`DESIGN.md` §1).
+- **With a direct route on** (`TRANSPORTS.md` §3): a room's members
+  learn each other's IP addresses, and the local network learns that an
+  endpoint of hadron's is on it (not whose). What goes directly is
+  hidden from every server: messages, and the key queries and KeyPackage
+  claims for users we already share a room with. A device made
+  discoverable (off by default) also tells the local network its user
+  id, and gives whoever is on that network the homeserver's power to
+  serve keys and inject or swallow to-device messages
+  (`TRANSPORTS.md` §3.2).
 - Hidden, where a conventional encrypted room shows them: the room id,
   state, membership events, power levels, and (with a shared leaf)
   which of a user's devices is which in a room.

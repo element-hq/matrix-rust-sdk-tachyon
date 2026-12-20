@@ -12,6 +12,26 @@ Ids such as S13 or R8 are rows of `INVARIANTS.md`.
 
 ## 1. Accepted
 
+**A portable transport gives no witness, so a removed device is not shut
+out of the leaf (S15).** Nothing logs a device out of a folder or a PDS
+space, so nothing can say which of two moves of a leaf from the same key
+came from a device still logged in. A device the user removed that kept
+the old key can contest the leaf until the user recovers with the
+succession key. Inherent to having no server that knows sessions
+(`TRANSPORTS.md` §4).
+
+**The direct route shows a room's members each other's IP addresses.**
+That is what a direct connection is. It is off unless an application
+turns it on, and should stay off in a room meant to hide who is in it.
+
+**A discoverable device trusts its local network as it does its
+homeserver.** Being discoverable (off by default) advertises the user id
+on the local network and takes key queries, claims and messages from any
+device there, so that strangers can meet with no server. Anyone on that
+network can advertise any user id and answer for it; the checks that
+stand against a lying homeserver stand against them (`TRANSPORTS.md`
+§3.2, §4). Without it, first contact goes by the server.
+
 **An external commit's init secret is not puncturable.** It comes from an
 HPKE output opened with a key derived from the base epoch, so anyone
 holding the base epoch's partition can derive the epoch the joiner
@@ -104,6 +124,85 @@ cross-signing identity gets no leaf (MSC4153; read from the code,
 `arbiter.rs: wanted_devices`, no test).
 
 ## 3. Open
+
+**Left open by the audit of 2026-12-17.** That audit read everything
+since the 10 December stack (commits, forks and the seal; the shared
+leaf and recovery; the direct route; what reaches the server). What it
+found and was fixed is in the invariants it touches (G11, S10, S11),
+`docs/boson/DESIGN.md` §3.3 (mending) and `TRANSPORTS.md` §3. The
+mending rule is checked against the attack (the commit model's
+`two_commits_do_nothing_one_may_not`: every refused commit, then every
+commit on it, on small groups), and both models now judge with the
+taint and the seal as the implementation does. The other fixes have
+tests of the rule only. Still open:
+
+- *The seal's rule asks a committer to hold what its base sealed.* A
+  member that follows a commit it could not check the heads of (a
+  sequenced room's refused-but-followed commit) would have its next
+  commit refused by the others. Not seen in a test.
+- *A photon room has no avatar and no tags.* No request that names a
+  photon room is sent to a server (`HttpClient::names_photon_room`), so
+  tags, `m.direct`, reports and per-room notification modes fail for
+  one rather than leak its id, and `Room::upload_avatar` is refused (the
+  avatar event has no place for an encrypted file). Keeping them in the
+  room or in sealed account data is not built.
+- *The direct route's device id is signed for by the device* (its
+  device key, over the address), and a device of ours whose signature
+  is missing or wrong is not learnt. Another user's device whose key we
+  do not hold is taken unsigned, but moves no device already known: the
+  first to name a device id has it until the key is known
+  (`route.rs: on_direct`, `matrix-sdk-portable-iroh: place`).
+- *An announcement has no freshness.* A homeserver that replays an old
+  one after a restart puts a stale address back until the next real one.
+- *A member can slow sends by five seconds* with an endpoint that
+  accepts and never answers; users are sent to one after another.
+- *The KeyPackage budget of a route is shared* by everyone who asks.
+- *A claim by device makes one request per listed device* under the
+  reconcile lock, and a served device list sets how many. It asks every
+  one and spends a package of each (it used to stop at the first that
+  verified): a stale session's packages, of a line the leaf has left,
+  were being taken before a live one's, and the invite then opened
+  nowhere. The package of the latest recovery is taken, and of those
+  the one made last (`claim_from_a_device`): between two lines of one
+  recovery that is a guess at which the user reads. Not tested with a
+  stale session.
+- *Which member is shown under an address goes by membership alone.* A
+  user who reset their identity is in a room under two member keys with
+  one address; the joined one (else the invited one) is shown under it
+  and the other by its member id (`identity::aliases`). A member who
+  claims another's address and is joined is therefore shown under it
+  while the other is not: the claim is checked against cross-signing
+  where devices are found, not where events are shown.
+- *A cache clear keeps the state and event cache stores while the
+  client holds a photon room* (`Client::clear_caches` in the bindings):
+  they are the only copy of it, and Element X clears caches on some labs
+  switches. The other rooms' caches are then not cleared either. Photon
+  wants a database of its own. Not tested.
+- *The saved list of rooms is written over only at a new succession
+  key.* A device that finds the list under a key it does not hold saves
+  nothing (it may be a new device, or behind), and says so only at debug
+  level; a device that pinned a new succession key on a build before
+  2026-12-17 stays that way until the recovery key is changed again.
+  Not tested.
+- *An empty anonymous claim falls back to claims by name* (axion: the
+  server can force it).
+- *`judge` weighs mending for every commit*, quadratic in the leaves;
+  sixteen junk commits push a real refusal out of the refused list
+  (G10 heals at the next commit); an unstageable commit is tried again
+  at every catch-up.
+- *The say-so of a sibling at a recovery is kept in memory*: a join it
+  allowed that fails is asked for again after a restart.
+- *A group read back from this device's own store is not checked for
+  its ciphersuite* (one a build of the other ciphersuite wrote under the
+  same store): a group taken from anyone else is (M3).
+- *The room list hides any room of the device group's type*, whoever
+  made it; the debug exports (`photon_export_room`, `photon_export_mls`)
+  are in every build of the bindings (no key material in them).
+- *No model has a member that cites heads from before its base's
+  seal*: the membership model computes `unseals` as the implementation
+  does and no script makes it true, so the seal's rule is checked not to
+  break what held before, not to refuse such a commit. No model has lines of
+  keys that part, so S21 is checked by the integration tests alone.
 
 **A tree taken whole is judged by the joiner's state now.** A leaf in
 a tree a device takes whole (a ticket's, a Welcome's, a sibling's)

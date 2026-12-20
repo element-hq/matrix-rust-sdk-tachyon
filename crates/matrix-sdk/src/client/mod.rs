@@ -2476,6 +2476,28 @@ impl Client {
         for<'a> <Request::PathBuilder as PathBuilder>::Input<'a>: SendOutsideWasm + SyncOutsideWasm,
         HttpError: From<FromHttpResponseError<Request::EndpointError>>,
     {
+        // What the client's route to other devices does itself (messages
+        // their devices take directly, keys they answer for) the server is
+        // not asked for.
+        #[cfg(feature = "experimental-portable")]
+        let mut request = request;
+        #[cfg(feature = "experimental-portable")]
+        if let Some(response) =
+            crate::photon::portable::route::divert::<Request>(self, &mut request).await?
+        {
+            return Ok(response);
+        }
+
+        // A portable transport standing in for the homeserver answers the
+        // endpoints hadron uses itself.
+        #[cfg(feature = "experimental-portable")]
+        if let Some(transport) = self.inner.photon.portable.get()
+            && let Some(response) =
+                crate::photon::portable::intercept::<Request>(&**transport, &request).await?
+        {
+            return Ok(response);
+        }
+
         let homeserver = self.homeserver().to_string();
         let access_token = self.access_token();
         let skip_auth = config.map(|c| c.skip_auth).unwrap_or(self.request_config().skip_auth);
