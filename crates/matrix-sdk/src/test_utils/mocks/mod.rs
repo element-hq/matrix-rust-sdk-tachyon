@@ -71,6 +71,7 @@ use ruma::{
         PredefinedContentRuleId, PredefinedOverrideRuleId, PredefinedRuleId,
         PredefinedUnderrideRuleId, RuleKind,
     },
+    room::{AllowRule, JoinRule},
     serde::{JsonObject, Raw},
     time::Duration,
 };
@@ -2064,9 +2065,18 @@ impl MatrixMockServer {
     /// Create a prebuilt mock for the endpoint used to discover the MatrixRTC
     /// transports.
     pub fn mock_get_rtc_transports(&self) -> MockEndpoint<'_, GetRtcTransportsEndpoint> {
+        let mock = Mock::given(method("GET")).and(path("/_matrix/client/v1/rtc/transports"));
+        self.mock_endpoint(mock, GetRtcTransportsEndpoint)
+    }
+
+    /// Create a prebuilt mock for the unstable endpoint used to discover the
+    /// MatrixRTC transports.
+    pub fn mock_get_rtc_transports_unstable(
+        &self,
+    ) -> MockEndpoint<'_, GetRtcTransportsEndpointUnstable> {
         let mock = Mock::given(method("GET"))
             .and(path("/_matrix/client/unstable/org.matrix.msc4143/rtc/transports"));
-        self.mock_endpoint(mock, GetRtcTransportsEndpoint)
+        self.mock_endpoint(mock, GetRtcTransportsEndpointUnstable)
     }
 
     /// Creates a prebuilt mock for the endpoint used to discover whether the
@@ -4400,52 +4410,93 @@ impl<'a> MockEndpoint<'a, VersionsEndpoint> {
     }
 }
 
+/// A successful response for a [`RoomSummaryEndpoint`] mock.
+pub struct RoomSummaryResponseBuilder {
+    /// The room id of the room for which we're giving a summary.
+    pub room_id: OwnedRoomId,
+    /// Can guests join the room?
+    pub guest_can_join: bool,
+    /// How many joined members are there, to the knowledge of the homeserver?
+    pub num_joined_members: u64,
+    /// Is the room world readable? (i.e. its history is public)
+    pub world_readable: bool,
+    /// What's the join rule for the room?
+    pub join_rule: JoinRule,
+    /// What's the current user's membership to the room, if known?
+    pub membership: Option<MembershipState>,
+}
+
+impl RoomSummaryResponseBuilder {
+    /// Create a new room summary response for the target room, with sensible
+    /// defaults.
+    pub fn new(room_id: impl Into<OwnedRoomId>) -> Self {
+        Self {
+            room_id: room_id.into(),
+            guest_can_join: true,
+            num_joined_members: 1,
+            world_readable: true,
+            join_rule: JoinRule::Public,
+            membership: None,
+        }
+    }
+
+    /// Set the membership of the client's user to the given room.
+    pub fn membership(mut self, membership: MembershipState) -> Self {
+        self.membership = Some(membership);
+        self
+    }
+
+    /// Set the room's join rule.
+    pub fn join_rule(mut self, join_rule: JoinRule) -> Self {
+        self.join_rule = join_rule;
+        self
+    }
+}
+
 /// A prebuilt mock for the room summary endpoint.
 pub struct RoomSummaryEndpoint;
 
 impl<'a> MockEndpoint<'a, RoomSummaryEndpoint> {
-    /// Returns a successful response with some default data and the given
-    /// custom fields for the given room id.
-    ///
-    /// The custom fields may override the default data.
-    fn ok_with_custom_fields<'b>(
-        self,
-        room_id: impl Into<&'b RoomId>,
-        fields: Vec<(String, Value)>,
-    ) -> MatrixMock<'a> {
-        let mut body = as_variant!(
-            json!({
-                "room_id": room_id.into(),
-                "guest_can_join": true,
-                "num_joined_members": 1,
-                "world_readable": true,
-                "join_rule": "public",
-            }),
-            Value::Object
-        )
-        .unwrap();
-        body.extend(fields);
+    /// Returns a successful response, given the expected response builder.
+    pub fn ok(self, response: RoomSummaryResponseBuilder) -> MatrixMock<'a> {
+        let mut json_value = json!({
+            "room_id": response.room_id,
+            "guest_can_join": response.guest_can_join,
+            "num_joined_members": response.num_joined_members,
+            "world_readable": response.world_readable,
+            "join_rule": response.join_rule.as_str()
+        });
 
-        self.ok_json(body)
-    }
+        let map = json_value.as_object_mut().unwrap();
 
-    /// Returns a successful response with some default data for the given room
-    /// id.
-    pub fn ok<'b>(self, room_id: impl Into<&'b RoomId>) -> MatrixMock<'a> {
-        self.ok_with_custom_fields(room_id, vec![])
-    }
+        if let Some(membership) = response.membership {
+            map.insert("membership".to_owned(), membership.as_str().into());
+        }
 
-    /// Returns a successful response with some default data and the given
-    /// membership for the given room id.
-    pub fn ok_with_membership<'b>(
-        self,
-        room_id: impl Into<&'b RoomId>,
-        membership: MembershipState,
-    ) -> MatrixMock<'a> {
-        self.ok_with_custom_fields(
-            room_id,
-            vec![("membership".to_owned(), membership.as_str().into())],
-        )
+        // Insert `allowed_room_ids` if the join rule is restricted or
+        // knock-restricted, per MSC3266's specification.
+        if let JoinRule::Restricted(restricted) | JoinRule::KnockRestricted(restricted) =
+            response.join_rule
+        {
+            map.insert(
+                "allowed_room_ids".to_owned(),
+                restricted
+                    .allow
+                    .into_iter()
+                    .map(|rule| match rule {
+                        AllowRule::RoomMembership(room_membership) => {
+                            json!(room_membership.room_id)
+                        }
+                        _ => {
+                            panic!("unexpected allow rule in test");
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+        }
+
+        self.ok_json(json_value)
     }
 }
 
@@ -6281,11 +6332,25 @@ impl<'a> MockEndpoint<'a, GetPresenceEndpoint> {
     }
 }
 
-/// A prebuilt mock for `GET
-/// /_matrix/client/unstable/org.matrix.msc4143/rtc/transports`.
+/// A prebuilt mock for `GET /_matrix/client/v1/rtc/transports`.
 pub struct GetRtcTransportsEndpoint;
 
 impl<'a> MockEndpoint<'a, GetRtcTransportsEndpoint> {
+    /// Returns a successful response with a single `m.livekit` transport.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "transports": [
+                { "type": "m.livekit", "url": "wss://livekit.example.com" }
+            ]
+        })))
+    }
+}
+
+/// A prebuilt mock for `GET
+/// /_matrix/client/unstable/org.matrix.msc4143/rtc/transports`.
+pub struct GetRtcTransportsEndpointUnstable;
+
+impl<'a> MockEndpoint<'a, GetRtcTransportsEndpointUnstable> {
     /// Returns a successful response with a single `m.livekit` transport.
     pub fn ok(self) -> MatrixMock<'a> {
         self.respond_with(ResponseTemplate::new(200).set_body_json(json!({

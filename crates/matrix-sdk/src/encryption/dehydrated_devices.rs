@@ -551,6 +551,19 @@ impl DehydratedDevices {
         let key = DehydratedDeviceKey::new();
         secret_store.put_secret(dehydration_key_secret_name(), &key.to_base64()).await?;
         self.cache_key(&key).await?;
+
+        // The key is already saved, so a failed push must not fail the reset.
+        // Other devices can still fetch the key from Secret Storage.
+        let olm = self.client.olm_machine().await;
+        if let Some(machine) = olm.as_ref()
+            && let Err(error) = self
+                .client
+                .push_secret_to_verified_devices(machine, dehydration_key_secret_name())
+                .await
+        {
+            warn!(%error, "Failed to push the new dehydration key to our other devices");
+        }
+
         Ok(key)
     }
 
@@ -576,14 +589,27 @@ impl DehydratedDevices {
             return Ok(Some(cached));
         }
 
-        let Some(base64) = secret_store.get_secret(dehydration_key_secret_name()).await? else {
-            return if create_if_missing {
-                Ok(Some(self.reset_key(secret_store).await?))
+        // Attempt to import the key, optionally creating it if it is missing.
+        let Some(key) = self.import_key_from_secret_storage(secret_store).await? else {
+            if create_if_missing {
+                return Ok(Some(self.reset_key(secret_store).await?));
             } else {
-                Ok(None)
-            };
+                return Ok(None);
+            }
         };
 
+        Ok(Some(key))
+    }
+
+    /// Attempt to import the key from secret storage and cache it locally.
+    /// Returns `Ok(None)` if the key is absent.
+    pub(crate) async fn import_key_from_secret_storage(
+        &self,
+        secret_store: &SecretStore,
+    ) -> Result<Option<DehydratedDeviceKey>, DehydratedDeviceError> {
+        let Some(base64) = secret_store.get_secret(dehydration_key_secret_name()).await? else {
+            return Ok(None);
+        };
         let bytes = Zeroizing::new(base64_decode(&base64)?);
         let key = DehydratedDeviceKey::from_slice(&bytes)?;
         self.cache_key(&key).await?;
