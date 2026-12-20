@@ -6,8 +6,8 @@ resolves state itself, and exchanges events with the other members' devices
 as encrypted to-device messages. It adds this to the upstream SDK without
 changing the room list, timeline or send queue: what a client accepts is
 injected into the normal sync pipeline. It does not attempt a new group
-key agreement (it uses Megolm as it stands; a later layer replaces it
-with MLS), it hides nothing about who talks to whom from a
+key agreement (it uses Megolm as it stands; MLS is the next layer,
+`docs/boson/DESIGN.md`), it hides nothing about who talks to whom from a
 homeserver, and it has no push, search or server-side history.
 
 The wire behaviour, written as a proto-MSC, is in [`MSC.md`](MSC.md). This
@@ -132,6 +132,8 @@ room. `accept` takes one event and returns a verdict:
   (`prev_state_events` non-empty, each an accepted state event of this
   room; no rejected `prev_events`) or the auth rules against the state
   before it. It is kept so that events citing it can be rejected too.
+  (Under a seal, one that fails the auth rules and stands on a void event
+  is soft-failed instead, `docs/boson/DESIGN.md` §3.6.)
 - **Soft-failed**: a message authorised by the state before it but not by
   the room's current state (its sender was removed meanwhile). Kept for its
   descendants, not shown, not an extremity. State events are not
