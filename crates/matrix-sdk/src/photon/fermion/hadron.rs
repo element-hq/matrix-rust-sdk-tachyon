@@ -861,11 +861,15 @@ impl Photon {
         };
         let Ok(wrapped) = raw.deserialize_as_unchecked::<Wrapped>() else { return Ok(None) };
         let secret = self.state().fermion.succession.lock().unwrap().clone();
-        // The wrap must be signed by a leaf of a line pinned to our
-        // succession key, or by that key itself: a key anybody else
-        // wrapped is not one we save under.
+        // The wrap must be signed by a leaf of the line secret storage
+        // names, pinned to our succession key, or by that key itself: a
+        // key anybody else wrapped is not one we save under. (Whoever
+        // holds the self-signing key can make a line and pin it to our
+        // succession key, which is public, but not one that starts at
+        // that key: `docs/hadron/INVARIANTS.md` R6.)
         // Shortcut: a device since removed still holds such a leaf (as
-        // with `on_entered`, `docs/hadron/INVARIANTS.md` S14).
+        // with `on_entered`, S14).
+        let line = self.state().fermion.line.lock().unwrap().clone();
         let Some(given) = secret.as_deref().and_then(crate::photon::identity::succession_public)
         else {
             return Ok(None);
@@ -880,6 +884,8 @@ impl Photon {
                     (Some(leaf), Some(master), Ok(signature)) => {
                         let key = leaf.key.clone().into_inner();
                         leaf.pin().is_some_and(|pin| pin.key == given.key)
+                            && line.is_some()
+                            && leaf.cert.as_ref().map(|cert| &cert.key) == line.as_ref()
                             && super::verify_shared(&theirs, &key, &master).is_some()
                             && super::shared::verifies_raw(&key, &word, signature.as_bytes())
                     }

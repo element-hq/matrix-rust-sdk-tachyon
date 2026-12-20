@@ -89,7 +89,7 @@ pub fn invite_keeps(prior: &Pdu, invite: &Pdu) -> bool {
 
 /// The leaf that `member`'s member event in the current state names (see
 /// [`leaf_in`]).
-pub fn leaf_said(dag: &mut RoomDag, member: &UserId) -> Result<Option<String>> {
+pub fn named_leaf(dag: &mut RoomDag, member: &UserId) -> Result<Option<String>> {
     let state = dag.current_state()?;
     let Some(id) = state.get(&("m.room.member".to_owned(), member.to_string())) else {
         return Ok(None);
@@ -100,7 +100,7 @@ pub fn leaf_said(dag: &mut RoomDag, member: &UserId) -> Result<Option<String>> {
 /// The leaves named by the member events of `state` (see [`leaf_in`]),
 /// keyed by the crypto users each member is reachable as. A user has
 /// several entries if several members claim its address.
-pub fn leaves_said_in(
+pub fn named_leaves_in(
     dag: &mut RoomDag,
     state: &super::dag::StateMap,
 ) -> Result<BTreeMap<OwnedUserId, Vec<String>>> {
@@ -109,7 +109,7 @@ pub fn leaves_said_in(
         .filter(|((event_type, _), _)| event_type == "m.room.member")
         .map(|(_, id)| id.clone())
         .collect();
-    let mut said: BTreeMap<OwnedUserId, Vec<String>> = BTreeMap::new();
+    let mut named: BTreeMap<OwnedUserId, Vec<String>> = BTreeMap::new();
     for pdu in dag.get_all(ids.iter())? {
         let (Some(leaf), Some(member)) = (
             leaf_in(&pdu),
@@ -120,10 +120,10 @@ pub fn leaves_said_in(
         let users =
             if is_member_key(&member) { locators_in(pdu.wire.content.get()) } else { vec![member] };
         for user in users {
-            said.entry(user).or_default().push(leaf.clone());
+            named.entry(user).or_default().push(leaf.clone());
         }
     }
-    Ok(said)
+    Ok(named)
 }
 
 /// A member's signing key, and the chain from their member id to it.

@@ -785,7 +785,8 @@ async fn test_a_device_nobody_answers_replaces_the_leaf_and_hands_it_back() {
     // by an external commit that replaces his leaf, so bob still has one
     // leaf. It cannot learn which device group is his, so it starts a new
     // one.
-    bob2.photon().unlock_succession_key(&secret);
+    let line = bob.photon().line_for_testing().await;
+    bob2.photon().unlock_succession_key(&secret, line.as_deref());
     bob2.photon().restore_rooms().await.unwrap();
     assert!(!in_group(&bob2, &devices).await);
     let fresh = bob2.photon().device_group_for_testing().await.unwrap();
@@ -875,7 +876,19 @@ async fn test_saved_rooms_open_with_the_leafs_key_or_the_succession_key() {
     bob3.photon().clear_snapshot_key_for_testing();
     assert_eq!(bob3.photon().restore_rooms().await.unwrap(), 1);
     assert!(bob3.get_room(&room_id).is_none());
-    bob3.photon().unlock_succession_key(&secret);
+    // A wrapped key signed by a leaf of another line than the one secret
+    // storage names is not accepted, though the leaf verifies and is
+    // pinned to the same succession key (as one made with the
+    // self-signing key alone can be). Here the line is misnamed, so that
+    // bob's own wrap stands in for one from a line that is not his
+    // (`docs/hadron/INVARIANTS.md` R6).
+    let other = vodozemac::Ed25519SecretKey::new().public_key().to_base64();
+    bob3.photon().unlock_succession_key(&secret, Some(&other));
+    assert_eq!(bob3.photon().restore_rooms().await.unwrap(), 0);
+    assert!(bob3.get_room(&room_id).is_none());
+    let line = bob.photon().line_for_testing().await;
+    assert!(line.is_some());
+    bob3.photon().unlock_succession_key(&secret, line.as_deref());
     // A wrapped key that no leaf of his signed is not accepted: the
     // server can write account data, and anyone can wrap a key to the
     // succession key's public seal key.
@@ -972,7 +985,7 @@ async fn test_setting_recovery_up_makes_the_succession_key_and_the_recovery_key_
     // The old succession key, which anyone with the old recovery key
     // holds, can no longer replace his leaf...
     let old = signed_device(&server, &bob, vec![&alice], "0LDK3Y").await;
-    old.photon().unlock_succession_key(&secret);
+    old.photon().unlock_succession_key(&secret, None);
     old.photon().usurp_leaf_for_testing(&alice, &room_id).await;
     settle(&server, &queue, &[&alice, &bob2]).await;
     assert_eq!(agree(&server, &queue, &[&alice, &bob2], &room_id).await, (epoch, both.clone()));
@@ -980,7 +993,8 @@ async fn test_setting_recovery_up_makes_the_succession_key_and_the_recovery_key_
 
     // ... and the new one does.
     let bob3 = signed_device(&server, &bob, vec![&alice], "D3V3").await;
-    bob3.photon().unlock_succession_key(&again);
+    let line = bob2.photon().line_for_testing().await;
+    bob3.photon().unlock_succession_key(&again, line.as_deref());
     bob3.photon().restore_rooms().await.unwrap();
     say(&bob3, &room_id, "recovered again").await;
     bob3.photon().lock_succession_key();
@@ -1213,7 +1227,7 @@ async fn test_a_stolen_master_key_cannot_replace_the_leaf() {
     let thief = signed_device(&server, &bob, vec![&alice], "TH13F").await;
     thief.photon().restore_rooms().await.unwrap();
     let theirs = thief.photon().make_succession_key().await.unwrap();
-    thief.photon().unlock_succession_key(&theirs);
+    thief.photon().unlock_succession_key(&theirs, None);
     thief.photon().usurp_leaf_for_testing(&alice, &room_id).await;
     settle(&server, &queue, &[&alice, &bob]).await;
     // Nor is the thief admitted to bob's device group by claiming to
