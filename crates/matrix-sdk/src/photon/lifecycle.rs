@@ -95,6 +95,8 @@ impl Photon {
         }
         let room_id = dag.room_id().to_owned();
         let all: Vec<Pdu> = dag.linearize()?.into_iter().cloned().collect();
+        #[cfg(feature = "experimental-fermion")]
+        self.create_group(&room_id).await?;
         self.insert_dag(dag).await?;
         self.inject(&room_id, &all.iter().collect::<Vec<_>>()).await?;
         info!(%room_id, "photon: created room");

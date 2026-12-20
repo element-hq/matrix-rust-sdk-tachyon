@@ -15,6 +15,8 @@
 pub mod dag;
 pub mod ephemeral;
 pub mod event;
+#[cfg(feature = "experimental-fermion")]
+pub mod fermion;
 pub mod identity;
 pub mod inject;
 pub mod lifecycle;
@@ -195,6 +197,8 @@ pub(crate) struct PhotonState {
     /// How many timeline events [`Photon::show`] has injected, ever.
     #[cfg(any(test, feature = "testing"))]
     shown_timeline: AtomicU64,
+    #[cfg(feature = "experimental-fermion")]
+    fermion: fermion::State,
 }
 
 impl PhotonState {
@@ -235,6 +239,10 @@ pub enum Error {
     /// Loading a room's DAG made no progress.
     #[error("loading the DAG made no progress")]
     Stuck,
+    /// OpenMLS refused.
+    #[cfg(feature = "experimental-fermion")]
+    #[error("mls: {0}")]
+    Mls(String),
 }
 
 type Result<T, E = Error> = std::result::Result<T, E>;

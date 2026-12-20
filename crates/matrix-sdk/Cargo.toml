@@ -36,6 +36,7 @@ e2e-encryption = [
 js = [
     "matrix-sdk-common/js",
     "matrix-sdk-base/js",
+    "openmls?/js",
 ]
 
 sqlite = [
@@ -69,6 +70,25 @@ experimental-photon = [
     "matrix-sdk-sqlite?/experimental-photon",
     "ruma/state-res",
 ]
+# Fermion and boson: photon rooms encrypted with one MLS group per room.
+# Any member may commit; concurrent commits fork the group and are resolved
+# by the members (DMLS), with the creator's homeserver acting as an arbiter
+# that orders the commits it is told of and nothing else. A room may
+# instead be sequenced: its group never forks, and the arbiter keeps an
+# encrypted log of its commits. See docs/boson/DESIGN.md.
+experimental-fermion = [
+    "experimental-photon",
+    "dep:openmls",
+    "dep:openmls_basic_credential",
+    "dep:openmls_rust_crypto",
+    "dep:openmls_traits",
+    "dep:openmls_memory_storage",
+    "dep:flate2",
+    "dep:hmac",
+    "dep:rmp-serde",
+    "dep:tls_codec",
+]
+
 # Enable experimental support for encrypting state events; see
 # https://github.com/matrix-org/matrix-rust-sdk/issues/5397.
 experimental-encrypted-state-events = [
@@ -183,6 +203,15 @@ serde.workspace = true
 serde_html_form.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+flate2 = { version = "1.1.9", optional = true }
+hmac = { workspace = true, optional = true }
+openmls = { git = "ssh://git@github.com/element-hq/openmls-dmls.git", rev = "773cb8ac2488d2f4827ac6264dcc65547d48674b", optional = true }
+openmls_basic_credential = { git = "ssh://git@github.com/element-hq/openmls-dmls.git", rev = "773cb8ac2488d2f4827ac6264dcc65547d48674b", optional = true }
+openmls_rust_crypto = { git = "ssh://git@github.com/element-hq/openmls-dmls.git", rev = "773cb8ac2488d2f4827ac6264dcc65547d48674b", optional = true }
+openmls_traits = { git = "ssh://git@github.com/element-hq/openmls-dmls.git", rev = "773cb8ac2488d2f4827ac6264dcc65547d48674b", optional = true }
+openmls_memory_storage = { git = "ssh://git@github.com/element-hq/openmls-dmls.git", rev = "773cb8ac2488d2f4827ac6264dcc65547d48674b", optional = true }
+rmp-serde = { workspace = true, optional = true }
+tls_codec = { version = "0.5.0", optional = true }
 strass = { workspace = true, optional = true }
 tempfile.workspace = true
 thiserror.workspace = true

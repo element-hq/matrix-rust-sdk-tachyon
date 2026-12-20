@@ -1,0 +1,1119 @@
+//! Fermion: photon rooms encrypted with MLS (RFC 9420) instead of Megolm.
+//!
+//! Each room has one MLS group whose leaves are the eligible devices of the
+//! room's joined and invited members. There is no central Delivery Service:
+//! the group is a decentralised MLS (DMLS) group, on a fork of OpenMLS that
+//! keeps one storage partition per epoch and names an epoch by an exporter
+//! secret. Any member may commit, and every receiver validates every commit
+//! against the room's state. Concurrent commits open sibling epochs (a
+//! fork), which a later commit resolves. An arbiter (a homeserver named in
+//! the room's state) signs a ruling for each commit it is told of, and the
+//! order of the rulings decides which branch a fork is resolved on. A room
+//! may instead be sequenced for vanilla MLS: its members hold one epoch and
+//! apply commits in the order of the arbiter's log. See
+//! `docs/boson/DESIGN.md`.
+//!
+//! This module holds what every other part needs: the OpenMLS provider
+//! (crypto plus the partitioned store, written back to the state store
+//! after every use), this device's MLS signing key and credential, the
+//! loaded groups and the epochs each room holds ([`Epochs`]: its
+//! extremities, the partitions it retains, the rulings it verified), the
+//! check that binds a leaf to a Matrix device ([`verify_identity`]), and the
+//! group configuration.
+//!
+//! The submodules: [`keys`] publishes and claims KeyPackages, [`arbiter`]
+//! builds commits and reports them to the arbiter, [`member`] joins from a
+//! Welcome and validates and applies commits, [`transport`] carries room
+//! traffic as MLS application messages, and [`blob`] packs payloads too big
+//! to send inline.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use openmls::{group::dmls::dmls_group::DmlsGroup, prelude::*};
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_memory_storage::DmlsMemoryStorage;
+use openmls_rust_crypto::RustCrypto;
+use openmls_traits::{
+    OpenMlsProvider,
+    dmls_traits::{DmlsEpoch, DmlsStorageProvider, OpenDmlsProvider},
+    types::SignatureScheme,
+};
+use ruma::{
+    DeviceId, EventId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use tracing::warn;
+
+use super::{Error, Photon, Result};
+
+/// The one ciphersuite fermion speaks.
+pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+
+/// OpenMLS's own count of past epochs kept inside a group state. Zero: under
+/// DMLS a past epoch is a retained partition, and a copy of its message
+/// secrets carried into every later partition would outlive the deletion of
+/// that partition.
+const PAST_EPOCHS: usize = 0;
+
+/// How long a partition is kept after its epoch leaves the extremity set,
+/// for traffic that arrives late. A wall-clock bound, not one that waits
+/// for every member to move on: one silent device must not make everyone
+/// keep old secrets.
+const RETIRE_MS: u64 = 60 * 60 * 1000;
+
+/// How many applied commit events a room remembers, so each DAG walk after
+/// an acceptance (or a repair, or the Welcome that carries one) moves the
+/// group once per commit.
+pub(crate) const APPLIED: usize = 256;
+
+/// State store custom values: the MLS store's row index and the epochs each
+/// room holds (one value), its rows (one value each, keyed by partition and
+/// key, see [`row_key`]), and our signing key.
+const INDEX_KEY: &[u8] = b"fermion/mls";
+const SIGNER_KEY: &[u8] = b"fermion/signer";
+const IDENTITY_KEY: &[u8] = b"fermion/identity";
+const KEY_PACKAGES_KEY: &[u8] = b"fermion/key_packages";
+
+/// How long a fallback KeyPackage's private keys outlive the upload of
+/// its successor: long enough for a Welcome encrypted to it on the way to
+/// arrive. After that a stored Welcome to it can no longer be opened by a
+/// compromise of this device.
+const KEY_PACKAGE_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// A KeyPackage we published: the id of its stored bundle (private keys
+/// included), whether it is a fallback, and when the bundle goes. A
+/// one-time package goes with its lifetime (its bundle went already if it
+/// was claimed and its Welcome arrived); a fallback a grace period after
+/// the next one is uploaded.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct TrackedKeyPackage {
+    pub(crate) id: KeyPackageRef,
+    pub(crate) fallback: bool,
+    pub(crate) expires_at: u64,
+}
+
+/// The state store key of one MLS store row: UTF-8, since the IndexedDB
+/// store takes custom-value keys as strings.
+fn row_key(partition: &[u8], key: &[u8]) -> Vec<u8> {
+    use ruma::serde::{Base64, base64::UrlSafe};
+    let encode = |bytes: &[u8]| Base64::<UrlSafe>::new(bytes.to_vec()).encode();
+    format!("fermion/mls/{}/{}", encode(partition), encode(key)).into_bytes()
+}
+
+/// OpenMLS's RustCrypto backend over the fork's in-memory store, which
+/// keeps each DMLS epoch's group state in its own partition. A provider
+/// handle is bound to one epoch; group operations go through a handle for
+/// the group's epoch (see [`Photon::with_group`]), keys and KeyPackages are
+/// global.
+pub(crate) struct Provider {
+    crypto: RustCrypto,
+    storage: DmlsMemoryStorage,
+}
+
+impl OpenMlsProvider for Provider {
+    type CryptoProvider = RustCrypto;
+    type RandProvider = RustCrypto;
+    type StorageProvider = DmlsMemoryStorage;
+
+    fn storage(&self) -> &DmlsMemoryStorage {
+        &self.storage
+    }
+
+    fn crypto(&self) -> &RustCrypto {
+        &self.crypto
+    }
+
+    fn rand(&self) -> &RustCrypto {
+        &self.crypto
+    }
+}
+
+impl OpenDmlsProvider for Provider {
+    fn provider_for_epoch(&self, epoch: DmlsEpoch) -> Self {
+        Provider {
+            crypto: RustCrypto::default(),
+            storage: self.storage.storage_provider_for_epoch(epoch),
+        }
+    }
+}
+
+/// The epochs a room's group holds: the extremities (the current one, which
+/// the live group is at and we send from, and the siblings that forks
+/// opened), and the partitions that left the set, kept a while for late
+/// traffic. Every held epoch has a storage partition.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Epochs {
+    pub(crate) current: DmlsEpoch,
+    pub(crate) siblings: Vec<DmlsEpoch>,
+    /// With when (ms since the Unix epoch) each left the set.
+    past: Vec<(DmlsEpoch, u64)>,
+    /// Epochs started by commits we refused, merged into partitions we
+    /// never send from or build on, so a commit continuing the branch can
+    /// be processed and the branch's traffic read. Never extremities;
+    /// resolved by our next commit; retired like the past.
+    #[serde(default)]
+    tainted: Vec<(DmlsEpoch, u64)>,
+    applied: Vec<OwnedEventId>,
+    /// Who authored the commit that started each recent epoch (a fork is
+    /// resolved by the author of its lowest extremity) and the epoch's name
+    /// to the arbiter (see [`commit_name`]; [`arbiter_room`] for genesis).
+    #[serde(default)]
+    started: Vec<(DmlsEpoch, OwnedUserId, String)>,
+    /// Each recent epoch's parent: the epoch its commit was built on.
+    #[serde(default)]
+    parents: Vec<(DmlsEpoch, DmlsEpoch)>,
+    /// The commit event that opened each recent epoch: its state heads are
+    /// the room's seal while the epoch is the winner (see `photon::dag`).
+    #[serde(default)]
+    opened: Vec<(DmlsEpoch, OwnedEventId)>,
+    /// Commits we refused. Our next commit lists the epochs they started
+    /// in its `resolves` (and names them to the arbiter as resolved), so
+    /// whoever holds one as an extremity moves to our commit.
+    #[serde(default)]
+    pub(crate) refused: Vec<Refused>,
+    /// The arbiter's rulings we verified, by index: each one's name
+    /// ([`arbiter::ruling_name`]), the commit it names and its `prev`. The
+    /// arbiter's receipt log, as far as we have seen it: a fork's winner is
+    /// the extremity whose commit it received first.
+    #[serde(default)]
+    pub(crate) rulings: Vec<Ruled>,
+    /// Whether the arbiter equivocated: two rulings with one index naming
+    /// different commits, or one whose `prev` is not the ruling before it.
+    /// Its rulings are ignored from then on and forks are resolved as
+    /// without it.
+    #[serde(default)]
+    pub(crate) equivocated: bool,
+}
+
+/// A verified ruling, as [`Epochs::rulings`] keeps it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Ruled {
+    pub(crate) index: u64,
+    pub(crate) name: String,
+    pub(crate) canonical: String,
+    pub(crate) prev: Option<String>,
+}
+
+/// A commit we refused: its event id, its name to the arbiter, its sender,
+/// the epoch it started (tainted) if we could stage it, and when.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Refused {
+    pub(crate) event_id: OwnedEventId,
+    #[serde(default)]
+    pub(crate) name: String,
+    sender: OwnedUserId,
+    pub(crate) epoch: Option<DmlsEpoch>,
+    pub(crate) at: u64,
+}
+
+impl Epochs {
+    fn new(current: DmlsEpoch, author: &UserId, name: &str, opened: Option<&EventId>) -> Self {
+        Epochs {
+            started: vec![(current.clone(), author.to_owned(), name.to_owned())],
+            parents: Vec::new(),
+            opened: opened.map(|id| (current.clone(), id.to_owned())).into_iter().collect(),
+            current,
+            siblings: Vec::new(),
+            past: Vec::new(),
+            tainted: Vec::new(),
+            applied: Vec::new(),
+            refused: Vec::new(),
+            rulings: Vec::new(),
+            equivocated: false,
+        }
+    }
+
+    /// The commit event that opened `epoch`, if we remember it (not for
+    /// genesis, nor the epoch a Welcome brought us into).
+    pub(crate) fn opened_by(&self, epoch: &DmlsEpoch) -> Option<&OwnedEventId> {
+        self.opened.iter().find(|(e, _)| e == epoch).map(|(_, id)| id)
+    }
+
+    pub(crate) fn is_tainted(&self, epoch: &DmlsEpoch) -> bool {
+        self.tainted.iter().any(|(t, _)| t == epoch)
+    }
+
+    pub(crate) fn is_extremity(&self, epoch: &DmlsEpoch) -> bool {
+        self.current == *epoch || self.siblings.contains(epoch)
+    }
+
+    pub(crate) fn holds(&self, epoch: &DmlsEpoch) -> bool {
+        self.is_extremity(epoch)
+            || self.past.iter().any(|(p, _)| p == epoch)
+            || self.is_tainted(epoch)
+    }
+
+    pub(crate) fn all(&self) -> impl Iterator<Item = &DmlsEpoch> {
+        std::iter::once(&self.current)
+            .chain(&self.siblings)
+            .chain(self.past.iter().map(|(p, _)| p))
+            .chain(self.tainted.iter().map(|(t, _)| t))
+    }
+
+    /// A commit on `base` produced `new`, resolving `resolves`: `base` and
+    /// whichever of `resolves` we hold as extremities leave the set (the
+    /// rest is a peer's claim about epochs we never saw) and `new` joins it.
+    /// Returns whether the current epoch left, so `new` is current now. A
+    /// `tainted` commit (one we refused) moves nothing: `new` is held as
+    /// tainted, and its `resolves` are a claim we do not honour.
+    #[allow(clippy::too_many_arguments)]
+    fn advance(
+        &mut self,
+        base: &DmlsEpoch,
+        resolves: &[DmlsEpoch],
+        new: DmlsEpoch,
+        author: &UserId,
+        name: &str,
+        event_id: Option<&EventId>,
+        tainted: bool,
+    ) -> bool {
+        let now = now_ms();
+        if let Some(event_id) = event_id {
+            if self.opened.len() >= APPLIED {
+                self.opened.remove(0);
+            }
+            self.opened.push((new.clone(), event_id.to_owned()));
+        }
+        if self.started.len() >= APPLIED {
+            self.started.remove(0);
+        }
+        self.started.push((new.clone(), author.to_owned(), name.to_owned()));
+        if self.parents.len() >= APPLIED {
+            self.parents.remove(0);
+        }
+        self.parents.push((new.clone(), base.clone()));
+        if tainted {
+            self.tainted.push((new, now));
+            return false;
+        }
+        self.refused.retain(|r| r.epoch.as_ref().is_none_or(|e| !resolves.contains(e)));
+        let gone = |e: &DmlsEpoch| e == base || resolves.contains(e);
+        let moved = gone(&self.current);
+        for sibling in std::mem::take(&mut self.siblings) {
+            if gone(&sibling) {
+                self.past.push((sibling, now));
+            } else {
+                self.siblings.push(sibling);
+            }
+        }
+        if moved {
+            self.past.push((std::mem::replace(&mut self.current, new), now));
+        } else {
+            self.siblings.push(new);
+        }
+        moved
+    }
+}
+
+/// Drop the secret tree of the epoch `group` just entered, keeping each
+/// sender's ratchet: a stored partition then yields only the keys its
+/// ratchets have reached, not every key of the epoch.
+fn compact(provider: &Provider, group: &mut DmlsGroup, epoch: &DmlsEpoch) -> Result<()> {
+    group.compact_message_secrets(&provider.provider_for_epoch(epoch.clone())).map_err(mls_err)
+}
+
+pub(crate) fn now_ms() -> u64 {
+    ruma::MilliSecondsSinceUnixEpoch::now().0.into()
+}
+
+/// The provider, our signing key, the live groups and the epochs each room
+/// holds. Loaded on first use; the groups write through to the provider's
+/// store.
+pub(crate) struct Mls {
+    pub(crate) provider: Provider,
+    pub(crate) signer: SignatureKeyPair,
+    /// Our credential's identity: the device, the signer's public key and
+    /// the device's signature over both (see [`verify_identity`]).
+    identity: Vec<u8>,
+    /// The KeyPackages we published whose bundles the store still holds.
+    key_packages: Vec<TrackedKeyPackage>,
+    key_packages_dirty: bool,
+    /// Each room's group at its current epoch.
+    pub(crate) groups: HashMap<OwnedRoomId, DmlsGroup>,
+    /// A live group displaced by a peer's commit while a commit of ours was
+    /// pending on it (built, sent, not yet merged), kept until the merge:
+    /// merging the peer's commit on a copy of the same base cleared the
+    /// pending commit from that epoch's storage, so a copy loaded from it
+    /// would merge nothing and our commit would be lost to us alone.
+    pending: HashMap<OwnedRoomId, DmlsGroup>,
+    pub(crate) epochs: HashMap<OwnedRoomId, Epochs>,
+    /// Whether `epochs` changed since it was last written.
+    epochs_dirty: bool,
+    /// When the ratchets' expired message keys were last swept.
+    swept_at: u64,
+}
+
+impl Mls {
+    /// Our credential: this device's signed identity, with the signing key's
+    /// public half.
+    pub(crate) fn credential(&self) -> CredentialWithKey {
+        CredentialWithKey {
+            credential: BasicCredential::new(self.identity.clone()).into(),
+            signature_key: self.signer.public().into(),
+        }
+    }
+
+    /// Remember a published KeyPackage's bundle, to delete it when it
+    /// expires; a new fallback starts the grace period of the old ones.
+    pub(crate) fn track_key_package(
+        &mut self,
+        id: KeyPackageRef,
+        fallback: bool,
+        lifetime_ms: u64,
+        grace_ms: u64,
+    ) {
+        let now = now_ms();
+        if fallback {
+            for old in self.key_packages.iter_mut().filter(|p| p.fallback) {
+                old.expires_at = old.expires_at.min(now.saturating_add(grace_ms));
+            }
+        }
+        self.key_packages.push(TrackedKeyPackage {
+            id,
+            fallback,
+            expires_at: now.saturating_add(lifetime_ms),
+        });
+        self.key_packages_dirty = true;
+    }
+
+    /// Delete the bundles of the published KeyPackages that expired.
+    fn prune_key_packages(&mut self) {
+        use openmls_traits::storage::StorageProvider as _;
+        let now = now_ms();
+        let (gone, keep): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.key_packages).into_iter().partition(|p| p.expires_at <= now);
+        self.key_packages = keep;
+        for package in gone {
+            self.key_packages_dirty = true;
+            let _ = self.provider.storage.delete_key_package(&package.id);
+        }
+    }
+
+    /// Keep a group we just created or joined, at the epoch it is in.
+    pub(crate) fn track(
+        &mut self,
+        room_id: &RoomId,
+        mut group: DmlsGroup,
+        author: &UserId,
+        name: &str,
+        opened: Option<&EventId>,
+    ) -> Result<()> {
+        let epoch = group.derive_epoch_id(self.provider.crypto()).map_err(mls_err)?;
+        compact(&self.provider, &mut group, &epoch)?;
+        self.epochs.insert(room_id.to_owned(), Epochs::new(epoch, author, name, opened));
+        self.groups.insert(room_id.to_owned(), group);
+        self.epochs_dirty = true;
+        Ok(())
+    }
+
+    /// Drop the HPKE key pairs of leaves we hold at no epoch. The store's
+    /// global index keeps every key a commit path ever wrote; a commit on
+    /// a held epoch needs only our leaf's key there (the rest of the path
+    /// is in the partition), so retaining those sweeps the others.
+    // Shortcut: loads every held partition's group; index them if the past
+    // set gets long.
+    fn gc_keys(&self) {
+        let mut retain = Vec::new();
+        for (room_id, held) in &self.epochs {
+            for epoch in held.all() {
+                let loaded = (*epoch != held.current || !self.groups.contains_key(room_id))
+                    .then(|| {
+                        DmlsGroup::load_for_epoch(
+                            &self.provider.storage,
+                            epoch.clone(),
+                            &group_id(room_id),
+                        )
+                    })
+                    .flatten();
+                let Some(group) = loaded.as_ref().or_else(|| self.groups.get(room_id)) else {
+                    continue;
+                };
+                let own = group.own_leaf_index();
+                retain.extend(group.members().filter(|m| m.index == own).map(|m| m.encryption_key));
+            }
+        }
+        let _ = self.provider.storage.gc_encryption_keys_except(&retain);
+    }
+
+    /// Delete the partitions that left the extremity set more than
+    /// `retire_ms` ago, and the leaf keys that went with them.
+    fn retire(&mut self, retire_ms: u64) {
+        let cutoff = now_ms().saturating_sub(retire_ms);
+        let mut retired = false;
+        for held in self.epochs.values_mut() {
+            for set in [&mut held.past, &mut held.tainted] {
+                let (keep, gone): (Vec<_>, Vec<_>) =
+                    std::mem::take(set).into_iter().partition(|(_, at)| *at > cutoff);
+                *set = keep;
+                for (epoch, _) in gone {
+                    retired = true;
+                    let _ =
+                        self.provider.storage.storage_provider_for_epoch(epoch).delete_epoch_data();
+                }
+            }
+        }
+        if retired {
+            self.epochs_dirty = true;
+            self.gc_keys();
+        }
+        self.sweep();
+    }
+
+    /// Delete the message keys older than [`RATCHET_TTL_MS`] from every
+    /// held epoch. A ratchet prunes itself only when its sender is next
+    /// heard from, so without this a quiet sender's last keys would live
+    /// as long as the epoch does.
+    // Shortcut: runs when MLS state is next touched, at most every quarter
+    // TTL, and loads every held partition; a client idle in every room
+    // sweeps late. A timer if that matters.
+    fn sweep(&mut self) {
+        let now = now_ms();
+        if now.saturating_sub(self.swept_at) < RATCHET_TTL_MS / 4 {
+            return;
+        }
+        self.swept_at = now;
+        for (room_id, held) in &self.epochs {
+            for epoch in held.all() {
+                let provider = self.provider.provider_for_epoch(epoch.clone());
+                let live = (*epoch == held.current).then(|| self.groups.get_mut(room_id)).flatten();
+                let result = match live {
+                    Some(group) => group.prune_message_secrets(&provider),
+                    None => DmlsGroup::load_for_epoch(
+                        &self.provider.storage,
+                        epoch.clone(),
+                        &group_id(room_id),
+                    )
+                    .map_or(Ok(()), |mut group| group.prune_message_secrets(&provider)),
+                };
+                if let Err(error) = result {
+                    warn!(%room_id, ?error, "fermion: could not sweep an epoch's message keys");
+                }
+            }
+        }
+    }
+
+    /// Run `f` on the group as it is at `epoch`: the live group if that is
+    /// its current epoch (unless `copy`: a commit from a peer runs on a
+    /// loaded copy, since it may turn out tainted), else a copy loaded from
+    /// the epoch's partition. If `f` merged a commit by `author`, the new
+    /// epoch joins the extremities (resolving `resolves`) under `name`, or
+    /// the tainted set if `f` says so, and the group it is at becomes the
+    /// live one if the current epoch left the set. `None` if we do not
+    /// hold `epoch`.
+    #[allow(clippy::too_many_arguments)]
+    fn at<R>(
+        &mut self,
+        room_id: &RoomId,
+        epoch: &DmlsEpoch,
+        resolves: &[DmlsEpoch],
+        author: &UserId,
+        name: &str,
+        event_id: Option<&EventId>,
+        copy: bool,
+        f: impl FnOnce(&mut DmlsGroup, &Provider, &SignatureKeyPair) -> Result<(R, bool)>,
+    ) -> Result<Option<R>> {
+        let Some(held) = self.epochs.get(room_id) else { return Ok(None) };
+        if !held.holds(epoch) {
+            return Ok(None);
+        }
+        let is_current = held.current == *epoch;
+        let provider = self.provider.provider_for_epoch(epoch.clone());
+        let load =
+            || DmlsGroup::load_for_epoch(provider.storage(), epoch.clone(), &group_id(room_id));
+        let mut loaded = None;
+        let group = if is_current && !copy {
+            if !self.groups.contains_key(room_id) {
+                let Some(group) = load() else { return Ok(None) };
+                self.groups.insert(room_id.to_owned(), group);
+            }
+            self.groups.get_mut(room_id).expect("just loaded")
+        } else {
+            let displaced = self.pending.remove(room_id).filter(|g| {
+                !copy && g.derive_epoch_id(provider.crypto()).ok().as_ref() == Some(epoch)
+            });
+            let Some(group) = displaced.or_else(load) else { return Ok(None) };
+            loaded.insert(group)
+        };
+        let (result, tainted) = match f(group, &provider, &self.signer) {
+            Ok((result, tainted)) => (Ok(result), tainted),
+            Err(error) => (Err(error), false),
+        };
+        if let Ok(now) = group.derive_epoch_id(provider.crypto())
+            && now != *epoch
+        {
+            if let Err(error) = compact(&self.provider, group, &now) {
+                warn!(%room_id, ?error, "fermion: could not compact the new epoch's secrets");
+            }
+            self.epochs_dirty = true;
+            let held = self.epochs.get_mut(room_id).expect("held");
+            let moved = held.advance(epoch, resolves, now, author, name, event_id, tainted);
+            if moved
+                && let Some(group) = loaded
+                && let Some(live) = self.groups.insert(room_id.to_owned(), group)
+                && live.pending_commit().is_some()
+            {
+                self.pending.insert(room_id.to_owned(), live);
+            }
+        }
+        result.map(Some)
+    }
+}
+
+/// Per-client fermion state, inside [`super::PhotonState`].
+pub(crate) struct State {
+    mls: Mutex<Option<Mls>>,
+    /// How long a partition outlives its epoch's place in the extremity set.
+    retire_ms: AtomicU64,
+    /// How long a fallback KeyPackage's bundle outlives its successor's
+    /// upload.
+    key_package_grace_ms: AtomicU64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            mls: Default::default(),
+            retire_ms: AtomicU64::new(RETIRE_MS),
+            key_package_grace_ms: AtomicU64::new(KEY_PACKAGE_GRACE_MS),
+        }
+    }
+}
+
+pub mod keys;
+
+/// An OpenMLS error, as a photon error.
+pub(crate) fn mls_err(error: impl std::fmt::Display) -> Error {
+    Error::Mls(error.to_string())
+}
+
+/// The MLS group id of a room.
+pub(crate) fn group_id(room_id: &RoomId) -> GroupId {
+    GroupId::from_slice(room_id.as_bytes())
+}
+
+/// The room's name to its arbiter, and so to the homeservers that relay to
+/// it: a hash of the room id, which no server is ever shown. Every member
+/// derives the same one. Shaped like a room id, as that is what the
+/// arbiter's API takes.
+pub fn arbiter_room(room_id: &RoomId) -> OwnedRoomId {
+    use sha2::Digest as _;
+    let hash = sha2::Sha256::new()
+        .chain_update(b"org.matrix.experimental.hadron.arbiter_room")
+        .chain_update(room_id.as_bytes())
+        .finalize();
+    let name = ruma::serde::Base64::<ruma::serde::base64::UrlSafe>::new(hash.to_vec()).encode();
+    OwnedRoomId::try_from(format!("!{name}:arbiter.invalid")).expect("a room id")
+}
+
+/// An epoch's name to the arbiter: the SHA-256 of the MLS commit message
+/// that started it, base64 ([`arbiter_room`] names genesis). Every receiver of
+/// the commit knows it, whether or not it can merge the commit, and the
+/// commit's event id does not: the event carries the ruling that names it.
+pub fn commit_name(commit: &[u8]) -> String {
+    use sha2::Digest as _;
+    ruma::serde::Base64::<ruma::serde::base64::Standard>::new(sha2::Sha256::digest(commit).to_vec())
+        .encode()
+}
+
+/// A credential's identity: the device, the MLS signature public key it
+/// uses, and the device's ed25519 signature over the canonical JSON of the
+/// two, which binds the leaf to a device in the Matrix device list. Nothing
+/// else ties a leaf to a device: without the signature any member could add
+/// a leaf naming another member's device under a key of its own.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Identity {
+    /// The user.
+    pub user_id: OwnedUserId,
+    /// The device.
+    pub device_id: OwnedDeviceId,
+    /// The leaf's MLS signature public key (standard base64).
+    pub key: ruma::serde::Base64,
+    /// The device's signature, as `{user: {"ed25519:DEVICE": sig}}`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signatures: BTreeMap<OwnedUserId, BTreeMap<ruma::OwnedDeviceKeyId, String>>,
+}
+
+impl Identity {
+    /// The canonical JSON the device signs.
+    pub(crate) fn signable(user_id: &UserId, device_id: &DeviceId, key: &[u8]) -> String {
+        let object = serde_json::json!({
+            "user_id": user_id,
+            "device_id": device_id,
+            "key": ruma::serde::Base64::<ruma::serde::base64::Standard>::new(key.to_vec()),
+        });
+        ruma::canonical_json::to_canonical_value(object)
+            .expect("an object of strings is canonicalisable")
+            .to_string()
+    }
+
+    fn parse(credential: &Credential) -> Option<Identity> {
+        let basic = BasicCredential::try_from(credential.clone()).ok()?;
+        serde_json::from_slice(basic.identity()).ok()
+    }
+}
+
+/// The identity bytes of a credential naming `device` with signature key
+/// `key`, carrying `signatures`.
+pub(crate) fn identity(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    key: &[u8],
+    signatures: BTreeMap<OwnedUserId, BTreeMap<ruma::OwnedDeviceKeyId, String>>,
+) -> Vec<u8> {
+    serde_json::to_vec(&Identity {
+        user_id: user_id.to_owned(),
+        device_id: device_id.to_owned(),
+        key: ruma::serde::Base64::new(key.to_vec()),
+        signatures,
+    })
+    .expect("strings serialize")
+}
+
+/// The device a credential claims to be. Unverified: use it to name a leaf
+/// (recipients, removals, logs), never to admit one; that takes
+/// [`verify_identity`] or [`bound_device`].
+pub fn device_of(credential: &Credential) -> Option<(OwnedUserId, OwnedDeviceId)> {
+    Identity::parse(credential).map(|i| (i.user_id, i.device_id))
+}
+
+/// The device a credential names, if the credential's identity carries
+/// that device's ed25519 signature over the device and `signature_key`,
+/// the leaf's MLS key: the device vouched for this leaf.
+pub(crate) fn verify_identity(
+    credential: &Credential,
+    signature_key: &[u8],
+    ed25519: &vodozemac::Ed25519PublicKey,
+) -> Option<(OwnedUserId, OwnedDeviceId)> {
+    let identity = Identity::parse(credential)?;
+    if identity.key.as_bytes() != signature_key {
+        return None;
+    }
+    let key_id =
+        ruma::DeviceKeyId::from_parts(ruma::DeviceKeyAlgorithm::Ed25519, &identity.device_id);
+    let signature = identity.signatures.get(&identity.user_id)?.get(&key_id)?;
+    let signable = Identity::signable(&identity.user_id, &identity.device_id, signature_key);
+    // A signature that verified once always will, and every reconcile asks
+    // about every leaf, so the result is cached: uncached, verification
+    // dominates an idle sync in a large room.
+    // Shortcut: never evicted, one entry per leaf ever checked; cap it if a
+    // long-lived process in huge rooms shows it.
+    static VERIFIED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashSet<(String, String, String)>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let checked = (signable, signature.clone(), ed25519.to_base64());
+    if !VERIFIED.lock().unwrap().contains(&checked) {
+        let signature = vodozemac::Ed25519Signature::from_base64(signature).ok()?;
+        ed25519.verify(checked.0.as_bytes(), &signature).ok()?;
+        VERIFIED.lock().unwrap().insert(checked);
+    }
+    Some((identity.user_id, identity.device_id))
+}
+
+/// How far out of order, and how far ahead, a sender's messages may arrive
+/// within an epoch. OpenMLS's defaults (5 behind, 1000 ahead) suit an
+/// ordered channel; to-device delivery after a federation outage replays
+/// a sender's backlog after its live messages, and with the defaults whole
+/// batches are dropped as "generation too old". Each skipped generation
+/// keeps one secret per sender until it is used.
+// Shortcut: fixed window; derive from the parked-queue cap if it ever moves.
+const RATCHET_WINDOW: u32 = 2048;
+
+/// How long a skipped generation's key is kept. The fork prunes them by
+/// age as well as by count, and keeps none at all unless told to (strict
+/// forward secrecy, no reordering); an hour covers a federation outage's
+/// replay, after which the message is lost like any undecryptable one.
+const RATCHET_TTL_MS: u64 = 60 * 60 * 1000;
+
+fn sender_ratchet() -> SenderRatchetConfiguration {
+    SenderRatchetConfiguration::new(RATCHET_WINDOW, RATCHET_WINDOW)
+        .with_past_secret_ttl_ms(RATCHET_TTL_MS)
+}
+
+/// Group settings: handshake messages in the clear (they ride inside
+/// encrypted PDUs anyway, and a member past that epoch can still parse one),
+/// the tree in Welcomes, no past epochs kept inside the group state (see
+/// [`PAST_EPOCHS`]), and a wide reordering window.
+pub(crate) fn create_config() -> MlsGroupCreateConfig {
+    MlsGroupCreateConfig::builder()
+        .ciphersuite(CIPHERSUITE)
+        .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .use_ratchet_tree_extension(true)
+        .max_past_epochs(PAST_EPOCHS)
+        .sender_ratchet_configuration(sender_ratchet())
+        .build()
+}
+
+impl Photon {
+    /// Run `f` on the MLS provider and our signing key, then write the rows
+    /// `f` changed back. One caller at a time: OpenMLS group operations are
+    /// not reentrant.
+    pub(crate) async fn with_mls<R>(
+        &self,
+        f: impl FnOnce(&Provider, &SignatureKeyPair, &CredentialWithKey) -> Result<R>,
+    ) -> Result<R> {
+        self.with_loaded(|mls| f(&mls.provider, &mls.signer, &mls.credential())).await
+    }
+
+    /// Run `f` on a room's group (loading it from the store if this is the
+    /// first use), a provider bound to the group's epoch and our signing
+    /// key, then write the store back. `None` if we hold no group for the
+    /// room. A commit merged by `f` moves the group to a new partition; the
+    /// one it left is kept for late messages until it retires.
+    pub(crate) async fn with_group<R>(
+        &self,
+        room_id: &RoomId,
+        f: impl FnOnce(&mut DmlsGroup, &Provider, &SignatureKeyPair) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let me = self.member_id().await?;
+        self.with_group_resolving(room_id, &[], &me, f).await
+    }
+
+    /// [`Self::with_group`] for merging a commit by `author` on the current
+    /// epoch, which `resolves` the given sibling extremities.
+    pub(crate) async fn with_group_resolving<R>(
+        &self,
+        room_id: &RoomId,
+        resolves: &[DmlsEpoch],
+        author: &UserId,
+        f: impl FnOnce(&mut DmlsGroup, &Provider, &SignatureKeyPair) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.with_loaded(|mls| {
+            let Some(current) = mls.epochs.get(room_id).map(|e| e.current.clone()) else {
+                return Ok(None);
+            };
+            mls.at(room_id, &current, resolves, author, "", None, false, |g, p, s| {
+                f(g, p, s).map(|r| (r, false))
+            })
+        })
+        .await
+    }
+
+    /// The epochs a room holds and the commits it refused.
+    pub(crate) async fn epochs(&self, room_id: &RoomId) -> Result<Option<Epochs>> {
+        self.with_loaded(|mls| Ok(mls.epochs.get(room_id).cloned())).await
+    }
+
+    /// Debugging: a room's MLS group as this device holds it, as JSON. The
+    /// MLS epoch number, the DMLS epochs held (hex ids: current, sibling
+    /// extremities, past, tainted), the refused commits, the latest arbiter
+    /// ruling, and the leaves of the ratchet tree (leaf index, user, device),
+    /// for a playground to draw. `None` if we hold no group for the room.
+    pub async fn export_mls(&self, room_id: &RoomId) -> Result<Option<serde_json::Value>> {
+        let Some(epochs) = self.epochs(room_id).await? else {
+            return Ok(None);
+        };
+        let hex = |e: &DmlsEpoch| e.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let Some((epoch, leaves)) = self
+            .with_group(room_id, |group, _, _| {
+                let leaves: Vec<_> = group
+                    .members()
+                    .map(|m| {
+                        let (user, device) = device_of(&m.credential)
+                            .map(|(u, d)| (u.to_string(), d.to_string()))
+                            .unwrap_or_default();
+                        serde_json::json!({ "index": m.index.u32(), "user": user, "device": device })
+                    })
+                    .collect();
+                Ok((group.epoch().as_u64(), leaves))
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::json!({
+            "epoch": epoch,
+            "epochs": {
+                "current": hex(&epochs.current),
+                "siblings": epochs.siblings.iter().map(hex).collect::<Vec<_>>(),
+                "past": epochs.past.iter().map(|(e, _)| hex(e)).collect::<Vec<_>>(),
+                "tainted": epochs.tainted.iter().map(|(e, _)| hex(e)).collect::<Vec<_>>(),
+                "refused": epochs.refused.iter().map(|r| r.event_id.to_string()).collect::<Vec<_>>(),
+                "rulings": epochs.rulings,
+                // Which commit (its hash, or the room id for genesis)
+                // started each recent epoch, and who authored it: with the
+                // commit events' `epoch` (the one they close) this is the
+                // epoch DAG.
+                "started": epochs.started.iter().map(|(e, author, name)| serde_json::json!({
+                    "epoch": hex(e), "author": author, "name": name,
+                    "event_id": epochs.opened_by(e),
+                })).collect::<Vec<_>>(),
+            },
+            "leaves": leaves,
+        })))
+    }
+
+    /// Create a room's group with us as its only member.
+    pub(crate) async fn create_group(&self, room_id: &RoomId) -> Result<()> {
+        let me = self.member_id().await?;
+        self.with_loaded(|mls| {
+            let group = DmlsGroup::new_with_group_id(
+                &mls.provider,
+                &mls.signer,
+                &create_config(),
+                mls.credential(),
+                group_id(room_id),
+            )
+            .map_err(mls_err)?;
+            mls.track(room_id, group, &me, arbiter_room(room_id).as_str(), None)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// How long a partition is kept for late messages after its epoch left
+    /// the extremity set, in ms. Its secrets and our leaf's HPKE key go
+    /// with it.
+    pub fn set_retire_ms(&self, ms: u64) {
+        self.state().fermion.retire_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// How long a fallback KeyPackage's private keys are kept after its
+    /// successor is uploaded, in ms.
+    pub fn set_key_package_grace_ms(&self, ms: u64) {
+        self.state().fermion.key_package_grace_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn key_package_grace_ms(&self) -> u64 {
+        self.state().fermion.key_package_grace_ms.load(Ordering::Relaxed)
+    }
+
+    /// Test access to the published KeyPackages whose bundles we still
+    /// hold.
+    #[cfg(test)]
+    pub(crate) async fn key_packages_for_testing(&self) -> Vec<TrackedKeyPackage> {
+        self.with_loaded(|mls| Ok(mls.key_packages.clone())).await.unwrap()
+    }
+
+    /// Test access: whether the store still holds the bundle of the
+    /// KeyPackage with this id.
+    #[cfg(test)]
+    pub(crate) async fn key_package_held_for_testing(&self, id: &KeyPackageRef) -> bool {
+        use openmls_traits::storage::StorageProvider as _;
+        self.with_loaded(|mls| {
+            let held: Option<KeyPackageBundle> =
+                mls.provider.storage.key_package(id).map_err(mls_err)?;
+            Ok(held.is_some())
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Test access to how many HPKE key pairs the store's index holds.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn encryption_key_pair_count_for_testing(&self) -> usize {
+        self.with_loaded(|mls| Ok(mls.provider.storage.encryption_key_pair_count())).await.unwrap()
+    }
+
+    /// Test access to a room's extremities, the current epoch id first.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn extremities_for_testing(&self, room_id: &RoomId) -> Vec<Vec<u8>> {
+        self.with_loaded(|mls| {
+            Ok(mls.epochs.get(room_id).map_or_else(Vec::new, |e| {
+                std::iter::once(&e.current).chain(&e.siblings).map(|e| e.0.clone()).collect()
+            }))
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Test access to a room's group.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn with_group_for_testing<R>(
+        &self,
+        room_id: &RoomId,
+        f: impl FnOnce(&DmlsGroup) -> R,
+    ) -> Option<R> {
+        self.with_group(room_id, |group, _, _| Ok(f(group))).await.unwrap()
+    }
+
+    pub(crate) async fn with_loaded<R>(&self, f: impl FnOnce(&mut Mls) -> Result<R>) -> Result<R> {
+        let mut guard = self.state().fermion.mls.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.load_mls().await?);
+        }
+        let mls = guard.as_mut().expect("just loaded");
+        let result = f(mls);
+        mls.retire(self.state().fermion.retire_ms.load(Ordering::Relaxed));
+        mls.prune_key_packages();
+        if mls.key_packages_dirty {
+            let blob =
+                rmp_serde::to_vec(&mls.key_packages).map_err(|e| Error::Mls(e.to_string()))?;
+            self.client.state_store().set_custom_value_no_read(KEY_PACKAGES_KEY, blob).await?;
+            mls.key_packages_dirty = false;
+        }
+        // The rows that changed, then the index (which names every row and
+        // the epochs held) so a load after a crash mid-way reads a consistent
+        // older set; the snapshot moves only once both are written.
+        let batch = mls.provider.storage.compute_dirty();
+        let store = self.client.state_store();
+        for (partition, key, value) in &batch.rows {
+            match value {
+                Some(value) => {
+                    store.set_custom_value_no_read(&row_key(partition, key), value.clone()).await?
+                }
+                None => {
+                    store.remove_custom_value(&row_key(partition, key)).await?;
+                }
+            }
+        }
+        if batch.index_changed || mls.epochs_dirty {
+            let epochs: Vec<(&RoomId, &Epochs)> =
+                mls.epochs.iter().map(|(r, e)| (r.as_ref(), e)).collect();
+            let blob = rmp_serde::to_vec(&(&batch.index, epochs))
+                .map_err(|e| Error::Mls(e.to_string()))?;
+            store.set_custom_value_no_read(INDEX_KEY, blob).await?;
+            mls.epochs_dirty = false;
+        }
+        mls.provider.storage.commit_snapshot(&batch);
+        result
+    }
+
+    async fn load_mls(&self) -> Result<Mls> {
+        let store = self.client.state_store();
+        let (storage, epochs) = match store.get_custom_value(INDEX_KEY).await? {
+            Some(blob) => {
+                type Index = Vec<(Vec<u8>, Vec<u8>)>;
+                let (index, held): (Index, Vec<(OwnedRoomId, Epochs)>) =
+                    rmp_serde::from_slice(&blob).map_err(|e| Error::Mls(e.to_string()))?;
+                let mut rows = Vec::with_capacity(index.len());
+                for (partition, key) in index {
+                    if let Some(value) = store.get_custom_value(&row_key(&partition, &key)).await? {
+                        rows.push((partition, key, value));
+                    }
+                }
+                (DmlsMemoryStorage::hydrate(rows), held.into_iter().collect())
+            }
+            None => (DmlsMemoryStorage::new(), HashMap::new()),
+        };
+        let provider = Provider { crypto: RustCrypto::default(), storage };
+        let (signer, identity) = {
+            let signer = match store.get_custom_value(SIGNER_KEY).await? {
+                Some(blob) => {
+                    rmp_serde::from_slice(&blob).map_err(|e| Error::Mls(e.to_string()))?
+                }
+                None => {
+                    let signer =
+                        SignatureKeyPair::new(SignatureScheme::ED25519).map_err(mls_err)?;
+                    let blob = rmp_serde::to_vec(&signer).map_err(|e| Error::Mls(e.to_string()))?;
+                    store.set_custom_value_no_read(SIGNER_KEY, blob).await?;
+                    signer
+                }
+            };
+            let identity = match store.get_custom_value(IDENTITY_KEY).await? {
+                Some(identity) => identity,
+                None => {
+                    let identity = self.signed_identity(signer.public()).await?;
+                    store.set_custom_value_no_read(IDENTITY_KEY, identity.clone()).await?;
+                    identity
+                }
+            };
+            (signer, identity)
+        };
+        let key_packages = match store.get_custom_value(KEY_PACKAGES_KEY).await? {
+            Some(blob) => rmp_serde::from_slice(&blob).map_err(|e| Error::Mls(e.to_string()))?,
+            None => Vec::new(),
+        };
+        Ok(Mls {
+            provider,
+            signer,
+            identity,
+            key_packages,
+            key_packages_dirty: false,
+            groups: HashMap::new(),
+            pending: HashMap::new(),
+            epochs,
+            epochs_dirty: false,
+            swept_at: 0,
+        })
+    }
+
+    /// Our identity for a leaf with MLS signature key `key`: the device,
+    /// the key, and the device's signature over both.
+    async fn signed_identity(&self, key: &[u8]) -> Result<Vec<u8>> {
+        let user_id = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
+        let device_id = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
+        let signatures = self.sign(&Identity::signable(user_id, device_id, key)).await?;
+        Ok(identity(user_id, device_id, key, signatures))
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use matrix_sdk_test::async_test;
+    use ruma::{device_id, owned_room_id, user_id};
+
+    use super::*;
+    use crate::test_utils::logged_in_client;
+
+    #[async_test]
+    async fn test_groups_and_signing_key_survive_a_reload() {
+        let client = logged_in_client(None).await;
+        let photon = client.photon();
+        let room_id = owned_room_id!("!r:example.org");
+        photon.create_group(&room_id).await.unwrap();
+        let (public, credential) = photon
+            .with_mls(|_, signer, credential| Ok((signer.public().to_vec(), credential.clone())))
+            .await
+            .unwrap();
+        let me = (client.user_id().unwrap().to_owned(), client.device_id().unwrap().to_owned());
+        assert_eq!(device_of(&credential.credential), Some(me.clone()));
+        // The identity carries our device's signature over our MLS key.
+        let ed25519 =
+            client.encryption().get_own_device().await.unwrap().unwrap().ed25519_key().unwrap();
+        assert_eq!(verify_identity(&credential.credential, &public, &ed25519), Some(me));
+        assert_eq!(verify_identity(&credential.credential, b"other key", &ed25519), None);
+        assert_eq!(
+            verify_identity(
+                &credential.credential,
+                &public,
+                &vodozemac::Ed25519Keypair::new().public_key()
+            ),
+            None
+        );
+        let extremities = photon.extremities_for_testing(&room_id).await;
+        assert_eq!(extremities.len(), 1);
+
+        // Forget everything in memory: the store brings it back.
+        photon.state().fermion.mls.lock().await.take();
+        photon.with_mls(|_, signer, _| Ok(assert_eq!(signer.public(), public))).await.unwrap();
+        assert_eq!(photon.extremities_for_testing(&room_id).await, extremities);
+        photon
+            .with_group_for_testing(&room_id, |group| {
+                assert_eq!(group.epoch().as_u64(), 0);
+                assert_eq!(group.members().count(), 1);
+            })
+            .await
+            .expect("group persisted");
+    }
+
+    #[test]
+    fn test_identity_round_trips_and_verifies_only_under_the_devices_key() {
+        let user = user_id!("@a|b:example.org");
+        let device = device_id!("D|E");
+        let mls_key = b"an mls key";
+        let keypair = vodozemac::Ed25519Keypair::new();
+        let signature = keypair.sign(Identity::signable(user, device, mls_key).as_bytes());
+        let key_id = ruma::DeviceKeyId::from_parts(ruma::DeviceKeyAlgorithm::Ed25519, device);
+        let signatures =
+            BTreeMap::from([(user.to_owned(), BTreeMap::from([(key_id, signature.to_base64())]))]);
+        let credential: Credential =
+            BasicCredential::new(identity(user, device, mls_key, signatures)).into();
+        let me = Some((user.to_owned(), device.to_owned()));
+        assert_eq!(device_of(&credential), me);
+        assert_eq!(verify_identity(&credential, mls_key, &keypair.public_key()), me);
+        // Another MLS key, another device key, or no signature: unbound.
+        assert_eq!(verify_identity(&credential, b"other", &keypair.public_key()), None);
+        let other = vodozemac::Ed25519Keypair::new();
+        assert_eq!(verify_identity(&credential, mls_key, &other.public_key()), None);
+        let unsigned: Credential =
+            BasicCredential::new(identity(user, device, mls_key, BTreeMap::new())).into();
+        assert_eq!(device_of(&unsigned), me);
+        assert_eq!(verify_identity(&unsigned, mls_key, &keypair.public_key()), None);
+        let junk: Credential = BasicCredential::new(b"junk".to_vec()).into();
+        assert_eq!(device_of(&junk), None);
+    }
+}
