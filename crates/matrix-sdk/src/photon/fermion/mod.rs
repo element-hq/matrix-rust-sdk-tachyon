@@ -196,6 +196,11 @@ pub(crate) struct Epochs {
     /// whoever holds one as an extremity moves to our commit.
     #[serde(default)]
     pub(crate) refused: Vec<Refused>,
+    /// Epochs a commit we followed resolved before their own commit
+    /// reached us. A resolution holds whichever of the two arrives first:
+    /// such an epoch is past from the moment we hold it.
+    #[serde(default)]
+    pub(crate) resolved: Vec<DmlsEpoch>,
     /// The arbiter's rulings we verified, by index: each one's name
     /// ([`arbiter::ruling_name`]), the commit it names and its `prev`. The
     /// arbiter's receipt log, as far as we have seen it: a fork's winner is
@@ -291,6 +296,7 @@ impl Epochs {
             tainted: Vec::new(),
             applied: Vec::new(),
             refused: Vec::new(),
+            resolved: Vec::new(),
             rulings: Vec::new(),
             equivocated: false,
             waited: false,
@@ -435,6 +441,31 @@ impl Epochs {
         self.holds(epoch) || self.started.iter().any(|(e, _, _)| e == epoch)
     }
 
+    /// Whether `base` is the epoch a ticket of ours was for: we added
+    /// ourselves on it by an external commit and never held it, so a
+    /// commit of another's built on it is one we cannot follow.
+    pub(crate) fn joined_from(&self, base: &DmlsEpoch, me: &UserId) -> bool {
+        !self.holds(base)
+            && self.external.iter().any(|ours| {
+                self.author_of(ours).as_deref() == Some(me)
+                    && self.parents.iter().any(|(epoch, parent)| epoch == ours && parent == base)
+            })
+    }
+
+    /// Whether one of `epochs` was opened by a commit we refused at or
+    /// before `cutoff` (ms since the Unix epoch) and have not resolved.
+    pub(crate) fn refused_among<'a>(
+        &self,
+        mut epochs: impl Iterator<Item = &'a [u8]>,
+        cutoff: u64,
+    ) -> bool {
+        epochs.any(|epoch| {
+            self.refused
+                .iter()
+                .any(|r| r.at <= cutoff && r.epoch.as_ref().is_some_and(|e| e.0 == epoch))
+        })
+    }
+
     /// The epoch the commit `event_id` started, if we remember it.
     pub(crate) fn epoch_opened_by(&self, event_id: &EventId) -> Option<DmlsEpoch> {
         self.opened.iter().find(|(_, id)| id == event_id).map(|(epoch, _)| epoch.clone())
@@ -536,7 +567,9 @@ impl Epochs {
 
     /// A commit on `base` produced `new`, resolving `resolves`: `base` and
     /// whichever of `resolves` we hold as extremities leave the set (the
-    /// rest is a peer's claim about epochs we never saw) and `new` joins it.
+    /// rest we remember, and hold as past if their commit reaches us
+    /// later, so that members who receive a branch and its resolution in
+    /// either order hold the same extremities) and `new` joins it.
     /// Returns whether the current epoch left, so `new` is current now. A
     /// `tainted` commit (one we refused) moves nothing: `new` is held as
     /// tainted, and its `resolves` are a claim we do not honour.
@@ -571,6 +604,23 @@ impl Epochs {
             return false;
         }
         self.refused.retain(|r| r.epoch.as_ref().is_none_or(|e| !resolves.contains(e)));
+        for unseen in resolves {
+            if self.holds(unseen) {
+                continue;
+            }
+            if self.resolved.len() >= APPLIED {
+                self.resolved.remove(0);
+            }
+            self.resolved.push(unseen.clone());
+        }
+        // Resolved before it reached us: never an extremity. Its base
+        // stays as it was (if that is an extremity still, the fork between
+        // it and the resolution is mended as any other).
+        if let Some(at) = self.resolved.iter().position(|e| *e == new) {
+            self.resolved.remove(at);
+            self.past.push((new, now));
+            return false;
+        }
         let gone = |e: &DmlsEpoch| e == base || resolves.contains(e);
         let moved = gone(&self.current);
         for sibling in std::mem::take(&mut self.siblings) {
@@ -777,16 +827,27 @@ impl Mls {
             .filter(|seal| !seal.is_empty())
     }
 
-    /// The key our leaf in `group` signs with (or the one we would make a
-    /// leaf with), and the identity that goes with it.
+    /// The key our events in a room are signed by, and the identity that
+    /// goes with it: the one our leaf in `group` has, unless ours has
+    /// moved on from it, then ours. A fork can leave the tree under a key
+    /// the room's state has seen us leave (the branch our move was on
+    /// lost), and the state, not the tree, says which key signs: under
+    /// the tree's key we could write nothing, the commit that moves the
+    /// leaf again included.
     pub(crate) fn leaf_key_with_identity(
         &self,
         group: Option<&DmlsGroup>,
     ) -> (&SignatureKeyPair, &[u8]) {
         let own = group.and_then(|group| group.own_leaf_node()).map(|leaf| leaf.signature_key());
+        let ours = std::str::from_utf8(&self.identity).unwrap_or_default();
+        let behind = |identity: &[u8]| {
+            std::str::from_utf8(identity)
+                .is_ok_and(|theirs| leaf_follows(theirs, ours) && !leaf_follows(ours, theirs))
+        };
         self.leaf_keys
             .iter()
             .find(|(key, _)| own.is_some_and(|own| own.as_slice() == key.public()))
+            .filter(|(_, identity)| !behind(identity))
             .map_or((&self.signer, &self.identity), |(key, identity)| (key, identity))
     }
 
@@ -2815,6 +2876,31 @@ mod tests {
         let mut held = Epochs::new(ep(1), alice, "a", None);
         held.note_external(ep(1));
         assert_eq!(welcomed(&mut held), (ep(1), vec![ep(2)]));
+    }
+
+    /// G9: a branch and the commit that resolves it leave the same
+    /// extremities in whichever order they arrive.
+    #[test]
+    fn a_resolution_holds_in_either_order() {
+        let ep = |b: u8| DmlsEpoch(vec![b]);
+        let (alice, bob) = (user_id!("@alice:example.org"), user_id!("@bob:example.org"));
+        // On genesis 0: bob's branch 1, and alice's 2, which resolves it.
+        let branch = |held: &mut Epochs| held.advance(&ep(0), &[], ep(1), bob, "b", None, false);
+        let resolution =
+            |held: &mut Epochs| held.advance(&ep(0), &[ep(1)], ep(2), alice, "a", None, false);
+        let mut first = Epochs::new(ep(0), alice, "g", None);
+        branch(&mut first);
+        resolution(&mut first);
+        let mut second = Epochs::new(ep(0), alice, "g", None);
+        resolution(&mut second);
+        branch(&mut second);
+        for held in [&first, &second] {
+            assert_eq!((&held.current, &held.siblings), (&ep(2), &vec![]));
+            assert!(held.holds(&ep(1)), "kept for what was sent on it");
+        }
+        // A commit built further on the resolved branch is a fork still.
+        second.advance(&ep(1), &[], ep(3), bob, "b2", None, false);
+        assert_eq!(second.siblings, vec![ep(3)]);
     }
 
     #[test]

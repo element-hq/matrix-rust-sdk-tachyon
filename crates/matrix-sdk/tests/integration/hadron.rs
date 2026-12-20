@@ -10,8 +10,8 @@ use std::{
 
 use matrix_sdk::{
     Client, RoomState,
-    room::power_levels::RoomPowerLevelChanges,
     photon::{fermion::arbiter::COMMIT_TYPE, identity::is_member_key},
+    room::power_levels::RoomPowerLevelChanges,
     ruma::{OwnedRoomId, events::room::message::RoomMessageEventContent, int, user_id},
     test_utils::mocks::{MatrixMockServer, encryption::PendingToDeviceMessages},
 };
@@ -492,6 +492,89 @@ async fn test_a_removal_that_crossed_an_invite_is_not_refused() {
     assert_eq!(group(&bob, &room_id).await.0, epoch);
 }
 
+/// A kick and a re-invite cross a join: alice
+/// takes carl's invite back, bob (who has heard) invites him again, and
+/// carl, who has heard of neither, joins and adds
+/// himself. Alice receives his join and commit before bob's invite: to
+/// her carl is out, and she refuses the commit. Then the invite arrives
+/// and carl is in the room, on an epoch bob followed and alice holds
+/// only to read. Nobody has a difference to commit.
+///
+/// Alice hears at a heads exchange that bob is on the epoch she refused
+/// and mends as for a fork; carl, whose ticket's epoch she built on,
+/// asks for a ticket again. Returns whether the three ended on one
+/// epoch (they never did before: alice stayed an epoch behind).
+async fn kick_and_re_invite_cross() -> bool {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id) = joined(&server, &queue).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    set_up(&carl).await;
+    carl.photon().top_up_key_packages().await.unwrap();
+    let all = [&alice, &bob, &carl];
+    for client in all {
+        client.photon().set_commit_delay_ms(u64::MAX / 2);
+    }
+    let hold = |client: &Client| queue.lock().unwrap().remove(client.user_id().unwrap());
+    let alice_room = alice.get_room(&room_id).unwrap();
+    alice_room.invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    settle(&server, &queue, &all).await;
+
+    alice_room.kick_user(carl.user_id().unwrap(), None).await.unwrap();
+    let kick = hold(&carl);
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    let invite = hold(&alice).expect("bob's invite, to alice");
+    let invited = hold(&carl);
+
+    carl.get_room(&room_id).unwrap().join().await.unwrap();
+    relay(&server, &queue, &alice).await;
+    relay(&server, &queue, &bob).await;
+    println!(
+        "alice refused {}, alice {:?}, bob {:?}, carl {:?}",
+        alice.photon().refusals_for_testing(),
+        group(&alice, &room_id).await,
+        group(&bob, &room_id).await,
+        group(&carl, &room_id).await
+    );
+    assert!(alice.photon().refusals_for_testing() > 0, "alice took carl's commit");
+    assert_eq!(group(&bob, &room_id).await, group(&carl, &room_id).await);
+
+    // The invite reaches alice, and everything else everyone.
+    queue.lock().unwrap().insert(alice.user_id().unwrap().to_owned(), invite);
+    relay(&server, &queue, &alice).await;
+    for late in [kick, invited].into_iter().flatten() {
+        queue.lock().unwrap().insert(carl.user_id().unwrap().to_owned(), late);
+        relay(&server, &queue, &carl).await;
+    }
+    settle(&server, &queue, &all).await;
+    for client in all {
+        client.photon().set_commit_delay_ms(0);
+    }
+    for round in 0..10 {
+        let groups = [
+            group(&alice, &room_id).await,
+            group(&bob, &room_id).await,
+            group(&carl, &room_id).await,
+        ];
+        println!("round {round}: {groups:?}");
+        if groups[0] == groups[1] && groups[1] == groups[2] && groups[0].1.len() == 3 {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        for client in all {
+            client.photon().resync().await.unwrap();
+        }
+        settle(&server, &queue, &all).await;
+    }
+    false
+}
+
+#[async_test]
+async fn test_a_kick_and_a_re_invite_that_cross_are_mended() {
+    assert!(kick_and_re_invite_cross().await);
+}
+
 /// The ancestry of the commit that a Welcome carries is added to the
 /// joiner's DAG before the Welcome's tree is validated, although the joiner
 /// did not ask for those events. Otherwise the joiner would validate the
@@ -753,10 +836,9 @@ async fn test_the_group_follows_the_room_under_any_schedule() {
                 (2..=4, Some(room)) if who != 0 => room.join().await.is_ok(),
                 (5, Some(room)) if who != 0 => room.leave().await.is_ok(),
                 (6, Some(room)) if who != whom => room.kick_user(target, None).await.is_ok(),
-                (7, Some(room)) => room
-                    .send(RoomMessageEventContent::text_plain(format!("m{step}")))
-                    .await
-                    .is_ok(),
+                (7, Some(room)) => {
+                    room.send(RoomMessageEventContent::text_plain(format!("m{step}"))).await.is_ok()
+                }
                 // The right to invite is taken from, or given back to, whoever
                 // is no admin; and the target is made one, or unmade.
                 (8, Some(room)) => {
@@ -822,7 +904,12 @@ async fn test_the_group_follows_the_room_under_any_schedule() {
             assert_eq!(joined_in(all[i], &room_id, &all).await, truth, "{i}: {context}");
             assert_eq!(group(all[i], &room_id).await, (epoch, leaves.clone()), "{i}: {context}");
         }
-        alice.get_room(&room_id).unwrap().send(RoomMessageEventContent::text_plain("after")).await.unwrap();
+        alice
+            .get_room(&room_id)
+            .unwrap()
+            .send(RoomMessageEventContent::text_plain("after"))
+            .await
+            .unwrap();
         settle(&server, &queue, &all).await;
         for (i, client) in all.iter().enumerate() {
             let reads = client.photon().holds_room_for_testing(&room_id).await

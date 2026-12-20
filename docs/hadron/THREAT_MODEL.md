@@ -88,7 +88,7 @@ Replacing a misbehaving arbiter is **open**.
 
 | Can | Cannot | Status |
 |---|---|---|
-| Read everything while a member. Fork, refuse honest commits, churn. | Add a device the room's state does not want, remove one it wants (G2, G4); roll another's leaf back to an older key. | holds; the remedy is the kick |
+| Read everything while a member. Fork, refuse honest commits, churn (staying on an epoch others refused costs each of them one commit, G10). Put a user out of the group between their member event naming a new leaf key and their commit moving the leaf (G8: a leaf behind the state may be removed), until their device adds itself again. | Add a device the room's state does not want, remove one it wants (G2, G4); roll another's leaf back to an older key. | holds; the remedy is the kick |
 | Write any event their power level allows. | Write as another user, whoever relays the event (E1). | holds |
 | Relay another's event with its content cut to the redacted form. | Alter it otherwise. | **accepted** (the first copy held wins) |
 | Prove to a third party what another member wrote (events are signed). | n/a | **accepted**: no deniability |
@@ -132,6 +132,7 @@ the leaf key, the self-signing seed and the master key.
 | Make a succession key with the master key. Against a user who never set recovery up, whose leaf has no pin: replace the leaf with it, have their devices take up a device group of its own, and so read their rooms (the shortcut of S6; `formal/composed.spthy`, the master key's witnesses). | Replace a leaf that is pinned with it, which every leaf is once recovery is set up (S5, S6). Accept an invite as the user, if the inviter shares a room with them: the invite names their leaf (G6). Where the inviter does not, it can, with the server's help: **accepted** (§5). | holds / accepted |
 | Open an invite bundle or a Welcome made with a KeyPackage from before, for as long as the server serves one and a committer claims it (it keeps the private halves; the day's grace only makes the user's own devices forget theirs). | Where the committer shares a room with the user: a package under a key the leaf has left adds nobody (G6). At first contact the committer takes what it is served. | holds / accepted at first contact |
 | Read rooms saved under the keys it held. | Read anything saved after the rotation (R5). | holds |
+| Read a room after a fork takes its user's leaf back to a key it holds (a branch from an older epoch, winning by an epoch id its committer chose, in a room with no arbiter and no witness in the leaf's line), until a member who has heard of the move mends the fork. | Stay in the tree once the fork is mended, whether or not the user has a KeyPackage to be added back by (G8), or write as the user. | **closed** (`KNOWN_ISSUES.md`). |
 | Read the device group as saved (who the user's devices are). | Any room from it (R6). | holds |
 
 In rooms that have not heard of the rotation (the far side of a

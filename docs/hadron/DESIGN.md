@@ -101,6 +101,32 @@ path derived from the leaf key.
   they close (`resolves`). A concurrent commit makes a sibling epoch,
   not an error; both stay readable. A fork is closed only by a commit (a
   *resolution*), never by a local choice. **built**
+- **A resolution holds in either order.** A commit names the branches it
+  resolves. A member that follows it before one of those branches has
+  reached it remembers the name, and holds that branch as past when its
+  commit arrives (`Epochs::advance`, G9). Otherwise two members with
+  the same commits would hold different extremities, and the one that
+  saw the branch late would mend a fork nobody else has.
+- **A refusal is a fork to whoever refused.** A commit is judged on
+  the room as its reader holds it then, so one member may refuse what
+  the others followed, for a reason that later state removes (a kick
+  and a re-invite that cross a join). Nothing judges it again. A member
+  that hears a member of the room is on an epoch it refused mends as
+  for a fork, and a device whose ticket's epoch the room built on asks
+  **built**
+- **The tree is a copy of the room's state.** The state (which no fork
+  of the group can change) says who is in the room and, where a user's
+  devices share a leaf, which key the leaf has. Each branch of a fork
+  has its own tree, and the rule that picks the winner promises nothing
+  about it: what the losing branch did is done again by the resolution,
+  which adds the members the winner lacks, removes those the state does
+  not want, and removes a leaf under a key the state has seen its user
+  leave (putting it back by a KeyPackage of theirs, or leaving their
+  device to add itself). A member put out by a resolution leaves every
+  branch it resolved, and joins again. A member signs by the key the
+  state has for them, whatever the tree has. So a new way to make a
+  branch (a late Welcome, a join on an old ticket) needs no rule of its
+  own in the fork rule. **built** (`INVARIANTS.md` G8, S20)
 - **Past epochs** are kept while they may be needed and retired by
   leaving the extremity set, not by count. **built**; **shortcut**: kept
   whole (about 5KB per member per epoch per device), delta storage is

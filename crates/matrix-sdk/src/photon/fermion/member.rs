@@ -650,9 +650,11 @@ impl Photon {
                                     let kept = device.as_ref().is_some_and(|d| {
                                         wanted.devices.contains_key(d) && seen.contains(&d.0)
                                     });
+                                    let behind =
+                                        !wanted.follows_named_leaf(&named, &m.credential);
                                     let wanted =
                                         wanted.bound(&m.credential, &m.signature_key).is_some();
-                                    LeafFacts { index: m.index.u32(), device, kept, wanted }
+                                    LeafFacts { index: m.index.u32(), device, kept, wanted, behind }
                                 })
                                 .collect(),
                             adds: staged
@@ -770,7 +772,12 @@ impl Photon {
                 }
                 self.with_loaded(|mls| {
                     if still_wanted {
-                        mls.leave_branch(room_id, &base);
+                        // And every branch the commit resolved: the room
+                        // goes on from it, without us until we add
+                        // ourselves again.
+                        for epoch in std::iter::once(&base).chain(&resolves) {
+                            mls.leave_branch(room_id, epoch);
+                        }
                     } else {
                         mls.drop_group(room_id);
                     }
@@ -843,6 +850,9 @@ pub(crate) struct LeafFacts {
     pub(crate) device: Option<LeafDevice>,
     pub(crate) kept: bool,
     pub(crate) wanted: bool,
+    /// It is under a key the room's state, where the commit sits, has
+    /// seen its user leave.
+    pub(crate) behind: bool,
 }
 
 /// A leaf a commit adds: the device its credential names, and whether it
@@ -897,6 +907,10 @@ pub(crate) fn judge(facts: &CommitFacts) -> Option<&'static str> {
     // Members who refused the branch on what they knew then and members
     // who followed it come back together on such a commit, as a fork.
     let stay = || leaves.iter().filter(|leaf| !removes.contains(&leaf.index));
+    // One leaf per user: a leaf behind the key the room's state has for
+    // it is not a leaf the state wants, and may be removed (G8). Whoever
+    // removes it adds it again where its user has a KeyPackage; where
+    // not, their device adds itself.
     let mends = stay().all(|leaf| leaf.wanted)
         && stay().enumerate().all(|(at, leaf)| stay().take(at).all(|l| l.device != leaf.device));
     if facts.tainted_base && !mends {
@@ -920,11 +934,11 @@ pub(crate) fn judge(facts: &CommitFacts) -> Option<&'static str> {
         Some("adds a device in an external commit")
     } else if adds.iter().any(|add| !add.wanted) {
         Some("adds a leaf not bound to a device the room wants")
-    } else if adds.iter().any(|add| leaves.iter().any(|leaf| leaf.device == add.device)) {
+    } else if adds.iter().any(|add| stay().any(|leaf| leaf.device == add.device)) {
         Some("adds a device already in the group")
     } else if removes
         .iter()
-        .any(|&index| !own_old_leaf(index) && leaf(index).is_some_and(|l| l.kept))
+        .any(|&index| !own_old_leaf(index) && leaf(index).is_some_and(|l| l.kept && !l.behind))
     {
         Some("removes a device the room wants")
     } else {
