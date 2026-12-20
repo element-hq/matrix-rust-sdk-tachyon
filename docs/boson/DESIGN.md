@@ -228,10 +228,12 @@ which answers if it is the arbiter and otherwise relays over federation
 browser never talks to a foreign server). The report carries the names of
 the commit's base, the epoch it starts and the epochs it resolves. The
 arbiter appends the commit to the room's log and returns its *ruling*:
-signed JSON, `{room_id, index, canonical, prev, ts}` under the arbiter's
-federation signing key, where `index` counts the room's rulings from
-zero, `canonical` names the commit, and `prev` is the hash of the
-previous ruling. A commit reported twice gets the ruling it has.
+signed JSON, `{room_id, index, canonical, base, prev, ts}` under the
+arbiter's federation signing key, where `index` counts the room's
+rulings from zero, `canonical` names the commit, `base` the epoch it was
+reported as built on, and `prev` is the hash of the previous ruling. A
+commit reported twice gets the ruling it has, while that is among the
+room's last 64.
 
 The commit is sent with its ruling embedded in its event, so the ruling
 reaches every member that receives the commit, whoever sent it. A member
@@ -280,7 +282,16 @@ refused in turn, so a branch of any depth is resolved by one commit,
 unless it *mends* the branch: every leaf it leaves is bound to a device
 the room wants, each to its own. Such a commit stands as any other and
 its epoch is an extremity, so the branch joins a fork and is resolved as
-one. The
+one. A branch is mended only if it was refused on what the
+room's state said when it was judged (a signer or an added leaf the room
+did not want, a removed leaf it did), which members may have read
+differently. One refused for what every member refuses alike (a device
+let into a device group by nobody, a leaf moved to a key it may not give
+way to, a proposal that is not inspected, a seal moved off its base's) is
+never mended, and one that removed a wanted device's leaf is mended only
+by a commit after which that device has a leaf again, under the key the
+room's state has for it: else a second commit on a refused one would
+stand with what was refused still in it. The
 delay is what keeps an honest early refusal from being resolved away.
 
 Mending is what brings back together members who judged a commit on
@@ -341,8 +352,9 @@ every client. Who is in the group, and who may change it, is room state,
 so every member of an epoch must read the same state for it.
 
 The *seal* gives them that. The seal is the state heads of the commit event
-that opened the winning epoch, and the *sealed state* is the room state
-at those heads. A state event counts if that committer saw it (it is an
+that opened the winning epoch, which the commit also sets in the group's
+context (extension `0xf5ea`) and members read from there, and the
+*sealed state* is the room state at those heads. A state event counts if that committer saw it (it is an
 ancestor of the seal), if it was built on the sealed state (a head of its
 own descends from the seal), or if the sealed state authorises it (its
 sender may still send it there, by the ordinary auth rules). Any other is
@@ -453,8 +465,9 @@ partition keeps chatting in its epoch but membership is frozen: a kick or
 invite is refused while the arbiter does not answer, rather than shown as
 done while the kicked leaf still reads the room, and a member that holds
 a kick but not yet its commit sends nothing in between. A member further
-behind than the arbiter's retention cannot catch up and must be removed
-and re-added.
+behind than the arbiter's retention cannot catch up; it reads on past
+what the log no longer holds, and asking to be removed and re-added is
+not built.
 
 The alternative, a Delivery Service proper (the arbiter holding the
 group's public state and applying every commit to it, so that it can
