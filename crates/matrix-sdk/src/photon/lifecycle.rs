@@ -5,7 +5,8 @@
 //! out like any other, and an invite bundle to the invitee carrying the
 //! room's whole state DAG, since the invitee has no other way to learn the
 //! room (sent first, so the room exists on their side when the fan-out
-//! reaches them). The bundle is Olm-encrypted. The invitee verifies
+//! reaches them). The bundle is Olm-encrypted, or in a hadron room with one
+//! leaf per user sealed to a KeyPackage of the invitee. The invitee verifies
 //! the bundle, renders an invite shell, and on join authors a join on the
 //! heads it knows and injects the history it has.
 
@@ -61,6 +62,18 @@ impl Photon {
         name: Option<&str>,
         vanilla_mls: bool,
     ) -> Result<OwnedRoomId> {
+        self.create_room_as(name, vanilla_mls, false).await
+    }
+
+    /// [`Self::create_room_with`]. `devices` makes our device group (hadron
+    /// with one leaf per user): a room of our own devices, whose MLS group
+    /// holds a leaf for each of them.
+    pub(crate) async fn create_room_as(
+        &self,
+        name: Option<&str>,
+        vanilla_mls: bool,
+        devices: bool,
+    ) -> Result<OwnedRoomId> {
         #[cfg(not(feature = "experimental-fermion"))]
         let _ = vanilla_mls;
         #[cfg(feature = "experimental-fermion")]
@@ -71,13 +84,27 @@ impl Photon {
             .server_name()
             .to_owned();
         let me = self.member_id().await?;
-        let signer = self.signer(&me).await?;
+        #[cfg(feature = "experimental-fermion")]
+        if !devices {
+            self.require_pin().await?;
+        }
+        // Our device group has a leaf per device, so no shared leaf key
+        // signs its events: the self-signing key vouches for the signer.
+        let signer = match devices {
+            true => self.self_signing_signer(&me).await?,
+            false => self.signer(None, &me).await?,
+        };
         let signer = signer.as_ref();
         let my_member = self.my_member_content(MembershipState::Join).await?;
         let mut create = RoomCreateEventContent::new_v11();
         create.room_version = ROOM_VERSION;
+        #[cfg(feature = "experimental-fermion")]
+        if devices {
+            create.room_type = Some(super::fermion::shared::DEVICES_TYPE.into());
+        }
         // No member event precedes the create event, so it carries its
         // sender's signing-key delegation itself.
+        let create = serde_json::to_value(&create)?;
         let mut create = serde_json::value::to_raw_value(&create)?;
         if let Some(signer) = signer {
             create = signer.delegate(&create)?;
@@ -121,12 +148,14 @@ impl Photon {
         let room_id = dag.room_id().to_owned();
         let all: Vec<Pdu> = dag.linearize()?.into_iter().cloned().collect();
         #[cfg(feature = "experimental-fermion")]
-        self.create_group(&room_id, vanilla_mls).await?;
+        self.create_group(&room_id, vanilla_mls, devices).await?;
         self.insert_dag(dag).await?;
         self.inject(&room_id, &all.iter().collect::<Vec<_>>()).await?;
         info!(%room_id, "photon: created room");
         #[cfg(feature = "experimental-fermion")]
-        self.save_snapshots_later();
+        if !devices {
+            self.save_snapshots_later();
+        }
         Ok(room_id)
     }
 
@@ -149,7 +178,21 @@ impl Photon {
         }
         let reached =
             if is_member_key(&member) { vec![Locator::matrix(user_id)] } else { Vec::new() };
-        let content = member_content(MembershipState::Invite, None, &reached);
+        #[allow(unused_mut)]
+        let mut content = member_content(MembershipState::Invite, None, &reached);
+        #[cfg(feature = "experimental-fermion")]
+        if self.shared_in(room_id).await
+            && let Some(leaf) = self.known_leaf(&member, user_id).await?
+        {
+            content[identity::INVITED_LEAF] = leaf.into();
+        }
+        // One leaf per user: a KeyPackage of theirs, which the bundle and
+        // their Welcome are sealed to. Without one there is no invite.
+        #[cfg(feature = "experimental-fermion")]
+        let package = match self.shared_in(room_id).await {
+            true => Some(self.invited_package(&member, user_id).await?),
+            false => None,
+        };
         let _one_epoch = self.state().sending.lock().await;
         let (invite, recipients) =
             self.author(room_id, "m.room.member", Some(member.as_str()), &content).await?;
@@ -162,6 +205,13 @@ impl Photon {
         let bundle = PhotonInviteContent { room_id: room_id.to_owned(), events, group };
         self.send_to_users(&[user_id.to_owned()], PhotonInviteContent::TYPE, &bundle).await?;
         self.fan_out(&recipients, &invite).await?;
+        drop(_one_epoch);
+        #[cfg(feature = "experimental-fermion")]
+        if let Some(package) = package
+            && let Err(error) = self.add_invited(room_id, user_id, package).await
+        {
+            warn!(%room_id, %user_id, ?error, "hadron: could not add the invited user's leaf");
+        }
         Ok(())
     }
 
@@ -184,7 +234,10 @@ impl Photon {
         // Hadron: we add ourselves to the group by an external commit sent
         // with the join.
         #[cfg(feature = "experimental-fermion")]
-        if self.hadron(room_id).await {
+        if self.hadron(room_id).await
+            // One leaf per user: whoever invited us added our leaf already.
+            && !(self.shared_in(room_id).await && self.in_group(room_id).await?)
+        {
             return self.join_externally(room_id).await;
         }
         #[cfg(feature = "experimental-fermion")]

@@ -48,6 +48,9 @@ pub(crate) struct Parked {
     pub(super) future: Mutex<Vec<super::transport::Waiting>>,
 }
 
+/// Why a commit from our own leaf was left for later.
+const AWAITS_LEAF_KEY: &str = "awaits our leaf's key from the device that committed";
+
 impl Photon {
     /// A Welcome arrived over Olm. The Olm sender device must be the one
     /// whose leaf signed the Welcome ([`Self::join_group`]); nothing in the
@@ -209,7 +212,7 @@ impl Photon {
                     return Ok(None);
                 };
                 if !committer_users.contains(&signed_by.0)
-                    || signed_by != (device.user_id().to_owned(), device.device_id().to_owned())
+                    || signed_by != wanted.leaf_of(device.user_id(), device.device_id())
                 {
                     debug!(%room_id, "fermion: dropping a welcome: not signed by its sender");
                     return Ok(None);
@@ -448,20 +451,27 @@ impl Photon {
         // keep us off the very epoch that moves it (when a kick and a
         // re-invite cross, say). Whoever is removed wrongly this way is
         // added back by the next reconcile.
-        let seen = self
+        // And what their member events said there of each user's leaf: a
+        // leaf new to the group must follow from it.
+        let (seen, said) = self
             .with_dag(room_id, |dag| {
                 let state = dag.state_at(&pdu.prev_state_events)?;
-                identity::member_users_in(
-                    dag,
-                    &state,
-                    &[
-                        ruma::events::room::member::MembershipState::Join,
-                        ruma::events::room::member::MembershipState::Invite,
-                    ],
-                )
+                Ok((
+                    identity::member_users_in(
+                        dag,
+                        &state,
+                        &[
+                            ruma::events::room::member::MembershipState::Join,
+                            ruma::events::room::member::MembershipState::Invite,
+                        ],
+                    )?,
+                    identity::leaves_said_in(dag, &state)?,
+                ))
             })
             .await?
             .unwrap_or_default();
+        // Our device group: what a device new to it is let in by.
+        let devices = self.is_device_group(room_id).await;
         let epoch = content.epoch;
         // A logged commit's epoch is named by its entry, the ciphertext's
         // hash (see `Epochs::vanilla`).
@@ -503,12 +513,21 @@ impl Photon {
                         let message = DmlsMessageIn { epoch: base.clone(), message };
                         let processed = match group.process_message(provider, message) {
                             Ok(processed) => processed,
+                            // One leaf per user: a commit by another device
+                            // of ours, whose leaf key has not reached us.
+                            Err(dmls::wrappers::ProcessDmlsMessageError::ProcessMessageError(
+                                ProcessMessageError::InvalidCommit(StageCommitError::OwnCommit),
+                            )) => return Ok((Err((AWAITS_LEAF_KEY.into(), None, Vec::new())), false)),
                             Err(error) => {
                                 return Ok((Err((error.to_string(), None, Vec::new())), false));
                             }
                         };
                         let signer = device_of(processed.credential());
                         let external = matches!(processed.sender(), Sender::NewMemberCommit);
+                        let processed_sender = match processed.sender() {
+                            Sender::Member(index) => Some(*index),
+                            _ => None,
+                        };
                         let bound = match processed.sender() {
                             Sender::Member(index) => group
                                 .member_at(*index)
@@ -551,6 +570,37 @@ impl Photon {
                         // Only what is inspected below may ride in a commit:
                         // an UpdateOther could roll a leaf back to an old
                         // key, extensions and PSKs are not ours to take.
+                        // One leaf per user: the leaf this commit leaves
+                        // its signer with must be one the leaf it had may
+                        // give way to (`succeeds`).
+                        let was = match processed_sender {
+                            Some(index) => group.member_at(index),
+                            None => group.members().find(|m| device_of(&m.credential) == signer),
+                        };
+                        let usurps = match (&was, staged.update_path_leaf_node()) {
+                            (Some(was), Some(leaf)) => {
+                                !super::succeeds(&was.credential, leaf.credential())
+                            }
+                            _ => false,
+                        };
+                        // Our device group: a device with no leaf there
+                        // comes in by the say-so of one that has, as the
+                        // commit found the group (`shared::admitted`).
+                        let unadmitted = match &signer {
+                            Some(joiner) if devices && external && was.is_none() => {
+                                !super::shared::admits(
+                                    content.admit.as_ref(),
+                                    joiner,
+                                    room_id,
+                                    &wanted,
+                                    |by| {
+                                        let by = Some((joiner.0.clone(), by.to_owned()));
+                                        group.members().any(|m| device_of(&m.credential) == by)
+                                    },
+                                )
+                            }
+                            _ => false,
+                        };
                         let uninspected = staged.queued_proposals().any(|queued| {
                             !matches!(
                                 queued.proposal(),
@@ -568,6 +618,17 @@ impl Photon {
                             Some("continues a branch we refused")
                         } else if bound.is_none() {
                             Some("from a device the room does not want")
+                        } else if unadmitted {
+                            Some("joins our device group on no device's say-so")
+                        } else if usurps {
+                            Some("moves a user's leaf to a key it may not give way to")
+                        } else if external
+                            && was.is_none()
+                            && staged
+                                .update_path_leaf_node()
+                                .is_some_and(|leaf| !wanted.follows_said(&said, leaf.credential()))
+                        {
+                            Some("joins with a leaf the user's member event does not lead to")
                         } else if uninspected {
                             Some("carries a proposal fermion does not use")
                         } else if external
@@ -583,6 +644,7 @@ impl Photon {
                             let leaf = add.add_proposal().key_package().leaf_node();
                             let key = leaf.signature_key().as_slice();
                             !wanted.accepts(leaf.credential(), key)
+                                || !wanted.follows_said(&said, leaf.credential())
                         }) {
                             Some("adds a leaf not bound to a device the room wants")
                         } else if staged.add_proposals().any(|add| {
@@ -634,6 +696,9 @@ impl Photon {
                         }
                     },
                 )?;
+                // Not refused: tried again when the key arrives (`on_leaf_key`).
+                let outcome = outcome
+                    .filter(|o| !matches!(o, Err((reason, ..)) if reason == AWAITS_LEAF_KEY));
                 if let (Some(epoch), Some(held)) = (joined, mls.epochs.get_mut(room_id)) {
                     held.note_external(epoch);
                     mls.epochs_dirty = true;

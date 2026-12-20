@@ -52,6 +52,16 @@ impl Client {
         Ok(room_id.to_string())
     }
 
+    /// Hadron: one MLS leaf per user, shared by their devices. Call before
+    /// [`Self::photon_enable`], then set recovery up
+    /// (`Encryption::enable_recovery`) before creating or joining a room:
+    /// a user's leaf goes into no room without a succession key. A no-op
+    /// without hadron.
+    pub fn photon_share_leaf(&self) {
+        #[cfg(feature = "experimental-hadron")]
+        self.inner.photon().share_leaf();
+    }
+
     /// Announce our extremities of every photon room to its members, so
     /// peers that are behind (or new devices) fetch what they lack. Call once
     /// syncing has started, then every minute or so.

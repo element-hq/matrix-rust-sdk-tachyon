@@ -13,7 +13,9 @@
 // - module paths, and `Event` being the photon `Pdu` (which derefs to its wire
 //   fields, and whose room id is a method, `room_id()`);
 // - neutrino's unit tests are left out (they need its `EventBuilder`);
-// - the code is formatted with this repository's rustfmt settings.
+// - the code is formatted with this repository's rustfmt settings;
+// - `StateProvider::supersedes`, and its use at the end of
+//   `state_res::mainline_sort`, are additions that neutrino does not have.
 
 #![allow(
     missing_docs,
@@ -85,6 +87,14 @@ pub trait StateProvider {
         _event_id: &EventId,
     ) -> Result<Option<StateMap<OwnedEventId>>, StateResError> {
         Ok(None)
+    }
+
+    /// Whether `later` must win over `earlier` (two conflicting events for
+    /// one state key): for events whose content itself establishes which
+    /// came later. Must be a strict partial order.
+    /// Not part of neutrino.
+    fn supersedes(&self, _later: &Event, _earlier: &Event) -> bool {
+        false
     }
 }
 

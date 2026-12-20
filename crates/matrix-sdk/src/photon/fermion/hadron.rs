@@ -75,6 +75,23 @@ use crate::{
 
 /// The account data event listing the user's rooms, sealed.
 const ROOMS_TYPE: &str = "org.matrix.experimental.hadron.rooms";
+/// The account data event holding our device group as saved (where a
+/// user's devices share a leaf), sealed under the pointer key
+/// ([`Photon::pointer_key`]). It is all a new device can open before a
+/// device of ours has given it the leaf's key.
+const DEVICES_SNAPSHOT_TYPE: &str = "org.matrix.experimental.hadron.devices";
+/// HPKE's `info` for the wrapped snapshot key, and the label the
+/// succession key's seal key pair is derived with ([`succession_seal`]).
+const WRAP_LABEL: &[u8] = b"org.matrix.experimental.hadron.snapshot_key";
+
+/// The HPKE key pair derived from a succession key's `seed`: what is
+/// sealed to the succession key ([`Wrapped`]) is opened with it.
+pub(super) fn succession_seal(seed: &[u8]) -> Option<HpkeKeyPair> {
+    super::new_crypto()
+        .derive_hpke_keypair(super::CIPHERSUITE.hpke_config(), &[WRAP_LABEL, seed].concat())
+        .ok()
+}
+
 /// The prefix of the account data event type of a room's snapshot (its
 /// state DAG and ticket, sealed). An HMAC of the room id under the
 /// snapshot key follows ([`room_type`]), so the server holding it cannot
@@ -304,16 +321,53 @@ impl Photon {
         };
         let arbiter = self.arbiter(room_id).await?;
         let base = DmlsEpoch(ticket.epoch.as_bytes().to_vec());
-        let (commit, number, epoch) =
-            self.external_commit_with(room_id, ticket, &wanted, &me, &base).await?;
+        let devices = self.is_device_group(room_id).await;
+        // Where a user's devices share a leaf, the tree may hold our leaf
+        // under a key ours does not succeed (another device of ours made
+        // it and none gave it to us). Members then accept only a line the
+        // succession key vouches for (`succeeds`): the recovery credential
+        // of `docs/hadron/VIRTUAL_CLIENTS.md` §4. That key is in secret
+        // storage, so this fails until the user unlocks it
+        // (`unlock_succession_key`).
+        //
+        // Our device group is joined only on the signature of a device
+        // that is already in it (`shared::admitted`).
+        let admit = match devices {
+            true => Some(self.own_admit(room_id).await?),
+            false => None,
+        };
+        let mut fresh = false;
+        let built = loop {
+            let built = self
+                .external_commit_with(room_id, ticket, &wanted, &me, &base, admit.as_ref())
+                .await?;
+            match built {
+                Some(built) => break built,
+                None if !fresh => {
+                    info!(%room_id, "hadron: our leaf is under a key ours does not follow; vouching for a new one");
+                    let (signer, identity) = self.shared_signer(super::now_ms()).await?;
+                    fresh = true;
+                    self.with_loaded(|mls| Ok(mls.adopt_leaf_key(signer, identity))).await?;
+                }
+                None => return Err(mls_err("could not make a leaf the room would take")),
+            }
+        };
+        let (commit, number, epoch, _) = built;
+        if !devices {
+            self.require_pin().await?;
+        }
         let names = (ticket.name.clone(), commit_name(&commit));
+        let admit = admit.flatten();
         self.external_commit_send(
-            room_id, ticket, arbiter, device_id, commit, number, epoch, names,
+            room_id, ticket, arbiter, device_id, commit, number, epoch, names, admit,
         )
         .await
     }
 
-    /// Build the external commit: its bytes, its epoch number and id.
+    /// Build the external commit: its bytes, its epoch number and id, and
+    /// the signature key of the leaf of ours it replaced, if any. `None`
+    /// if our leaf would replace one it does not succeed.
+    #[allow(clippy::too_many_arguments)]
     async fn external_commit_with(
         &self,
         room_id: &RoomId,
@@ -321,8 +375,13 @@ impl Photon {
         wanted: &super::Wanted,
         me: &UserId,
         base: &DmlsEpoch,
-    ) -> Result<(Vec<u8>, u64, DmlsEpoch)> {
+        admit: Option<&Option<super::shared::Admit>>,
+    ) -> Result<Option<(Vec<u8>, u64, DmlsEpoch, Option<Vec<u8>>)>> {
+        let devices = admit.is_some();
+        let usurper = self.state().fermion.usurper.load(std::sync::atomic::Ordering::Relaxed);
+        let unvetted = self.state().fermion.unvetted.load(std::sync::atomic::Ordering::Relaxed);
         self.with_loaded(|mls| {
+            let usurps = std::cell::Cell::new(false);
             let message = MlsMessageIn::tls_deserialize_exact(ticket.group_info.as_bytes())
                 .map_err(mls_err)?;
             let MlsMessageBodyIn::GroupInfo(group_info) = message.extract() else {
@@ -331,16 +390,64 @@ impl Photon {
             if *group_info.group_id() != group_id(room_id) {
                 return Err(mls_err("a ticket for another room's group"));
             }
+            let (signer, credential) = mls.leaf_as(devices);
+            // Where a user's devices share a leaf, the tree may already
+            // hold our user's leaf (made by another device of ours): our
+            // commit replaces it.
+            let ours =
+                super::device_of(&credential.credential).filter(|(_, d)| *d == super::SHARED);
+            let own = credential.credential.clone();
+            let there = std::cell::RefCell::new(BTreeSet::new());
+            let was = std::cell::RefCell::new(None);
             let (group, commit) = DmlsGroup::join_by_external_commit_replacing(
                 &mls.provider,
-                &mls.signer,
+                signer,
                 group_info,
                 &join_config(),
-                mls.credential(),
-                &|_| false,
+                credential,
+                &|member| {
+                    there.borrow_mut().extend(super::device_of(&member.credential));
+                    let replaced = ours.is_some() && super::device_of(&member.credential) == ours;
+                    if replaced && !super::succeeds(&member.credential, &own) {
+                        usurps.set(true);
+                    }
+                    if replaced {
+                        *was.borrow_mut() = Some(member.signature_key.clone());
+                    }
+                    replaced
+                },
             )
             .map_err(mls_err)?;
             let epoch = group.derive_epoch_id(mls.provider.crypto()).map_err(mls_err)?;
+            if usurps.get() && !usurper {
+                let _ = mls
+                    .provider
+                    .storage
+                    .storage_provider_for_epoch(epoch.clone())
+                    .delete_epoch_data();
+                return Ok(None);
+            }
+            // Joining our device group: its members refuse the commit
+            // unless a device with a leaf in this tree signed for us,
+            // and a refused commit would leave us alone on an epoch of
+            // our own. So none is made until we are admitted.
+            let there = there.into_inner();
+            if let (Some(admit), Some(joiner)) = (admit, super::device_of(&own))
+                && !unvetted
+                && !there.contains(&joiner)
+                && !super::shared::admits(admit.as_ref(), &joiner, room_id, wanted, |by| {
+                    there.contains(&(joiner.0.clone(), by.to_owned()))
+                })
+            {
+                let _ = mls
+                    .provider
+                    .storage
+                    .storage_provider_for_epoch(epoch.clone())
+                    .delete_epoch_data();
+                return Err(Error::NotAuthorized(
+                    "no device of ours has let this one in (`admit_device`)".into(),
+                ));
+            }
             if !group.members().all(|m| wanted.accepts(&m.credential, &m.signature_key)) {
                 let _ = mls
                     .provider
@@ -366,7 +473,7 @@ impl Photon {
             if let Some(sealed_by) = &ticket.sealed_by {
                 held.opened.push((base.clone(), sealed_by.clone()));
             }
-            Ok((commit, number, epoch))
+            Ok(Some((commit, number, epoch, was.into_inner())))
         })
         .await
     }
@@ -384,6 +491,7 @@ impl Photon {
         number: u64,
         epoch: DmlsEpoch,
         names: (String, String),
+        admit: Option<super::shared::Admit>,
     ) -> Result<Pdu> {
         let ruling = match &arbiter {
             Some(arbiter) => match self.report(room_id, arbiter, &names, &[], None).await {
@@ -404,6 +512,7 @@ impl Photon {
             resolves: Vec::new(),
             ruling: ruling.clone(),
             joiner: Some(device_id),
+            admit,
         };
         let pdu = self.build_event(room_id, COMMIT_TYPE, None, &content).await?;
         self.stamp_own(room_id, &pdu.event_id, Some(&epoch)).await?;
@@ -648,15 +757,38 @@ impl Photon {
         Ok(Some(mac.finalize().into_bytes().to_vec()))
     }
 
-    /// The snapshot key: the key we save our rooms under (the pointer
-    /// key).
-    pub(crate) async fn snapshot_key(&self) -> Result<Option<Vec<u8>>> {
-        self.pointer_key().await
+    /// Whether our rooms are saved under a key derived from the leaf's
+    /// key, and our device group separately under the pointer key: so
+    /// where a user's devices share a leaf, unless a test set the key.
+    fn two_keys(&self) -> bool {
+        #[cfg(any(test, feature = "testing"))]
+        if self.state().fermion.hadron.test_key.lock().unwrap().is_some() {
+            return false;
+        }
+        self.shared_leaf()
     }
 
-    /// Every key that may open what our devices saved.
+    /// The snapshot key: the key we save our rooms under. Where a user's
+    /// devices share a leaf it is derived from the key our leaf signs
+    /// with, so it changes when a device leaves the account, and a device
+    /// has it once a device of ours has given it the leaf's key
+    /// (`docs/hadron/INVARIANTS.md` R5). Otherwise it is the pointer key.
+    pub(crate) async fn snapshot_key(&self) -> Result<Option<Vec<u8>>> {
+        if !self.two_keys() {
+            return self.pointer_key().await;
+        }
+        Ok(self.with_loaded(|mls| mls.leaf_secrets(KEY_LABEL)).await?.into_iter().next())
+    }
+
+    /// Every key that may open what our devices saved: the snapshot key,
+    /// those derived from the keys our leaf signed with earlier, and the
+    /// one account data keeps wrapped, if we can unwrap it.
     async fn snapshot_keys(&self) -> Result<Vec<Vec<u8>>> {
-        Ok(self.snapshot_key().await?.into_iter().collect())
+        if !self.two_keys() {
+            return Ok(self.pointer_key().await?.into_iter().collect());
+        }
+        let keys = self.with_loaded(|mls| mls.leaf_secrets(KEY_LABEL)).await?;
+        Ok(keys)
     }
 
     /// The list of our saved rooms and the key it opened under. `None`:
@@ -675,6 +807,15 @@ impl Photon {
         Ok(Some(None))
     }
 
+    /// Whether account data holds a device group of ours.
+    pub(crate) async fn device_group_is_saved(&self) -> Result<bool> {
+        if !self.two_keys() {
+            return Ok(false);
+        }
+        let event_type = GlobalAccountDataEventType::from(DEVICES_SNAPSHOT_TYPE);
+        Ok(self.client.account().fetch_account_data(event_type).await?.is_some())
+    }
+
     /// Save our rooms now rather than at the next resync: we just joined
     /// or made one, and a device of ours that logs in before then would
     /// not find it (one that logs in with the recovery key and has no
@@ -690,6 +831,12 @@ impl Photon {
                 warn!(?error, "hadron: could not save our rooms");
             }
         });
+    }
+
+    /// Look in account data for our rooms again at the next resync: we
+    /// were given a key that may open them.
+    pub(crate) fn restore_rooms_again(&self) {
+        self.state().fermion.hadron.restored.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test access: seal snapshots under `key` (32 bytes), for clients
@@ -734,6 +881,8 @@ impl Photon {
             return Ok(());
         }
         let Some(key) = self.snapshot_key().await? else { return Ok(()) };
+        self.ensure_device_group().await?;
+        let two_keys = self.two_keys();
         let listed = match self.open_index().await? {
             None => RoomIndex::default(),
             Some(Some((_, listed))) => listed,
@@ -754,7 +903,12 @@ impl Photon {
         for room in self.client.joined_rooms().into_iter().filter(|r| r.is_photon()) {
             let room_id = room.room_id();
             let Some(ticket) = self.ticket(room_id).await? else { continue };
-            rooms.insert(room_id.to_owned());
+            // Our device group is saved separately, under the pointer key,
+            // so a device with only the self-signing key can find it.
+            let apart = two_keys && self.is_device_group(room_id).await;
+            if !apart {
+                rooms.insert(room_id.to_owned());
+            }
             let Some(heads) = self.with_dag(room_id, |dag| Ok(dag.state_extremities())).await?
             else {
                 continue;
@@ -768,7 +922,12 @@ impl Photon {
                 events: self.state_wires(room_id).await?,
                 group: ticket,
             };
-            self.put_sealed(&key, &room_type(&key, room_id), &snapshot).await?;
+            if apart {
+                let Some(pointer) = self.pointer_key().await? else { continue };
+                self.put_sealed(&pointer, DEVICES_SNAPSHOT_TYPE, &snapshot).await?;
+            } else {
+                self.put_sealed(&key, &room_type(&key, room_id), &snapshot).await?;
+            }
             debug!(%room_id, events = snapshot.events.len(), "hadron: saved the room to account data");
             self.state().fermion.hadron.saved.lock().await.0.insert(room_id.to_owned(), mark);
         }
@@ -803,6 +962,36 @@ impl Photon {
             return Err(Error::Mls("no cross-signing keys to open the saved rooms with".into()));
         }
         let mut restored = 0;
+        let mut shared = Vec::new();
+        // Our device group first, opened with the pointer key (the one
+        // key a new device has). The rooms open once a device of ours
+        // there has given us the leaf's key, or with the succession key.
+        // We try again if we hold the device group's room but are not in
+        // its MLS group: no device of ours had admitted us when we first
+        // looked.
+        let outside = match self.device_group().await {
+            Some(group) => !self.in_group(&group).await?,
+            None => true,
+        };
+        if self.two_keys()
+            && outside
+            && let Some(pointer) = self.pointer_key().await?
+        {
+            match self.get_sealed::<RoomSnapshot>(&pointer, DEVICES_SNAPSHOT_TYPE).await {
+                // Take it up only if a device of ours that we trust
+                // admitted us to this very group (`own_admit`): the saved
+                // copy is whatever was written last, by anyone able to.
+                Ok(Some(snapshot)) if self.own_admit(&snapshot.room_id).await?.is_none() => {
+                    info!("hadron: no device of ours has let this one into our device group yet");
+                }
+                Ok(Some(snapshot)) => {
+                    let room_id = snapshot.room_id.clone();
+                    restored += usize::from(self.take_up(&room_id, snapshot, &mut shared).await?);
+                }
+                Ok(None) => {}
+                Err(error) => warn!(?error, "hadron: could not open our saved device group"),
+            }
+        }
         let listed = match self.open_index().await? {
             Some(Some((_, listed))) => listed,
             _ => RoomIndex::default(),
@@ -824,15 +1013,32 @@ impl Photon {
                 warn!(%room_id, "hadron: could not open a saved room");
                 continue;
             };
-            restored += usize::from(self.take_up(&room_id, snapshot).await?);
+            restored += usize::from(self.take_up(&room_id, snapshot, &mut shared).await?);
+        }
+        for (room_id, ticket) in shared {
+            self.store_ticket(&room_id, &ticket).await?;
+            self.rejoin(&room_id, ticket).await;
+            restored += 1;
+        }
+        // A device group we just started (a recovery with nobody to ask)
+        // is saved at once, while we still hold the key that opens the
+        // saved rooms.
+        if self.ensure_device_group().await? {
+            self.save_snapshots().await?;
         }
         Ok(restored)
     }
 
     /// Take up a room as saved: adopt its state DAG if we do not hold it,
-    /// then enter its group. Returns whether we went on to join by an
-    /// external commit.
-    async fn take_up(&self, room_id: &RoomId, snapshot: RoomSnapshot) -> Result<bool> {
+    /// then enter its group. A room where we share a leaf is pushed onto
+    /// `shared` instead, for the caller to ask our devices for the leaf.
+    /// Returns whether we went on to join by an external commit.
+    async fn take_up(
+        &self,
+        room_id: &RoomId,
+        snapshot: RoomSnapshot,
+        shared: &mut Vec<(OwnedRoomId, GroupTicket)>,
+    ) -> Result<bool> {
         let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
         let member = self.member_id().await?;
         let held = self.with_dag(room_id, |_| Ok(())).await?.is_some();
@@ -858,6 +1064,12 @@ impl Photon {
             return Ok(false);
         }
         info!(%room_id, "hadron: took up a room from account data");
+        // Our device group is not a room with a shared leaf: this device
+        // joins it below, with a leaf of its own.
+        if self.shared_in(room_id).await {
+            shared.push((room_id.to_owned(), snapshot.group));
+            return Ok(false);
+        }
         self.rejoin(room_id, snapshot.group).await;
         Ok(true)
     }

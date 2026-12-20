@@ -18,14 +18,16 @@
 //! after every use), this device's MLS signing key and credential, the
 //! loaded groups and the epochs each room holds ([`Epochs`]: its
 //! extremities, the partitions it retains, the rulings it verified), the
-//! check that binds a leaf to a Matrix device ([`verify_identity`]), and the
-//! group configuration.
+//! checks that bind a leaf to a Matrix device or user ([`verify_identity`],
+//! [`verify_shared`]), and the group configuration.
 //!
 //! The submodules: [`keys`] publishes and claims KeyPackages, [`arbiter`]
 //! builds commits and reports them to the arbiter, [`member`] joins from a
 //! Welcome and validates and applies commits, [`transport`] carries room
 //! traffic as MLS application messages, and [`blob`] packs payloads too big
-//! to send inline.
+//! to send inline. [`hadron`], [`shared`] and [`inbox`] add joins by
+//! external commit, one leaf per user and the sealed inbox
+//! (`docs/hadron/DESIGN.md`).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -78,6 +80,10 @@ const INDEX_KEY: &[u8] = b"fermion/mls";
 const SIGNER_KEY: &[u8] = b"fermion/signer";
 const IDENTITY_KEY: &[u8] = b"fermion/identity";
 const KEY_PACKAGES_KEY: &[u8] = b"fermion/key_packages";
+/// One leaf per user: the signing keys our user's shared leaf uses or used
+/// in some room, with their identities. The key new leaves are made with is
+/// stored last.
+const LEAF_KEYS_KEY: &[u8] = b"hadron/leaf_keys";
 
 /// How long a fallback KeyPackage's private keys outlive the upload of
 /// its successor: long enough for a Welcome encrypted to it on the way to
@@ -542,16 +548,133 @@ pub(crate) struct Mls {
     epochs_dirty: bool,
     /// When the ratchets' expired message keys were last swept.
     swept_at: u64,
+    /// One leaf per user: this device, to find its slot in our leaf by.
+    shared: Option<OwnedDeviceId>,
+    /// One leaf per user: this device's own signing key and identity, for
+    /// its leaf in our device group (the one group where devices show).
+    device: Option<(SignatureKeyPair, Vec<u8>)>,
+    /// One leaf per user: keys our shared leaf signs with in some room,
+    /// other than `signer`: a leaf taken from a device of ours that made
+    /// its own key comes with it. Each with the identity that binds it.
+    pub(crate) leaf_keys: Vec<(SignatureKeyPair, Vec<u8>)>,
+    leaf_keys_dirty: bool,
 }
 
 impl Mls {
+    /// Keep a key our shared leaf signs with, from a device of ours (with
+    /// a leaf it signs, or because the key was changed): the one we make
+    /// new leaves with from now on, if it is a later one than ours.
+    /// Returns whether the key we make leaves with changed.
+    pub(crate) fn adopt_leaf_key(
+        &mut self,
+        mut signer: SignatureKeyPair,
+        mut identity: Vec<u8>,
+    ) -> bool {
+        let held = |key: &SignatureKeyPair| key.public() == signer.public();
+        if held(&self.signer) || self.leaf_keys.iter().any(|(key, _)| held(key)) {
+            return false;
+        }
+        let moved = outranks(&identity, &self.identity);
+        if moved {
+            std::mem::swap(&mut self.signer, &mut signer);
+            std::mem::swap(&mut self.identity, &mut identity);
+        }
+        self.leaf_keys.push((signer, identity));
+        self.leaf_keys_dirty = true;
+        moved
+    }
+
+    /// A new key for our shared leaf, next in the line of the one we make
+    /// leaves with: that one signs for it, and no other secret is needed.
+    /// With `pin`, the line is that succession key's to replace from the
+    /// new key on, whatever it was pinned to before ([`Link::pin`]).
+    pub(crate) fn next_leaf_key(
+        &self,
+        pin: Option<crate::photon::identity::SuccessionKey>,
+    ) -> Result<(SignatureKeyPair, Vec<u8>)> {
+        use openmls_traits::signatures::Signer as _;
+        let mut identity: Identity = serde_json::from_slice(&self.identity)?;
+        let signer = SignatureKeyPair::new(SignatureScheme::ED25519).map_err(mls_err)?;
+        let key = ruma::serde::Base64::new(signer.public().to_vec());
+        identity.generation += 1;
+        let signed = crate::photon::identity::leaf_link_pinning(
+            &identity.user_id,
+            identity.recovery,
+            identity.generation,
+            &key.encode(),
+            pin.as_ref(),
+        );
+        let signature =
+            self.signer.sign(signed.as_bytes()).map_err(|e| mls_err(format!("{e:?}")))?;
+        let signature = ruma::serde::Base64::new(signature);
+        identity.chain.push(Link { key: key.clone(), signature, pin });
+        identity.key = key;
+        Ok((signer, serde_json::to_vec(&identity)?))
+    }
+
+    /// The key we make new shared leaves with and its identity, copied.
+    pub(crate) fn current_leaf_key(&self) -> Result<(SignatureKeyPair, Vec<u8>)> {
+        Ok((copy_key(&self.signer)?, self.identity.clone()))
+    }
+
+    /// A secret under `label` from each key our leaf signs or signed
+    /// with, the one we make leaves with first: what every device that
+    /// holds that key can derive, and none that was not given it.
+    // Shortcut: from the key pair as it serialises, as `inbox_pair`.
+    pub(crate) fn leaf_secrets(&self, label: &[u8]) -> Result<Vec<Vec<u8>>> {
+        use sha2::Digest as _;
+        [&self.signer]
+            .into_iter()
+            .chain(self.leaf_keys.iter().map(|(key, _)| key))
+            .map(|key| {
+                let key = rmp_serde::to_vec(key).map_err(mls_err)?;
+                Ok(sha2::Sha256::new().chain_update(label).chain_update(key).finalize().to_vec())
+            })
+            .collect()
+    }
+
+    /// The seal key of the succession key our leaf's line is pinned to, if
+    /// any (`identity::SuccessionKey::seal`).
+    pub(crate) fn succession_seal(&self) -> Option<Vec<u8>> {
+        let identity: Identity = serde_json::from_slice(&self.identity).ok()?;
+        let seal = identity.pin()?.seal.clone();
+        ruma::serde::Base64::<ruma::serde::base64::Standard>::parse(seal)
+            .ok()
+            .map(ruma::serde::Base64::into_inner)
+            .filter(|seal| !seal.is_empty())
+    }
+
+    /// The key our leaf in `group` signs with (or the one we would make a
+    /// leaf with), and the identity that goes with it.
+    pub(crate) fn leaf_key_with_identity(
+        &self,
+        group: Option<&DmlsGroup>,
+    ) -> (&SignatureKeyPair, &[u8]) {
+        let own = group.and_then(|group| group.own_leaf_node()).map(|leaf| leaf.signature_key());
+        self.leaf_keys
+            .iter()
+            .find(|(key, _)| own.is_some_and(|own| own.as_slice() == key.public()))
+            .map_or((&self.signer, &self.identity), |(key, identity)| (key, identity))
+    }
+
     /// Our credential: this device's signed identity, with the signing key's
     /// public half.
     pub(crate) fn credential(&self) -> CredentialWithKey {
-        CredentialWithKey {
-            credential: BasicCredential::new(self.identity.clone()).into(),
-            signature_key: self.signer.public().into(),
-        }
+        self.leaf_as(false).1
+    }
+
+    /// The key and credential of the leaf we make in a room's group: this
+    /// device's own if the room is our device group (`devices`).
+    pub(crate) fn leaf_as(&self, devices: bool) -> (&SignatureKeyPair, CredentialWithKey) {
+        let (signer, identity) = match &self.device {
+            Some((signer, identity)) if devices => (signer, identity),
+            _ => (&self.signer, &self.identity),
+        };
+        let credential = CredentialWithKey {
+            credential: BasicCredential::new(identity.clone()).into(),
+            signature_key: signer.public().into(),
+        };
+        (signer, credential)
     }
 
     /// Remember a published KeyPackage's bundle, to delete it when it
@@ -601,6 +724,7 @@ impl Mls {
     ) -> Result<()> {
         let epoch = group.derive_epoch_id(self.provider.crypto()).map_err(mls_err)?;
         compact(&self.provider, &mut group, &epoch)?;
+        shared::sync_slot(&self.provider, &mut group, self.shared.as_deref());
         self.epochs.insert(room_id.to_owned(), Epochs::new(epoch, author, name, opened));
         self.groups.insert(room_id.to_owned(), group);
         self.epochs_dirty = true;
@@ -873,7 +997,17 @@ impl Mls {
             let Some(group) = displaced.or_else(load) else { return Ok(None) };
             loaded.insert(group)
         };
-        let (result, tainted) = match f(group, &provider, &self.signer) {
+        // Our leaf in our device group is this device's own, and a
+        // shared leaf may be under a key another device of ours made.
+        let own = group.own_leaf_node().map(|leaf| leaf.signature_key().as_slice().to_vec());
+        let signer = self
+            .device
+            .iter()
+            .chain(&self.leaf_keys)
+            .map(|(signer, _)| signer)
+            .find(|signer| Some(signer.public()) == own.as_deref())
+            .unwrap_or(&self.signer);
+        let (result, tainted) = match f(group, &provider, signer) {
             Ok((result, tainted)) => (Ok(result), tainted),
             Err(error) => (Err(error), false),
         };
@@ -883,6 +1017,7 @@ impl Mls {
             if let Err(error) = compact(&self.provider, group, &now) {
                 warn!(%room_id, ?error, "fermion: could not compact the new epoch's secrets");
             }
+            shared::sync_slot(&self.provider, group, self.shared.as_deref());
             self.epochs_dirty = true;
             let held = self.epochs.get_mut(room_id).expect("held");
             let moved = held.advance(epoch, resolves, now, author, name, event_id, tainted);
@@ -907,6 +1042,17 @@ pub(crate) struct State {
     /// deciding whether it needs an external commit. A join that decided
     /// while its Welcome was half applied would add itself a second time.
     pub(crate) joining: Mutex<()>,
+    /// One leaf per user was asked for at run time ([`Photon::share_leaf`]).
+    shared_leaf: std::sync::atomic::AtomicBool,
+    /// A test asked to take any device of ours into our device group, as a
+    /// client that does not care to check would.
+    pub(crate) unvetted: std::sync::atomic::AtomicBool,
+    /// A test's: replace our user's leaf by external commit whatever key
+    /// it is under.
+    pub(crate) usurper: std::sync::atomic::AtomicBool,
+    /// Our succession key as secret storage holds it, while it is
+    /// unlocked ([`Photon::unlock_succession_key`]). Never stored.
+    pub(crate) succession: std::sync::Mutex<Option<String>>,
     /// How many commits we refused, ever (a test probe: a refusal is
     /// forgotten once the commit merges).
     refusals: AtomicUsize,
@@ -956,6 +1102,10 @@ impl Default for State {
             mls: Default::default(),
             reconciling: Default::default(),
             joining: Default::default(),
+            shared_leaf: Default::default(),
+            unvetted: Default::default(),
+            usurper: Default::default(),
+            succession: Default::default(),
             refusals: AtomicUsize::new(0),
             dropped_rulings: AtomicUsize::new(0),
             equivocations: AtomicUsize::new(0),
@@ -982,8 +1132,10 @@ impl Default for State {
 pub mod arbiter;
 pub mod blob;
 pub mod hadron;
+pub mod inbox;
 pub mod keys;
 pub mod member;
+pub mod shared;
 pub mod transport;
 
 /// An OpenMLS error, as a photon error.
@@ -1036,7 +1188,164 @@ pub(crate) struct Identity {
     /// The device's signature, as `{user: {"ed25519:DEVICE": sig}}`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub signatures: BTreeMap<OwnedUserId, BTreeMap<ruma::OwnedDeviceKeyId, String>>,
+    /// A shared leaf's (`device_id` is [`SHARED`]): the chain from the
+    /// user's master key to `key`, in place of a device's signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<crate::photon::identity::Delegation>,
+    /// A shared leaf's: the slot each of the user's devices sends from
+    /// (the leaf's ratchet is split by slot, so they never share a key). A
+    /// device not here only listens, until a commit of the leaf adds it.
+    /// Vouched for by the leaf's own signature, like the rest of the node.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slots: BTreeMap<OwnedDeviceId, u8>,
+    /// A shared leaf's: how many times the user's devices have changed the
+    /// key their leaf signs with (a device left them) before `key`. Theirs
+    /// to keep count by: a commit of the leaf moves it to a later key.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generation: u32,
+    /// A shared leaf's: when the user's self-signing key vouched for the
+    /// first key of this line (`cert`), in milliseconds. That takes the
+    /// recovery key (`docs/hadron/VIRTUAL_CLIENTS.md` §4), so a later one
+    /// outranks whatever key the leaf was under: see [`succeeds`].
+    #[serde(default)]
+    pub recovery: u64,
+    /// A shared leaf's, where `recovery` is not 0: the user's succession
+    /// key, which vouched for `cert` in place of the self-signing
+    /// key. A later recovery replaces this line only under the same key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub succession_key: Option<crate::photon::identity::SuccessionKey>,
+    /// A shared leaf's: the keys after `cert`'s, each signed by the one
+    /// before it (`generation` of them, `key` the last).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain: Vec<Link>,
 }
+
+/// A key a shared leaf moved to, see [`Identity::chain`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Link {
+    /// The key (standard base64).
+    pub key: ruma::serde::Base64,
+    /// The signature of the key before it over
+    /// [`crate::photon::identity::leaf_link_pinning`].
+    pub signature: ruma::serde::Base64,
+    /// From this key on, the succession key that alone may replace the
+    /// line: the user's devices named it (they set recovery up, or changed
+    /// the recovery key without the old one, which loses the succession
+    /// key that was). Signed for by the key before, with the link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<crate::photon::identity::SuccessionKey>,
+}
+impl Identity {
+    /// The keys of a shared leaf's line, the self-signing key's first.
+    fn lineage(&self) -> Vec<Vec<u8>> {
+        use ruma::serde::{Base64, base64::Standard};
+        let root = self
+            .cert
+            .as_ref()
+            .and_then(|cert| Base64::<Standard>::parse(&cert.key).ok())
+            .map(Base64::into_inner);
+        root.into_iter().chain(self.chain.iter().map(|link| link.key.as_bytes().to_vec())).collect()
+    }
+
+    /// The succession key that alone may replace this line: the last its
+    /// own keys named ([`Link::pin`]), else the one that vouched for it.
+    pub(crate) fn pin(&self) -> Option<&crate::photon::identity::SuccessionKey> {
+        self.chain.iter().rev().find_map(|link| link.pin.as_ref()).or(self.succession_key.as_ref())
+    }
+
+    /// Whether `self`, of a later recovery than `old`, may replace it: the
+    /// succession key `old`'s line is pinned to is the one that vouched
+    /// for ours. So a succession key made later (anyone with the master
+    /// key can make one) replaces nothing.
+    // Shortcut: a line with no pin (a user who never set recovery up)
+    // gives way to the first succession key to come along.
+    // A device that holds the leaf's current key can pin the line to a
+    // key of its own (`docs/hadron/INVARIANTS.md` S13): what a user who
+    // lost the recovery key needs, and what a device not yet removed can
+    // abuse.
+    fn recovers(&self, old: &Identity) -> bool {
+        let by = self.succession_key.as_ref().map(|by| &by.key);
+        self.recovery > old.recovery && old.pin().is_none_or(|pin| Some(&pin.key) == by)
+    }
+}
+
+/// Whether a user's shared leaf may give way to `new` where the tree has
+/// `old`: the same key; a key of a line `old`'s key is on (the leaf's own
+/// devices moved it, and the old key signed for it); or a line the
+/// user's succession key vouched for later (a recovery, see
+/// [`Identity::recovers`]); or a line that parted from `old`'s and that
+/// the user's homeserver witnessed later ([`Identity::outranks`]).
+/// Anything else is a key the leaf was moved away from, or a line of some
+/// device's own making: what a device that was logged out, and kept what
+/// it had, can offer. Both credentials are taken to be verified already
+/// ([`verify_shared`]). A leaf that is one device's own may always be
+/// replaced: this rule constrains shared leaves only.
+pub(crate) fn succeeds(old: &Credential, new: &Credential) -> bool {
+    let (Some(old), Some(new)) = (Identity::parse(old), Identity::parse(new)) else {
+        return false;
+    };
+    if old.device_id != SHARED || new.device_id != SHARED {
+        return true;
+    }
+    old.key == new.key
+        || new.lineage().iter().any(|key| key == old.key.as_bytes())
+        || new.recovers(&old)
+}
+
+/// Whether a member whose events a shared leaf of identity `old` (JSON)
+/// signed for may go on to one of identity `new`: [`succeeds`].
+pub(crate) fn leaf_follows(old: &str, new: &str) -> bool {
+    let credential = |identity: &str| BasicCredential::new(identity.as_bytes().to_vec()).into();
+    succeeds(&credential(old), &credential(new))
+}
+
+/// The signing key `delegation` gives `member`, whose master key is
+/// `master`, by the word of their shared leaf of identity `leaf` (JSON):
+/// the identity chains the leaf's key to the master key, and that key
+/// signed for the signing key.
+pub(crate) fn leaf_delegated(
+    member: &UserId,
+    master: &vodozemac::Ed25519PublicKey,
+    leaf: &str,
+    delegation: &crate::photon::identity::Delegation,
+) -> Option<vodozemac::Ed25519PublicKey> {
+    let identity: Identity = serde_json::from_str(leaf).ok()?;
+    let credential = BasicCredential::new(leaf.as_bytes().to_vec()).into();
+    verify_shared(&credential, identity.key.as_bytes(), master)?;
+    let key = <[u8; 32]>::try_from(identity.key.as_bytes()).ok()?;
+    let key = vodozemac::Ed25519PublicKey::from_slice(&key).ok()?;
+    let signed = crate::photon::identity::signing_message(member, &delegation.key);
+    crate::photon::identity::verifies(&key, &signed, &delegation.signature).then_some(())?;
+    vodozemac::Ed25519PublicKey::from_base64(&delegation.key).ok()
+}
+
+/// Whether a device should make leaves with the shared leaf identity
+/// `new` in place of `old`: further along its line, or a recovery of it.
+pub(crate) fn outranks(new: &[u8], old: &[u8]) -> bool {
+    let identity = |bytes| serde_json::from_slice::<Identity>(bytes).ok();
+    let (Some(new), Some(old)) = (identity(new), identity(old)) else { return false };
+    new.recovers(&old) || (new.recovery == old.recovery && new.generation > old.generation)
+}
+
+/// A shared leaf identity's place among its user's: by recovery, then by
+/// how far along its line.
+pub(crate) fn rank_of(identity: &[u8]) -> (u64, u32) {
+    serde_json::from_slice::<Identity>(identity).map_or((0, 0), |i| (i.recovery, i.generation))
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// A copy of a signing key.
+// Shortcut: by way of its serialisation; the type is not `Clone`.
+pub(crate) fn copy_key(key: &SignatureKeyPair) -> Result<SignatureKeyPair> {
+    rmp_serde::from_slice(&rmp_serde::to_vec(key).map_err(mls_err)?).map_err(mls_err)
+}
+
+/// The device a leaf shared by all of a user's devices names (to-device's
+/// own word for "all of them").
+pub(crate) const SHARED: &str = "*";
 
 impl Identity {
     /// The canonical JSON the device signs.
@@ -1070,8 +1379,81 @@ pub(crate) fn identity(
         device_id: device_id.to_owned(),
         key: ruma::serde::Base64::new(key.to_vec()),
         signatures,
+        cert: None,
+        slots: BTreeMap::new(),
+        generation: 0,
+        recovery: 0,
+        succession_key: None,
+        chain: Vec::new(),
     })
     .expect("strings serialize")
+}
+
+/// The user a shared leaf with signature key `signature_key` belongs to,
+/// as `(user, SHARED)`: its identity chains that key to `master`, the
+/// user's master key.
+pub(crate) fn verify_shared(
+    credential: &Credential,
+    signature_key: &[u8],
+    master: &vodozemac::Ed25519PublicKey,
+) -> Option<(OwnedUserId, OwnedDeviceId)> {
+    // As in `verify_identity`: a chain that verified once always will, so
+    // the result is cached.
+    // Shortcut: never evicted.
+    type Checked = (Vec<u8>, Vec<u8>, [u8; 32]);
+    static VERIFIED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Checked>>> =
+        std::sync::LazyLock::new(Default::default);
+    let basic = BasicCredential::try_from(credential.clone()).ok()?;
+    let identity: Identity = serde_json::from_slice(basic.identity()).ok()?;
+    if identity.device_id != SHARED || identity.key.as_bytes() != signature_key {
+        return None;
+    }
+    // No leaf without a succession key to replace it by: a user sets
+    // recovery up before they are in any room.
+    identity.pin()?;
+    let checked = (basic.identity().to_vec(), signature_key.to_vec(), *master.as_bytes());
+    if !VERIFIED.lock().unwrap().contains(&checked) {
+        let cert = identity.cert?;
+        let user = &identity.user_id;
+        // A device's own first line is the self-signing key's to vouch
+        // for; one that replaces another, the succession key's.
+        let mut key = match (identity.recovery, &identity.succession_key) {
+            (0, _) => crate::photon::identity::leaf_key_of(user, master, cert, 0)?,
+            (recovery, Some(by)) => {
+                crate::photon::identity::succeeded_key_of(user, master, &cert, by, recovery)?
+            }
+            _ => return None,
+        };
+        if identity.chain.len() != identity.generation as usize {
+            return None;
+        }
+        for (link, generation) in identity.chain.iter().zip(1u32..) {
+            let next = link.key.encode();
+            // A succession key a link names is one the master key signed.
+            if let Some(pin) = &link.pin {
+                crate::photon::identity::succession_key_of(user, master, pin)?;
+            }
+            let signed = crate::photon::identity::leaf_link_pinning(
+                &identity.user_id,
+                identity.recovery,
+                generation,
+                &next,
+                link.pin.as_ref(),
+            );
+            let signature =
+                vodozemac::Ed25519Signature::from_slice(link.signature.as_bytes()).ok()?;
+            key.verify(signed.as_bytes(), &signature).ok()?;
+            key = vodozemac::Ed25519PublicKey::from_slice(
+                &<[u8; 32]>::try_from(link.key.as_bytes()).ok()?,
+            )
+            .ok()?;
+        }
+        if key.as_bytes() != signature_key {
+            return None;
+        }
+        VERIFIED.lock().unwrap().insert(checked);
+    }
+    Some((identity.user_id, identity.device_id))
 }
 
 /// The device a credential claims to be. Unverified: use it to name a leaf
@@ -1114,18 +1496,58 @@ pub(crate) fn verify_identity(
     Some((identity.user_id, identity.device_id))
 }
 
+/// Whose leaf is wanted in a group, and whose KeyPackage adds it: a
+/// device's or, where a user's devices share a leaf, a user's (nobody's
+/// device list is looked at: the package is any device of theirs',
+/// claimed as `*`, and bound to their master key).
+#[derive(Clone, Debug)]
+pub(crate) enum Adding {
+    Device(crate::encryption::identities::Device),
+    User(OwnedUserId),
+}
+
+impl Adding {
+    pub(crate) fn user_id(&self) -> &UserId {
+        match self {
+            Self::Device(device) => device.user_id(),
+            Self::User(user) => user,
+        }
+    }
+
+    pub(crate) fn device_id(&self) -> &DeviceId {
+        match self {
+            Self::Device(device) => device.device_id(),
+            Self::User(_) => SHARED.into(),
+        }
+    }
+
+    pub(crate) fn device(&self) -> Option<&crate::encryption::identities::Device> {
+        match self {
+            Self::Device(device) => Some(device),
+            Self::User(_) => None,
+        }
+    }
+}
+
 /// The devices a room's group should hold leaves for, and the members
 /// whose devices we could not see when we looked.
 #[derive(Default)]
 pub(crate) struct Wanted {
-    pub(crate) devices:
-        BTreeMap<(OwnedUserId, OwnedDeviceId), crate::encryption::identities::Device>,
+    pub(crate) devices: BTreeMap<(OwnedUserId, OwnedDeviceId), Adding>,
     /// Joined or invited members with no eligible device known to us: their
     /// server is unreachable (a partition) or they have no keys yet. Their
     /// leaves cannot be checked, so they are taken on trust from whoever
     /// signed the Welcome or commit, and checked once the list arrives
     /// (the next reconcile removes any that do not bind).
     pub(crate) unknown: BTreeSet<OwnedUserId>,
+    /// One leaf per user: `devices` is keyed by `(user, SHARED)` and holds
+    /// the user, and a leaf is bound by its chain to the user's master
+    /// key, here.
+    pub(crate) masters: Option<BTreeMap<OwnedUserId, vodozemac::Ed25519PublicKey>>,
+    /// Invited users whose invite names the leaf their inviter knew them
+    /// by (its identity): no other leaf of theirs is wanted than one it
+    /// may give way to.
+    pub(crate) invited: BTreeMap<OwnedUserId, Vec<u8>>,
 }
 
 impl Wanted {
@@ -1135,13 +1557,79 @@ impl Wanted {
         credential: &Credential,
         signature_key: &[u8],
     ) -> Option<(OwnedUserId, OwnedDeviceId)> {
-        bound_device(credential, signature_key, &self.devices)
+        let Some(masters) = &self.masters else {
+            return bound_device(credential, signature_key, &self.devices);
+        };
+        self.devices.get(&device_of(credential)?)?;
+        self.chained(masters, credential, signature_key)
     }
 
-    /// Bound, or a leaf of a member whose devices we cannot see yet.
+    /// The shared leaf `credential` is, if it chains to the master key
+    /// the room names its user by and may follow the leaf an invite named.
+    fn chained(
+        &self,
+        masters: &BTreeMap<OwnedUserId, vodozemac::Ed25519PublicKey>,
+        credential: &Credential,
+        signature_key: &[u8],
+    ) -> Option<(OwnedUserId, OwnedDeviceId)> {
+        let user = device_of(credential)?.0;
+        let master = masters.get(&user)?;
+        let bound = verify_shared(credential, signature_key, master)?;
+        let named = self.invited.get(&user).and_then(|identity| self.named(master, identity));
+        named.is_none_or(|named| succeeds(&named, credential)).then_some(bound)
+    }
+
+    /// A leaf identity as a credential, if it is the user's at all. One
+    /// that is not says nothing (whoever named it was wrong, and is no
+    /// worse than silent).
+    fn named(&self, master: &vodozemac::Ed25519PublicKey, identity: &[u8]) -> Option<Credential> {
+        let key = serde_json::from_slice::<Identity>(identity).ok()?.key;
+        let named: Credential = BasicCredential::new(identity.to_vec()).into();
+        verify_shared(&named, key.as_bytes(), master).map(|_| named)
+    }
+
+    /// Whether a leaf new to the group may follow from what the room's
+    /// member events said of its user where the commit sits (`said`: an
+    /// invite's named leaf, their own event's): from one of them, if any
+    /// is theirs. Judged there and not on our state now, so that every
+    /// member judges it alike.
+    pub(crate) fn follows_said(
+        &self,
+        said: &BTreeMap<OwnedUserId, Vec<String>>,
+        credential: &Credential,
+    ) -> bool {
+        let (Some(masters), Some((user, _))) = (&self.masters, device_of(credential)) else {
+            return true;
+        };
+        let Some(master) = masters.get(&user) else { return true };
+        let mut named = said
+            .get(&user)
+            .into_iter()
+            .flatten()
+            .filter_map(|identity| self.named(master, identity.as_bytes()))
+            .peekable();
+        named.peek().is_none() || named.any(|named| succeeds(&named, credential))
+    }
+
+    /// The leaf that stands for `device` in `devices`.
+    pub(crate) fn leaf_of(&self, user: &UserId, device: &DeviceId) -> (OwnedUserId, OwnedDeviceId) {
+        match self.masters {
+            Some(_) => (user.to_owned(), SHARED.into()),
+            None => (user.to_owned(), device.to_owned()),
+        }
+    }
+
+    /// Bound, or a leaf of a member whose devices we cannot see yet: a
+    /// joined member's on trust, and anyone's that chains to the master
+    /// key the room names them by (an invitee across a partition, whose
+    /// leaf the inviter added; no device of theirs is needed to check it).
     pub(crate) fn accepts(&self, credential: &Credential, signature_key: &[u8]) -> bool {
         self.bound(credential, signature_key).is_some()
             || device_of(credential).is_some_and(|(user, _)| self.unknown.contains(&user))
+            || self
+                .masters
+                .as_ref()
+                .is_some_and(|masters| self.chained(masters, credential, signature_key).is_some())
     }
 }
 
@@ -1151,10 +1639,10 @@ impl Wanted {
 pub(crate) fn bound_device(
     credential: &Credential,
     signature_key: &[u8],
-    wanted: &BTreeMap<(OwnedUserId, OwnedDeviceId), crate::encryption::identities::Device>,
+    wanted: &BTreeMap<(OwnedUserId, OwnedDeviceId), Adding>,
 ) -> Option<(OwnedUserId, OwnedDeviceId)> {
     let claimed = device_of(credential)?;
-    let ed25519 = wanted.get(&claimed)?.ed25519_key()?;
+    let ed25519 = wanted.get(&claimed)?.device()?.ed25519_key()?;
     verify_identity(credential, signature_key, &ed25519)
 }
 
@@ -1363,14 +1851,20 @@ impl Photon {
     }
 
     /// Create a room's group with us as its only member.
-    pub(crate) async fn create_group(&self, room_id: &RoomId, vanilla_mls: bool) -> Result<()> {
+    pub(crate) async fn create_group(
+        &self,
+        room_id: &RoomId,
+        vanilla_mls: bool,
+        devices: bool,
+    ) -> Result<()> {
         let me = self.member_id().await?;
         self.with_loaded(|mls| {
+            let (signer, credential) = mls.leaf_as(devices);
             let group = DmlsGroup::new_with_group_id(
                 &mls.provider,
-                &mls.signer,
+                signer,
                 &create_config(),
-                mls.credential(),
+                credential,
                 group_id(room_id),
             )
             .map_err(mls_err)?;
@@ -1523,6 +2017,17 @@ impl Photon {
         let result = f(mls);
         mls.retire(self.state().fermion.retire_ms.load(Ordering::Relaxed));
         mls.prune_key_packages();
+        if mls.leaf_keys_dirty {
+            let all: Vec<_> = mls
+                .leaf_keys
+                .iter()
+                .map(|(k, i)| (k, i))
+                .chain([(&mls.signer, &mls.identity)])
+                .collect();
+            let blob = rmp_serde::to_vec(&all).map_err(|e| Error::Mls(e.to_string()))?;
+            self.client.state_store().set_custom_value_no_read(LEAF_KEYS_KEY, blob).await?;
+            mls.leaf_keys_dirty = false;
+        }
         if mls.key_packages_dirty {
             let blob =
                 rmp_serde::to_vec(&mls.key_packages).map_err(|e| Error::Mls(e.to_string()))?;
@@ -1574,7 +2079,7 @@ impl Photon {
             None => (DmlsMemoryStorage::new(), HashMap::new()),
         };
         let provider = Provider { crypto: new_crypto(), storage };
-        let (signer, identity) = {
+        let device = {
             let signer = match store.get_custom_value(SIGNER_KEY).await? {
                 Some(blob) => {
                     rmp_serde::from_slice(&blob).map_err(|e| Error::Mls(e.to_string()))?
@@ -1597,6 +2102,25 @@ impl Photon {
             };
             (signer, identity)
         };
+        let mut leaf_keys: Vec<(SignatureKeyPair, Vec<u8>)> = Vec::new();
+        let mut leaf_keys_dirty = false;
+        let (signer, identity, device) = match self.shared_leaf() {
+            true => {
+                if let Some(blob) = store.get_custom_value(LEAF_KEYS_KEY).await? {
+                    leaf_keys =
+                        rmp_serde::from_slice(&blob).map_err(|e| Error::Mls(e.to_string()))?;
+                }
+                let (signer, identity) = match leaf_keys.pop() {
+                    Some(current) => current,
+                    None => {
+                        leaf_keys_dirty = true;
+                        self.shared_signer(0).await?
+                    }
+                };
+                (signer, identity, Some(device))
+            }
+            false => (device.0, device.1, None),
+        };
         let key_packages = match store.get_custom_value(KEY_PACKAGES_KEY).await? {
             Some(blob) => rmp_serde::from_slice(&blob).map_err(|e| Error::Mls(e.to_string()))?,
             None => Vec::new(),
@@ -1612,7 +2136,124 @@ impl Photon {
             epochs,
             epochs_dirty: false,
             swept_at: 0,
+            shared: self
+                .shared_leaf()
+                .then(|| self.client.device_id().map(ToOwned::to_owned))
+                .flatten(),
+            device,
+            leaf_keys,
+            leaf_keys_dirty,
         })
+    }
+
+    /// Whether a user's devices share one leaf in each room's group
+    /// (`docs/hadron/VIRTUAL_CLIENTS.md`), rather than holding one each.
+    pub(crate) fn shared_leaf(&self) -> bool {
+        cfg!(feature = "experimental-hadron-shared")
+            || self.state().fermion.shared_leaf.load(Ordering::Relaxed)
+    }
+
+    /// Whether the room is our device group
+    /// (`docs/hadron/VIRTUAL_CLIENTS.md` §3.1): a room of our making, typed
+    /// [`shared::DEVICES_TYPE`], whose group holds one leaf per device.
+    pub(crate) async fn is_device_group(&self, room_id: &RoomId) -> bool {
+        if !self.shared_leaf() {
+            return false;
+        }
+        let Some(room) = self.client.get_room(room_id) else { return false };
+        if room.room_type().is_none_or(|kind| kind.as_str() != shared::DEVICES_TYPE) {
+            return false;
+        }
+        // Not one somebody else made and asked us into.
+        let me = self.client.user_id().map(ToOwned::to_owned);
+        let member = self.member_id().await.ok();
+        room.creators().is_some_and(|creators| {
+            creators.iter().any(|c| Some(c) == me.as_ref() || Some(c) == member.as_ref())
+        })
+    }
+
+    /// Whether our user's devices share one leaf in this room's group:
+    /// every room's but our device group's.
+    pub(crate) async fn shared_in(&self, room_id: &RoomId) -> bool {
+        self.shared_leaf() && !self.is_device_group(room_id).await
+    }
+
+    /// One leaf per user, shared by their devices
+    /// (`docs/hadron/DESIGN.md` §6), as the `experimental-hadron-shared`
+    /// feature sets for every client. Before anything touches MLS, and
+    /// the same on every device of the user and every member of a room.
+    pub fn share_leaf(&self) {
+        self.state().fermion.shared_leaf.store(true, Ordering::Relaxed);
+    }
+
+    /// Test access: [`Self::share_leaf`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_shared_leaf_for_testing(&self) {
+        self.share_leaf();
+    }
+
+    /// A new key for our user's shared leaf to sign with, and the identity
+    /// that binds it to our master key: the self-signing key's word for
+    /// it, given once, here. The key is random and kept; our other devices
+    /// get it with a leaf it signs (`shared::LeafState`).
+    ///
+    /// `recovery` is 0 for the key a device starts with (it outranks
+    /// nothing, and gives way to the line its user's devices are on), and
+    /// the time for one made to replace a leaf it does not follow: that
+    /// one is the succession key's to vouch for, which has to have
+    /// been unlocked ([`Self::unlock_succession_key`]).
+    // Shortcut: every device makes one when it first loads, as each holds
+    // the self-signing seed; a device a sibling admits (the seed kept off
+    // devices, `docs/hadron/VIRTUAL_CLIENTS.md` §5) has to be given one
+    // instead.
+    // Shortcut: the clock is the counter (nothing to keep or look up); a
+    // device whose clock is behind the last recovery's has to wait or have
+    // it set.
+    pub(crate) async fn shared_signer(&self, recovery: u64) -> Result<(SignatureKeyPair, Vec<u8>)> {
+        let user_id = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
+        let signer = SignatureKeyPair::new(SignatureScheme::ED25519).map_err(mls_err)?;
+        let public = <[u8; 32]>::try_from(signer.public())
+            .ok()
+            .and_then(|key| vodozemac::Ed25519PublicKey::from_slice(&key).ok())
+            .ok_or_else(|| mls_err("not an ed25519 key"))?;
+        let (cert, succession_key) = if recovery == 0 {
+            let cert = self.self_signing().await?.and_then(|(seed, published)| {
+                crate::photon::identity::leaf_cert(user_id, &seed, published, &public, 0)
+            });
+            (cert, None)
+        } else {
+            let secret = self.state().fermion.succession.lock().unwrap().clone();
+            secret
+                .and_then(|secret| {
+                    crate::photon::identity::succession_cert(user_id, &secret, &public, recovery)
+                })
+                .map_or((None, None), |(cert, by)| (Some(cert), Some(by)))
+        };
+        let cert = cert.ok_or_else(|| {
+            Error::NotAuthorized(if recovery == 0 {
+                "this device does not hold the self-signing key: verify or recover it".into()
+            } else {
+                "our leaf is on a line this device was not given: unlock the succession \
+                 key (`Photon::unlock_succession_key`) to replace it"
+                    .into()
+            })
+        })?;
+        let device_id = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
+        // A leaf this device makes (a room's first, a KeyPackage's, an
+        // external commit's) is one it sends from.
+        let identity = serde_json::to_vec(&Identity {
+            slots: [(device_id.to_owned(), 0)].into(),
+            user_id: user_id.to_owned(),
+            device_id: SHARED.into(),
+            key: ruma::serde::Base64::new(public.as_bytes().to_vec()),
+            signatures: BTreeMap::new(),
+            cert: Some(cert),
+            generation: 0,
+            recovery,
+            succession_key,
+            chain: Vec::new(),
+        })?;
+        Ok((signer, identity))
     }
 
     /// Our identity for a leaf with MLS signature key `key`: the device,
@@ -1632,6 +2273,40 @@ mod tests {
 
     use super::*;
     use crate::test_utils::logged_in_client;
+
+    /// What a user's shared leaf gives way to ([`succeeds`]).
+    #[test]
+    fn a_shared_leaf_gives_way_to_its_line_or_its_recovery_key() {
+        use ruma::serde::Base64;
+        let key = |n: u8| -> Base64 { Base64::new(vec![n; 32]) };
+        let leaf = |root: u8, moved: &[u8], recovery: u64, by: Option<&str>| -> Credential {
+            let identity = serde_json::json!({
+                "user_id": "@bob:example.org",
+                "device_id": SHARED,
+                "key": key(*moved.last().unwrap_or(&root)),
+                "cert": {"key": key(root).encode(), "self_signing_key": null, "signature": ""},
+                "recovery": recovery,
+                "succession_key": by.map(|by| serde_json::json!({"key": by, "signature": ""})),
+                "generation": moved.len(),
+                "chain": moved.iter().map(|n| serde_json::json!({"key": key(*n), "signature": ""})).collect::<Vec<_>>(),
+            });
+            BasicCredential::new(serde_json::to_vec(&identity).unwrap()).into()
+        };
+        let old = leaf(1, &[2], 0, None);
+        assert!(succeeds(&old, &old));
+        assert!(succeeds(&old, &leaf(1, &[2, 3], 0, None)), "its line moved on");
+        assert!(!succeeds(&old, &leaf(1, &[], 0, None)), "a key it moved on from");
+        assert!(!succeeds(&old, &leaf(1, &[4], 0, None)), "another line from an earlier key");
+        assert!(!succeeds(&old, &leaf(5, &[], 0, None)), "a device's own first key");
+        // A recovery replaces a line no recovery made, and after that only
+        // the same succession key does, later.
+        let recovered = leaf(6, &[], 10, Some("ours"));
+        assert!(succeeds(&old, &recovered));
+        assert!(succeeds(&recovered, &leaf(7, &[], 11, Some("ours"))));
+        assert!(!succeeds(&recovered, &leaf(7, &[], 9, Some("ours"))), "an earlier recovery");
+        assert!(!succeeds(&recovered, &leaf(7, &[], 11, Some("theirs"))), "another's key");
+        assert!(!succeeds(&recovered, &leaf(1, &[2], 0, None)), "what it replaced");
+    }
 
     #[test]
     fn test_a_welcome_takes_over_from_the_epoch_we_added_ourselves_by() {
@@ -1711,7 +2386,7 @@ mod tests {
         let client = logged_in_client(None).await;
         let photon = client.photon();
         let room_id = owned_room_id!("!r:example.org");
-        photon.create_group(&room_id, false).await.unwrap();
+        photon.create_group(&room_id, false, false).await.unwrap();
         let (public, credential) = photon
             .with_mls(|_, signer, credential| Ok((signer.public().to_vec(), credential.clone())))
             .await

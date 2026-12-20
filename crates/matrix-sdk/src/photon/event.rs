@@ -55,7 +55,7 @@ pub enum PduError {
     #[error("prev_events {0}")]
     PrevEvents(&'static str),
     /// A member event whose content is not what its id commits to: what
-    /// it delegates (a signing key) was removed.
+    /// it delegates or names (a signing key, an invited leaf) was removed.
     #[error("member event without the content its id commits to")]
     Stripped,
 }
@@ -238,8 +238,8 @@ impl Pdu {
             && hashes.sha256 != wire.content_hash()?
         {
             // A member event is refused instead. Redacted, it would lose
-            // the signing key it delegates and its member's locators, and
-            // whoever relayed it could thereby strip them.
+            // the leaf it names or delegates, and whoever relayed it could
+            // thereby switch off the checks made against that leaf.
             if wire.event_type == "m.room.member" {
                 return Err(PduError::Stripped);
             }
