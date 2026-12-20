@@ -736,11 +736,13 @@ impl Photon {
                     .map_err(mls_err)
             })
             .await?;
+        let kind = content.body.kind();
         let content = SealedContent {
             to: Base64::new(inbox.to_vec()),
             kem: Base64::new(sealed.kem_output.into()),
             ciphertext: Base64::new(sealed.ciphertext.into()),
         };
+        debug!(kind, kem = %content.kem.encode().chars().take(12).collect::<String>(), "hadron: sealing");
         let all = [(user.to_owned(), OwnedDeviceId::from(SHARED))].into();
         let raw = ruma::serde::Raw::new(&content).map_err(crate::Error::from)?.cast_unchecked();
         // An invite or a Welcome is addressed to a user by name: with
