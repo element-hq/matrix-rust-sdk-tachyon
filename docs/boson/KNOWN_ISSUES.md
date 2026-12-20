@@ -19,8 +19,11 @@ another branch. The windows are policy (`set_retire_ms`, the ratchet's
 time to live), not protocol.
 
 **MLS state is protected at rest as room state is.** The device's MLS
-signing key and every partition are in the state store, not the crypto
-store.
+signing key and every partition are in the state store's custom values,
+not the crypto store. The SQLite store encrypts custom values with the
+store's key, as it does room state (it wrote them as given before the
+audit of 2026-12-17; a value from before is still read, and is encrypted
+when next written).
 
 **A member can commit on any epoch others still hold.** `base` and
 `resolves` are honoured as given, without a check against the fork's

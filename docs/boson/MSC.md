@@ -1,361 +1,488 @@
-# MSCxxxx: MLS for photon rooms, ordered by a homeserver that judges nothing (boson)
+# MSCxxxx: MLS for photon rooms, with forking commits and an optional homeserver to order them (boson)
 
-A proto-MSC for encrypting a photon room (`docs/photon/MSC.md`) with one
-MLS group. It specifies the wire format, how members process commits when
-commits may fork, the arbiter's protocol, and how room state is bound to
-the commit order. It does not specify the rooms themselves (photon does)
-or how a device joins with no member online (`docs/hadron/DESIGN.md`).
-The reasons for the design, and how the SDK implements it, are in
+A proto-MSC for encrypting a photon room with one MLS group. A *photon
+room* (`docs/photon/MSC.md`) is a Matrix room that exists only on its
+members' clients: its events travel as to-device messages and no server
+holds the room. This document specifies the wire format, how members
+process MLS commits when two commits can be made at once, the protocol of
+the server that orders commits, and how room state is tied to that order.
+It does not specify the rooms themselves (photon does) or how a device
+joins when no member is online (`docs/hadron/MSC.md`, called *Hadron*
+below). The reasons for the design, and how the SDK implements it, are in
 [`DESIGN.md`](DESIGN.md). Everything here is implemented except what is
 marked *proposed*.
 
-[MLS (RFC 9420)](https://datatracker.ietf.org/doc/rfc9420/) advances
-epochs in a strict total order: every commit is built on *the* current
-epoch, and when two members commit concurrently a Delivery Service is
-expected to pick exactly one winner. Photon rooms have no server-side
-room to be that service. Boson follows ERA (Dougal, *ERA: Epoch-Resolved
-Arbitration for Duelling Admins in Group Management CRDTs*, PaPoC '26,
-arXiv:2601.22963): one trusted orderer whose fraud is detectable and
-whose trust extends to no member. The orderer, the *arbiter*, is the
-room creator's homeserver. It never joins the group, never sees a
-commit, and holds no room state; it judges nothing. Each commit is
-reported to it before it is sent, and it signs a receipt, a *ruling*,
-saying the commit is the Nth it has heard of in the room; the commit
-carries its ruling into the room, and a fork between concurrent commits
-is resolved on the one the arbiter heard of first.
+[MLS (RFC 9420)](https://datatracker.ietf.org/doc/rfc9420/) changes a
+group's membership and keys by *commits*. Each commit starts a new
+*epoch* (one version of the group's keys), and MLS requires a strict
+order: every commit is built on the current epoch, and when two members
+commit at once a Delivery Service picks one winner. A photon room has no
+server-side room that could be that service.
 
-Because the arbiter cannot judge (it is unreachable at times, and it
-will receipt a commit members refuse), the group underneath is
-*decentralised MLS* (DMLS): commits may fork, the epoch history is a
-DAG, and a fork is closed by a commit. The arbiter's order decides which
-branch the closing commit is built on; the DMLS rules make any answer of
-the arbiter's safe to follow.
+Boson instead lets commits fork and may have a homeserver order them,
+without its being able to refuse them:
+
+- The group is *decentralised MLS* (DMLS, see *Dependencies*): two
+  commits built on the same epoch each start an epoch, members keep both,
+  and a later commit closes the fork.
+- The room's creator may name one homeserver, the *arbiter*. A member
+  reports each commit to the arbiter before sending it. The arbiter signs
+  a receipt, a *ruling*, saying the commit is the Nth it has heard of in
+  the room. The commit carries its ruling into the room, and a fork is
+  closed on the branch the arbiter heard of first.
+
+The arbiter never joins the group, never sees a commit or the room's
+state, and cannot tell a valid commit from an invalid one. Every member
+validates every commit itself, so whatever order the arbiter gives is
+safe to follow. This is the trust model of ERA (Dougal, *ERA:
+Epoch-Resolved Arbitration for Duelling Admins in Group Management
+CRDTs*, PaPoC '26, arXiv:2601.22963): one server trusted for ordering
+only, whose dishonesty members can detect.
 
 ## Proposal
 
+### Terms
+
+- **Leaf**: a member's entry in the MLS group's tree. Here each leaf is
+  one device. Its *credential* names the device (§2).
+- **KeyPackage**: the MLS object a device publishes so that others can
+  add it to a group. **Welcome**: the MLS message that gives an added
+  device the group's state.
+- **Eligible device**: a device of a user who is joined or invited in
+  the room's state and, by default, cross-signed by that user (§2).
+- **Bound**: a leaf is bound to a device when its credential passes the
+  check of §2 for that device.
+- **Epoch id**, **epoch name**: the two identifiers of an epoch (§1).
+- **Held epoch**: an epoch whose MLS group state the device stores.
+- **Extremity**: a held epoch that no commit the device has accepted
+  builds on or closes. A device with more than one extremity sees a
+  **fork**; each extremity is the tip of a **branch**.
+- **Refused commit**, **tainted epoch**: a commit that fails the checks
+  of §4, and the epoch it starts.
+- **Reconcile**: compare the group's leaves with the room's eligible
+  devices and commit the difference (§5.2).
+- **State heads**: the `prev_state_events` of an event, the latest state
+  events its sender had seen (MSC4242 state links).
+- **Seal**: the state heads that the winning epoch's commit recorded
+  (§7).
+- **Repair**: photon's mechanism for fetching events a device is missing
+  from another member.
+
 ### 1. Epoch identity
 
-An epoch is named by what it is: its **epoch id** is an MLS exporter
-secret,
+An epoch has two identifiers.
+
+Its **epoch id** is an MLS exporter secret,
 
 ```
 epoch_id = MLS-Exporter("DMLS epoch ID", "", Hash.length)
 ```
 
-computed by every member from the epoch's key schedule, so two members
-hold the same epoch id iff they hold the same group state. It is the key
-of the epoch's storage partition and the routing key on the wire.
+which every member computes from the epoch's key schedule. Two members
+hold the same epoch id if and only if they hold the same group state. The
+epoch id keys the stored group state and routes messages on the wire.
 
-An epoch has a second name, for the arbiter: **the SHA-256 of the
-TLS-serialised MLS commit message that started it**, base64. The genesis
-epoch is named by the room's name to the arbiter, which is a hash of the
-room id shaped like a room id (§5.1): the arbiter is never shown the room
-id. Every member learns a commit's hash on receiving it, whether or
-not it merges it, which is what lets a member tell the arbiter about a
-commit it refused (§5.4). The epoch id, by contrast, is derived from
-secrets only a member who merges the commit has. The commit's event id
-would do as well, except that the event carries the arbiter's ruling on
-the commit (§5.1), which names it.
+Its **epoch name** is what the arbiter is told: the SHA-256 of the
+TLS-serialised MLS commit message that started the epoch. The first epoch
+(genesis) is named by the room's name to the arbiter instead, a hash of
+the room id (§5.1), so the arbiter is never shown the room id. A member
+learns a commit's hash on receiving it, whether or not it can merge it,
+so it can tell the arbiter about a commit it refused (§5.4). The epoch
+id cannot serve here because only a member who merges the commit can
+derive it, and the commit's event id cannot because the event contains
+the ruling, which names the commit.
 
-Epochs and their parent/child relationships form each device's witnessed
-**epoch DAG**: an ordinary commit is an edge, a concurrent commit creates
-a sibling (a **fork**), a resolution is the only multi-parent edge, a
-Welcome roots a joiner's view. The DAG is not transferred or agreed; what
-is agreed is the **extremity set**, the epochs not yet superseded, which
-the rules below keep convergent.
+Epoch ids, epoch names and ruling names (§5.1) are written in unpadded
+standard base64.
+
+Each device sees epochs as a directed graph: a commit is an edge from the
+epoch it is built on to the epoch it starts, and a commit that closes a
+fork has several parents. Devices do not exchange or agree on this graph.
+What the rules below keep in agreement is the set of extremities.
 
 ### 2. The wire
 
-The identifiers carry the name `fermion`, the MLS plumbing these events
-belong to.
+The identifiers use the name `fermion`.
 
 | Event | Where | Content |
 |---|---|---|
-| `org.matrix.experimental.fermion.v1.encrypted` | plain to-device | `{epoch, message, ruling?}`: an MLS application message encrypted in `epoch` (base64 epoch id), with the group id and epoch number cut from its header. Names no room: the epoch id, an exporter secret, picks the room for whoever holds the epoch. Carries a photon PDU or ephemeral payload. `ruling` only in a sequenced room (§5.8). |
-| `org.matrix.experimental.fermion.v1.commit` | room event (a photon PDU), fanned out as an application message of the epoch it closes, also to the users it removes | `{epoch, commit, packed?, base, resolves, ruling?}`: the MLS epoch number it starts, the TLS-serialised `MLSMessage` carrying the commit (a public message), `base` the epoch id it is built on, `resolves` the epoch ids it closes besides `base`, and `ruling`, the arbiter's signed receipt for it (§5.1), absent if the committer could not reach the arbiter. A commit too big for an event is an encrypted file instead, named in `packed` by key and hash, with `commit` empty |
-| `org.matrix.experimental.fermion.v1.welcome` | Olm-encrypted to-device, to the added device | `{room_id, payload}`: a deflated, possibly media-offloaded `{welcome, commit, history, history_cut, ruling?}`: the MLS Welcome, the commit event that added the device, and the commit's ancestors that the device's user may read, latest first |
-| `org.matrix.experimental.fermion.v1.arbiter` | photon state event (in the encrypted DAG, invisible to servers), state key `""`, sent by the creator at genesis | `{server_name, vanilla_mls?}`: names the homeserver that arbitrates the room, and whether the room is sequenced for vanilla MLS (§5.8, default false). It is not itself a ruling: the arbiter never sees it, and members honour it only if the creator sent it |
-| KeyPackages | one-time keys, algorithm `org.matrix.experimental.fermion.v1.key_package` | shaped like `signed_curve25519` keys; a last-resort package as the fallback key |
+| `org.matrix.experimental.fermion.v1.encrypted` | plain to-device | `{epoch, message, ruling?}`: an MLS application message encrypted in `epoch` (the epoch id), with the group id and epoch number removed from its header. It names no room: a receiver finds the room by the epoch id. It carries a photon event or ephemeral payload. `ruling` appears only in a sequenced room (§5.8). |
+| `org.matrix.experimental.fermion.v1.commit` | room event (a photon event), sent as an application message of the epoch it is built on, also to the users it removes | `{epoch, commit, packed?, base, resolves?, ruling?}`: `epoch` is the MLS epoch number the commit starts; `commit` is the TLS-serialised `MLSMessage` carrying the commit (a public message); `base` is the epoch id it is built on; `resolves` lists the other epoch ids it closes; `ruling` is the arbiter's signed receipt (§5.1), absent if the committer could not reach the arbiter. A commit over 24 KiB travels in `packed` instead, with `commit` empty: `{"deflated": <base64>}` (raw DEFLATE) if the deflated bytes are at most 24 KiB, else `{"file": <EncryptedFile>}`, an encrypted upload of the deflated bytes. A receiver inflates at most 64 MiB. |
+| `org.matrix.experimental.fermion.v1.welcome` | Olm-encrypted to-device, to the added device | `{room_id, payload}`. `payload` is packed like a commit's `packed` and holds `{welcome, commit, history, history_cut, ruling?}`: the MLS Welcome, the commit event that added the device, the commit's ancestors that the device's user may read (latest first), whether that list was cut short, and in a sequenced room the commit's ruling (§5.8). |
+| `org.matrix.experimental.fermion.v1.arbiter` | photon state event (encrypted like any room event, so no server sees it), state key `""`, sent by the creator when the room is created | `{server_name, vanilla_mls?}`: the homeserver that is the room's arbiter, and whether the room is sequenced (§5.8, default false). Members honour it only if the room's creator sent it. |
+| KeyPackages | one-time keys, algorithm `org.matrix.experimental.fermion.v1.key_package`, with `.xwing` appended for the X-Wing ciphersuite | shaped like `signed_curve25519` keys; a last-resort KeyPackage is published as the fallback key |
 
-`base` is the routing key that makes forks tractable: a receiver knows
-which group state to apply the commit to instead of guessing from a
-counter. `resolves` is the sender's claim about which other extremities
-its commit supersedes: the other branches of a fork it resolves, and the
-commits it refused (§5.4). Both are visible to servers, which can observe
-the DAG's shape but not its membership or content.
+A client uses one ciphersuite,
+`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` or
+`MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519`, and refuses a KeyPackage
+of the other. Each ciphersuite's KeyPackages are published under their
+own algorithm name, so a client never claims one it cannot use
+(`docs/hadron/MSC.md` §1).
 
-Sender authentication is the MLS leaf's credential,
-`{user_id, device_id, key, signatures}`: the device's Ed25519 device key
-signs the leaf's MLS signature key (`key`). A receiver takes a leaf only
-if the credential names a cross-signed device of a joined or invited
-user and that device's signature verifies. A commit's event sender must
-be the user named by the credential that signed it.
+`base` tells a receiver which held epoch to apply the commit to.
+`resolves` is the sender's claim about which other extremities the commit
+closes: the other branches of a fork, and the epochs of commits the
+sender refused (§5.4). Servers can see both, so they can observe the
+shape of the epoch graph but not membership or content.
 
-A receiver that cannot see a joined member's device list (the member's
-server unreachable, as across a partition) cannot bind that member's
-leaves. It takes them on the signer's trust: the leaves of a joined
-member with no device known to the receiver are accepted from a Welcome
-or a commit whose own signer is bound, as that signer bound them when it
-added them, and are checked once the device list arrives, when the next
-reconcile removes any that do not bind. An invitee's leaves, a signer and
-a sender are never taken on trust.
+The MLS group id is the room id. Commits are MLS public messages.
+Welcomes carry the ratchet tree. The plaintext of an application message
+is `{"type", "content"}`, the to-device event it stands for.
+
+**Credentials.** A leaf's credential is
+`{user_id, device_id, key, signatures}`. `key` is the leaf's MLS
+signature key, and the device's Ed25519 device key signs the canonical
+JSON of `{user_id, device_id, key}`. (Hadron adds fields,
+`docs/hadron/MSC.md` §2; a receiver ignores fields it does not know.) A
+receiver accepts a leaf only if the credential names a device of a joined
+or invited user, the device's signature verifies, and the device is
+cross-signed by its user. The cross-signing requirement is a client
+setting, on by default; a client SHOULD NOT turn it off, since without it
+a homeserver can add a device. The sender of a commit event must be the
+user named by the credential that signed the commit.
+
+A receiver that cannot see a joined member's device list (for example
+because that member's server is unreachable) cannot check that member's
+leaves. It accepts them from a Welcome or commit whose own signer it has
+checked, since that signer checked them when it added them. When the
+device list arrives, the next reconcile removes any leaf that fails the
+check. This exception never applies to an invited user's leaves, to the
+signer of a commit or Welcome, or to the sender of an event.
 
 ### 3. Receiver state and processing
 
 Per room, a device keeps:
 
-- a **storage partition** per held epoch: the full MLS group state at that
-  epoch, keyed by epoch id;
-- the **extremity set**: the current epoch (the one it sends in) and any
-  sibling extremities;
-- the **past**: epochs that left the extremity set, with when; their
-  partitions are retained an hour for late traffic, then deleted;
-- for each recent epoch, who authored the commit that started it and that
-  commit's event id (its name to the arbiter);
-- the event ids of the commits it has **applied** (256), and the commits
-  it has **refused** (16): event id, sender, the epoch the commit would
-  have started, and when.
+- the MLS group state of each held epoch, keyed by epoch id;
+- its extremities: the *current epoch* (the one it sends in) and any
+  others;
+- the *past*: epochs that stopped being extremities, and when. Their
+  group state is kept for an hour so late messages can be read, then
+  deleted (§6);
+- for each recent epoch, who authored the commit that started it, that
+  commit's event id, and the epoch's name;
+- the event ids of the last 256 commits it applied, and the last 16
+  commits it refused (event id, epoch name, sender, the epoch the commit
+  would have started, and when);
+- the last 256 rulings it verified (§5.1).
 
 Rules:
 
-- **Application message in epoch E**: decrypt with partition E. Messages
-  from any live branch of a fork stay readable; a fork never makes an
-  honest member's traffic unreadable. A message for an epoch not held is
-  parked (1,024 across all rooms, since an epoch not held names no room)
-  and retried after every merge: it is from a future epoch, or the
-  Welcome is behind it.
-- **Commit based on the current epoch**: process, stage, validate (§4),
-  merge. Extremities := extremities − {base} − resolves + {new}.
-- **Commit based on another held epoch** (a sibling, or an epoch in the
-  past): load that partition, process, validate and merge *there*; the
-  new epoch joins the extremities as a sibling, unless `resolves` names
-  the current epoch, in which case the new epoch becomes current. Both
-  branches stay live until a resolution supersedes them.
-- **Commit based on a tainted epoch** (one a refused commit started,
-  §4): process and merge it there; the epoch it starts is tainted too,
-  and the commit counts as refused (§5.4), unless it *mends* the branch:
-  every leaf of the group it leaves is bound to a device the room wants,
-  each to its own, and it passes §4 otherwise. A commit that mends is
-  treated as one based on any other held epoch. Members who refused the
-  branch and members whose state accepted it so meet again.
-- **Commit whose event is soft-failed** (its sender was kicked before
-  it arrived): treat as refused, and merge it into a tainted partition
-  all the same. A member who had not heard of the kick may have followed
-  it and built on it.
-- **Commit based on an epoch not held**: leave it in the DAG; it is
-  retried in DAG order after every merge, for when its base arrives. A
-  commit that merged (into an extremity or a taint) is not retried.
-- **`resolves` hygiene**: entries for epochs not held are ignored, so a
-  peer cannot make us forget an extremity we live on, and the list is
-  bounded. A commit that resolves everything we hold moves us to it.
-- A device may be fed the same commit several times (live, by repair, by
-  the Welcome that carries it): applied commits are remembered by event id.
-- **Commits are applied in DAG order**: a commit event is applied once
-  accepted into the DAG, so after every event it cites. A sender makes
-  that safe by encrypting each event under the epoch it was built in,
-  never starting a new epoch between building an event and encrypting it:
-  a commit's parents are then all readable under epochs its receivers
-  hold before it.
+- **Application message in epoch E**: decrypt with the group state of E.
+  Messages from every branch of a fork stay readable. A message for an
+  epoch the device does not hold is kept (up to 1,024 across all rooms,
+  since such a message names no room) and retried after every merge: its
+  commit or Welcome has not arrived yet.
+- **Commit based on the current epoch**: process it, validate it (§4),
+  and merge it. The extremities lose `base` and everything in `resolves`
+  and gain the new epoch.
+- **Commit based on another held epoch** (another extremity, or a past
+  epoch): load that epoch's group state and process, validate and merge
+  the commit there. The new epoch becomes an extremity. It becomes the
+  current epoch only if `resolves` names the current epoch. Both branches
+  stay in use until a commit closes the fork.
+- **Commit based on a tainted epoch** (§4): process and merge it there.
+  The epoch it starts is tainted too and the commit counts as refused,
+  unless the commit *mends* the branch: it passes §4, and every leaf left
+  in the group after it is bound to an eligible device, with no two
+  leaves bound to the same device. A commit that mends is treated as a
+  commit based on any other held epoch, so members who refused the branch
+  and members who accepted it end up on the same epoch again. A branch
+  can be mended only if each refusal on it was for a reason that depends
+  on the room state the receiver held at the time (the signer was not an
+  eligible device, an added leaf was not bound to one, or a removed leaf
+  was), since members may have judged those differently. A branch refused
+  for any other reason (for example a proposal §4 does not allow, or a
+  seal that does not build on its base's) is never mended. A branch that
+  removed an eligible device's leaf is mended only by a commit after
+  which that device has a leaf again (in Hadron, under the key the
+  room's state has for it). Otherwise a second commit built on a refused
+  one would stand with the refused change still in it.
+- **Commit whose event is soft-failed** (its sender was kicked before it
+  arrived): treat it as refused and merge it into a tainted epoch. A
+  member who had not yet heard of the kick may have accepted it and built
+  on it.
+- **Commit based on an epoch not held**: leave the event in the room. It
+  is retried after every merge, in case its base arrives. A commit that
+  was merged, as an extremity or as tainted, is not retried.
+- **Entries of `resolves` that name an epoch not held** remove nothing,
+  so a peer cannot make a device drop an extremity it is using. The
+  device remembers them (256 per room): if that epoch's commit arrives
+  later, the epoch goes straight to the past and is never an extremity. A
+  commit that resolves every extremity a device holds moves the device to
+  the new epoch. *Proposed*: a limit on the length of `resolves`; there
+  is none.
+- **Duplicates**: a device may receive the same commit several times
+  (live, by repair, inside a Welcome). It applies each commit event once,
+  by event id.
+- **Order**: a commit event is applied only once the room has accepted
+  it, so after every event it cites. To make that safe, a sender encrypts
+  each event under the epoch it was built in and never starts a new epoch
+  between building an event and encrypting it. Receivers can then read
+  all of a commit's parents under epochs they hold before the commit.
 
-**Repair.** Commits are room events, so photon's repair (its MSC,
-*Repair*) carries them: a commit whose parents are missing is fetched
-from its sender by `get_missing`, and the periodic `heads` announcement
-is the anti-entropy that finds a commit nothing cites yet. The
-announcement also names the announcer's **epoch extremities**,
-`epochs: [{epoch, commit}]` (the DMLS epoch id and the event id of the
-commit that opened it, absent for genesis or an epoch a Welcome brought
-it into). A receiver that holds no partition for an announced epoch
-fetches the commit if it lacks the event; if it holds the event, the
-groups have diverged (it refused or failed to apply the commit), which
-only a commit resolving the fork, or a re-Welcome, mends. Messages of an
-epoch not held are parked until its commit lands (§3), never fetched.
+**Fetching missing commits.** Commits are room events, so photon's
+repair (its MSC, *Repair*) carries them: a device fetches a commit whose
+parents are missing from its sender with `get_missing`, and photon's
+periodic `heads` announcement finds commits that nothing cites yet. The
+announcement also lists the announcer's extremities as
+`epochs: [{epoch, commit}]`: the epoch id and the event id of the commit
+that started it (absent for genesis, or for an epoch the announcer
+entered by a Welcome). A receiver that does not hold an announced epoch
+fetches the commit if it lacks the event. If it has the event, the two
+devices' groups have diverged (the receiver refused the commit or could
+not apply it), and only a commit that closes the fork, or a new Welcome,
+fixes that. Messages for an epoch not held wait for its commit and are
+never fetched.
 
-The extremity set is maintained **send-driven**: a receiver never elects a
-winner among its extremities on its own. A receiver that collapsed a fork
-locally would drop a branch others still live on with nothing to bring
-them across. Convergence happens only through commits: ours, or someone
-else's.
+**Forks are closed only by commits.** A receiver never picks a winner
+among its extremities and drops the rest on its own. If it did, it would
+drop a branch other members still use, with nothing to bring them
+across.
 
-### 4. Validation at the merge point
+### 4. Validating a commit
 
-Every path by which a commit enters local state (current epoch, sibling,
-retried) runs the same check after staging and before merging:
+Every path by which a commit enters local state runs the same checks,
+after staging the commit and before merging it:
 
 - the commit is signed by a leaf whose credential names the event's
-  sender;
-- every Add is a device of a user the room's resolved state shows joined
-  or invited, and one of that user's current cross-signed devices;
-- every Remove is of a device that is not;
-- it carries no proposal other than Add and Remove.
+  sender and is bound to an eligible device, and the event is not
+  soft-failed;
+- if the commit replaces the committer's leaf, the new leaf is bound to
+  the same device as the old one;
+- every added leaf is bound to an eligible device (per the receiver's
+  resolved room state), and that device is not already in the group;
+- no removed leaf is one that is bound to an eligible device and whose
+  user is also joined or invited in the state at the commit event's own
+  `prev_state_events` (the state its committer saw). A removal that the
+  committer's state justified is accepted even where the receiver's
+  state does not justify it; a device removed wrongly this way is added
+  back by the next reconcile;
+- the commit carries no proposal other than Add, Remove, and the one
+  that sets the seal: a GroupContextExtensions proposal that sets
+  extension `0xf5ea` to the commit event's `prev_state_events` and
+  changes nothing else (§7). Every member's commit must carry it. (Hadron
+  also allows ExternalInit, `docs/hadron/MSC.md` §3.);
+- the seal it sets builds on the seal of its base epoch: every event in
+  the base epoch's seal is one of the new seal's events or their
+  state-DAG ancestors.
 
-A rejection leaves the extremity set untouched and records the refusal
-(§3), but the commit is merged all the same, into a **tainted**
-partition: an epoch the receiver holds (so it can read traffic sent under
-it and process a commit built on it) but is never at, never sends from,
-never builds on, and never counts as an extremity; it is retired on the
-clock of §6 like any past epoch. A tainted commit's `resolves` are not
-honoured. Room state here is photon's: the client's own
-resolution of the `m.room.member` events it holds. Since a commit is
-applied only after its DAG parents, the membership event it reacts to is
-in that state when it is checked; a refusal is forgotten once the commit
-merges.
+"Room state" here is photon's: the client's own resolution of the events
+it holds. Because a commit is applied only after the events it cites, the
+membership event it reacts to is already in that state when the commit is
+checked.
 
-Welcomes are checked the same way: the Welcome's group id must be the
-room's, the GroupInfo signer's leaf must be bound to the device that
-sent the Welcome over Olm, that device must be one of a joined or invited
-member of the room the invite bundle describes, every leaf of the tree
-must pass the leaf check of §2, and the Welcome's commit event must be
-from the signer's user.
+A commit that fails is **refused**. The device records the refusal (§3)
+and leaves its extremities unchanged, but still merges the commit, into
+a **tainted** epoch. The device holds a tainted epoch so that it can read
+messages sent under it and process commits built on it, but never sends
+in it, never builds a commit on it, and never counts it as an extremity.
+It deletes a tainted epoch on the schedule of §6. It ignores a refused
+commit's `resolves`. (A sequenced room handles a refused commit
+differently, §5.8.)
+
+A refused commit is judged once. It stays refused even if the receiver's
+state later catches up (*Potential issues*, 1). Only a commit that could
+not be staged at all is retried.
+
+**Welcomes** are checked the same way. The Welcome's group id must be the
+room's. Every leaf of its tree must pass the leaf check of §2. The leaf
+that signed its GroupInfo must be bound to the device that sent the
+Welcome over Olm, which must be an eligible device in the room as the
+joiner's copy of it describes. The commit event inside the Welcome must
+be from the signer's user.
 
 ### 5. The arbiter
 
 #### 5.1 Reports and rulings
 
-The arbiter is the homeserver named in the arbiter event. A member
-reports every commit it makes to its own homeserver, before sending it,
+The arbiter is the homeserver named in the arbiter event (§2). The event
+is optional: a room without one has no arbiter and closes forks as in
+§5.5. (A sequenced room, §5.8, always has one.)
+
+A member reports every commit it makes to its own homeserver, before
+sending it:
 
 ```
 POST /_matrix/client/unstable/org.matrix.experimental.fermion.v1/rooms/{roomId}/commits
 {"arbiter": "creator.example", "base": "<c1>", "epoch": "<c2>", "resolves": ["<c1b>"]}
 ```
 
-where `{roomId}` is the room's name to the arbiter: `!<urlsafe base64 of
-SHA-256("org.matrix.experimental.hadron.arbiter_room" ‖ room id)>:arbiter.invalid`,
-which every member derives and from which no server learns the room id.
-The member's homeserver answers itself if it is the arbiter and otherwise
-relays over federation (`PUT /_matrix/federation/unstable/org.matrix.experimental.fermion.v1/rooms/{roomId}/commits`).
-`base`, `epoch` and `resolves` are epoch names (§1). The arbiter judges
-nothing: it signs a **ruling** on every commit reported, its receipt,
-and replies `{ruling}`. A commit reported again (a retry) gets the
-ruling it already has.
+`{roomId}` is the room's name to the arbiter:
+`!<urlsafe base64 of SHA-256("org.matrix.experimental.hadron.arbiter_room" ‖ room id)>:arbiter.invalid`.
+Every member derives the same value and no server learns the room id from
+it. `base`, `epoch` and `resolves` are epoch names (§1): the epoch the
+commit is built on, the epoch it starts, and the epochs it closes. If the
+member's homeserver is the arbiter it answers itself. Otherwise it relays
+the report over federation
+(`PUT /_matrix/federation/unstable/org.matrix.experimental.fermion.v1/rooms/{roomId}/commits`).
 
-The ruling is a signed JSON object `{room_id, index, canonical, prev,
-ts, signatures}`, signed with the arbiter's federation signing key;
-`index` counts the room's rulings from 0, in the order the arbiter heard
-of the commits; `canonical` names the commit; `prev` is the previous
-ruling's **name**, the SHA-256 of its canonical JSON (signatures
-included) in base64 like an epoch's name, absent at index 0. The room's
-rulings are one hash chain: the arbiter's log of the commits it was
-told of, in order. The commit's event carries its ruling (`ruling` in
-the commit content, §2), so every member who receives the commit holds
-it, and a commit without one is known to have been made cut off from
-the arbiter. A member verifies every ruling it sees (§5.3) against the
-arbiter's keys from `GET /_matrix/key/v2/query/{serverName}` on its own
-homeserver, which it trusts only for keys the arbiter signed itself; a
-ruling for another room, or without a signature that verifies, is
-dropped. Keys are cached until their `valid_until_ts` and fetched again
-when a signature fails against them (*Potential issues*, 3).
+The arbiter signs a ruling for every commit reported and replies
+`{ruling}`. It keeps the room's last 64 rulings. A commit reported again
+gets the ruling it already has while that ruling is among the 64; after
+that it gets a second ruling at a new index (*Potential issues*, 8).
 
-A commit that arrives without a ruling (its author was cut off, §5.5)
-is reported by every member that receives it, as its author would have.
-The arbiter receipts a commit once however many report it, so they all
-hold the same ruling, and the commit is ruled late rather than never.
-An arbiter that will not rule a commit is thereby refusing it in front
-of every member that holds it, not only its author (security
-considerations).
+A ruling is a signed JSON object
+`{room_id, index, canonical, base, prev?, ts, signatures}`, signed with
+the arbiter's federation signing key:
+
+- `room_id` is the room's name to the arbiter;
+- `index` counts the room's rulings from 0, in the order the arbiter
+  heard of the commits;
+- `canonical` is the name of the epoch the commit starts, and `base` the
+  name of the epoch it was reported as built on;
+- `prev` is the **name** of the previous ruling, absent at index 0. A
+  ruling's name is the SHA-256 of its canonical JSON, with `unsigned`
+  and every signature except the arbiter's removed first, so that
+  whoever relays a ruling cannot change its name.
+
+A room's rulings therefore form one hash chain: the arbiter's log of the
+commits it was told of, in order.
+
+A commit's event carries its ruling (§2), so every member who receives
+the commit has it, and a commit without one is known to have been made
+without reaching the arbiter. A member verifies every ruling it receives
+(§5.3) and drops one that is for another room or has no valid signature
+by the arbiter. It gets the arbiter's keys from
+`GET /_matrix/key/v2/query/{serverName}` on its own homeserver and
+accepts only key objects the arbiter signed itself. (If that returns
+nothing, it reads `GET /_matrix/key/v2/server`, which serves the case
+where the arbiter is the member's own homeserver.) It caches the keys
+until their `valid_until_ts` and fetches them again when a signature
+fails to verify, which covers a key rotated early. Keys listed under
+`old_verify_keys` verify rulings signed before a rotation. If the member
+cannot fetch the keys it drops the ruling and tries again the next time
+it sees one.
+
+A member that receives a commit with no ruling reports it, as its author
+would have. The arbiter gives the same ruling to everyone who reports the
+same commit (within the 64 it keeps), so the commit is ordered late
+rather than never. If the arbiter declines to rule a commit, every member
+that holds the commit sees that (*Security considerations*).
 
 #### 5.2 Who commits, and when
 
-Every member reconciles: it diffs the group's leaves against the eligible
-devices of the room's joined and invited users whenever the room changes,
-and the lowest leaf with a diff commits at once, the others after a delay
-(`commit_delay_ms`, 10s) times their rank, so the common case is one
-commit per change. A fork a member holds is resolved by the author of its
-lowest extremity, at once and whatever else it has to commit (the
-resolution carries the difference too), and by any other member on that
-branch after the delay.
+Every member reconciles whenever the room changes: it compares the
+group's leaves with the room's eligible devices. If they differ, the
+member with the lowest leaf index commits at once. Each other member
+waits its rank (the number of leaves below its own) times the commit
+delay (`commit_delay_ms`, default 10 s) and commits only if the
+difference is still there. The usual result is one commit per change.
 
-Before building, the member asks the arbiter what it heard of last
-(`GET …/rooms/{roomId}/commits?arbiter=…`, the room's latest rulings,
-relayed like a report). A ruling newer than the latest the member holds
-that names a commit it does not hold means a commit is on its way, and
-committing now would fork it: the member waits one commit delay and
-looks again. It waits at most once per commit that arrives: a commit
-landing (anyone's) renews the wait, nothing else does, so an arbiter
-naming commits nobody made costs one delay per real commit and cannot
-stall a committer. The answer is advisory and unverified; the worst a
-lying arbiter does with it is cost that delay. Then the member
-builds the commit, reports it, fans it out with the ruling in the
-event, and merges it. If the arbiter cannot be reached, the member
-commits without a ruling. Commits built in the same window still fork
-(§3); the arbiter's order is what the fork is resolved by (§5.3).
+A member that holds a fork closes it (§5.3) if it authored the commit
+that started the fork's lowest extremity, comparing epoch ids as bytes.
+It does so at once, and the same commit carries any membership difference
+too. Every other member closes the fork itself after its rank plus one
+delays, in case that author is gone. A member whose fork-closing commits
+keep crossing other members' doubles its delay each time, up to 64 times
+the delay.
 
-#### 5.3 Resolution by the earliest ruling
+Before building a commit, the member asks the arbiter for the room's
+latest rulings
+(`GET /_matrix/client/unstable/org.matrix.experimental.fermion.v1/rooms/{roomId}/commits?arbiter=…`,
+relayed over federation like a report; the arbiter returns the latest
+eight). If a ruling newer than any the member holds names a commit the
+member does not hold, that commit is on its way and committing now would
+fork it, so the member waits one commit delay and looks again. It waits
+at most once per commit that arrives: only a commit arriving (from
+anyone) allows another wait. An arbiter that names commits nobody made
+therefore costs one delay per real commit and cannot stall a committer.
+The member does not verify this answer; the worst a false answer does is
+cost that delay.
 
-A fork's **winner** is the extremity on the branch the arbiter heard of
-first: the one with the lowest ruling index over the commits on its
-branch since the fork point. A branch without a ruling loses to any
-with one; between branches without, the lexicographically lowest
-extremity wins, as without an arbiter (§5.5). Weighing the branch, not
-the extremity, means a commit built on an old epoch cannot unseat a
-branch whose commits were ruled before it, however late it is reported:
-the receipt log orders branches, and nothing a sender controls does. The
-resolver (§5.2) builds the resolution on the winner: a commit built on
-it, no membership change, `resolves` carrying the other branches. Every
-member weighs a fork the same way over the extremities it holds, so a
-resolution built by a member that held less is itself an extremity to
-be weighed: the commit the arbiter heard of first wins the next round
-too, and the room converges by commits, as §3 requires. A
-member receiving a commit with a ruling that is news to it, while it
-holds a fork, reconciles again, in case it is the resolver.
+The member then builds the commit, reports it, sends it with the ruling
+in the event, and merges it. If it cannot reach the arbiter it commits
+without a ruling. Commits built at the same time still fork (§3); the
+arbiter's order decides how the fork is closed.
 
-Rulings reach a member in the commits that carry them, whoever sent
-those; the sender is a courier, and a ruling's position in the DAG means
-nothing, since rulings are ordered by index. A verified ruling that
-contradicts one held is an equivocation: one with an index already held
-naming another commit, or one whose `prev` is not the name of the ruling
-held at the index before (or which the ruling held at the index after
-does not name). The member marks the room's arbiter equivocated and
-takes no ruling into account after that, resolving as in §5.5.
+#### 5.3 Closing a fork on the earliest ruling
 
-A resolution changes no membership; whatever the losing branch did is
-redone on the canonical one by the next reconcile, including re-adding a
-member who joined on the losing branch, who receives a fresh Welcome.
+For each extremity, take the commits on its branch since the point where
+the branches diverged, and find the lowest `index` among their rulings.
+The fork's **winner** is the extremity whose branch has the lowest such
+index. A branch with no ruling loses to any branch with one. Among
+branches still tied, the extremity with the lowest epoch id (compared as
+bytes) wins, as without an arbiter (§5.5). (Hadron inserts one more
+tie-break before the epoch id, `docs/hadron/MSC.md` §2.2.)
 
-#### 5.4 A refused commit
+The comparison is over the whole branch, not just its last commit, so a
+commit built on an old epoch cannot beat a branch whose commits were
+ruled before it, however late it is reported. Nothing a sender controls
+decides the order.
 
-The arbiter cannot judge a commit: it has no room state (photon rooms
-exist only on clients) and never sees the commit. So it receipts commits
-members refuse (§4). A refused commit is merged into a tainted
-partition, never an extremity, so its ruling counts for nothing in any
-fork. Members resolve it away: a member's next commit's `resolves`
-carries the epochs of the commits it refused at least a commit delay
-ago (tainted on the resolver, live on whoever accepted them), so a
-member that holds one as an extremity (its author, or a member whose
-state accepted it) moves to the resolver by the ordinary rule of §3; a
-commit continuing a refused branch is processed on the tainted
-partition and refused in turn unless it mends the branch (§3), so a
-branch of any depth is resolved in one commit. The delay is what keeps an honest refusal (a kick commit
-that beat its kick event) from being resolved away: by the time the
-member commits, the event has landed and the commit has merged.
+The member that closes the fork (§5.2) builds a commit on the winner
+that changes no membership and lists the other extremities in
+`resolves`. Every member picks the winner the same way over the
+extremities it holds. A fork-closing commit from a member that held
+fewer extremities is itself an extremity to compare, and the commit the
+arbiter heard of first wins again, so the room converges. Whatever the
+losing branches changed is redone on the winning one by the next
+reconcile. That includes adding back a device that joined on a losing
+branch, which receives a new Welcome.
+
+A member that holds a fork and receives a commit with a ruling it had
+not seen reconciles again, in case it should now close the fork.
+
+Rulings are ordered by `index` only. Who relayed a ruling, and where the
+commit that carries it sits in the room, mean nothing. A verified ruling
+that contradicts one already held is an **equivocation**: it has an
+index already held but names another commit, or its `prev` is not the
+name of the ruling held at the previous index, or the ruling held at the
+next index does not name it. A member that sees an equivocation ignores
+all of the room's rulings from then on and closes forks as in §5.5.
+
+#### 5.4 Refused commits
+
+The arbiter rules commits that members go on to refuse (§4), because it
+cannot check them. A refused commit's epoch is tainted and never an
+extremity, so its ruling plays no part in any fork.
+
+Members close a refused branch explicitly. A member's next commit lists
+in `resolves` the epochs of the commits it refused at least one commit
+delay ago. A member that holds one of those epochs as an extremity (the
+refused commit's author, or a member whose state accepted it) then moves
+to the new commit by the ordinary rule of §3. Because a commit built on
+a refused one is refused in turn unless it mends the branch (§3), one
+commit closes a refused branch of any length.
+
+The delay gives a commit that could not be staged yet time to arrive
+before it is closed. It does not rescue a commit that was staged and
+refused because the receiver's state was behind (for example a commit
+that removes a kicked user, applied before the kick event); see
+*Potential issues*, 1.
 
 #### 5.5 Without the arbiter
 
-Cut off from it, members fork and resolve by epoch id: the author of
-the lexicographically lowest extremity builds the resolution on that
-extremity, `resolves` the rest, changes no membership. Members from
-before the fork hold every branch (each sibling commit was applied on
-its retained base), so whichever extremity the resolver chose, they can
-apply the resolution. Two members resolving the same fork concurrently
-fork again; the next resolution collapses the smaller fork. When the
-arbiter is back, the next commit is receipted like any other; a commit
-made while cut off is reported by whoever receives it (§5.1), so it is
-ruled as of then, and loses any fork to a branch ruled before it (§5.3).
+When members cannot reach the arbiter, or the room has none, forks are
+closed by epoch id alone: the author of the lowest extremity builds a
+commit on that extremity that lists the others in `resolves` and changes
+no membership. Members who were in the group before the fork hold every
+branch, because they applied each of the forking commits on the epoch it
+was built on, so they can apply this commit whichever extremity it
+picks. Two members closing the same fork at once fork again, and the
+next such commit closes the smaller fork.
 
-#### 5.6 What the arbiter cannot do
+When the arbiter is reachable again, the next commit gets a ruling like
+any other. A commit made without the arbiter is reported by whoever
+receives it (§5.1). It is ordered as of that report, and so loses any
+fork to a branch ruled before it (§5.3).
 
-The arbiter never learns who is in the room, and needs no proof of it: a
-ruling grants nothing. A report from a stranger, from a device the room
-kicked, or for a phantom (a commit reported and never sent) is receipted
-like any other; the commit, if it exists, is refused by every member
-(the DAG soft-fails an event from a user who is not joined, and §4
-refuses a commit signed by a device the room does not want) or cannot be
-staged, so it is nobody's extremity and nobody's base, and a commit
-nobody holds plays no part in anyone's fork. Nothing the arbiter says,
-honestly or not, can wedge the room: members build only on what they
-hold and trust. What the arbiter can do is order (§5.3), and what it
-learns is epoch names, `base` and `resolves` (the commit DAG's shape),
-which server and user reported, and when.
+#### 5.6 What the arbiter can and cannot do
+
+The arbiter does not know who is in the room and asks for no proof of
+membership, because a ruling grants nothing. It rules a report from a
+non-member, from a kicked device, or for a commit that was never sent
+like any other. If such a commit exists, every member refuses it (photon
+soft-fails an event from a user who is not joined, and §4 refuses a
+commit signed by a device that is not eligible) or cannot stage it, so
+nobody builds on it. A commit nobody holds plays no part in anyone's
+fork. Nothing the arbiter says can block the room, because members build
+only on commits they hold and accepted.
+
+What the arbiter can do is choose the order (§5.3). What it learns is the
+epoch names in each report (`base`, `epoch` and `resolves`, which
+together show the shape of the epoch graph), which server and user sent
+each report, and when. The servers that relay reports learn the same.
 
 #### 5.7 Changing the arbiter, and having several (proposed)
 
@@ -363,348 +490,360 @@ which server and user reported, and when.
 
 The arbiter event names a list of servers, `{"servers": [..]}`
 (`server_name` stays as its first entry for older clients), and the
-genesis power levels put the event at the creator's level, so only an
-admin changes it. Changing it is a state event like any other under §7:
-counted while the sealed state authorises its sender, and the admin
-commits at once to seal it, as for any state of their own. Nothing else
-is needed for rotation; what has to change is how rulings are counted.
+room's initial power levels put the event at the creator's level, so only
+an admin changes it. Changing it is a state event like any other under
+§7: it counts while the sealed state authorises its sender, and the
+admin commits at once to seal it. Rotation needs nothing else; what has
+to change is how rulings are counted.
 
-**Which rulings count.** A commit's *electorate* is the list named by
-the arbiter event in the state its `prev_state_events` resolve to, the
-state it seals (§7). A committer reports to every server in its
-electorate, in parallel, and sends once a majority has answered or a
-short timeout has passed, carrying every ruling it got (`rulings` in the
-commit content, `ruling` staying as the first for older clients); a
-member that receives a commit lacking a ruling from one of the commit's
-electorate reports it there (§5.1). A ruling counts for a branch only if
-its signer is in the electorate of the branch's opening commit, and
-rulings form one chain per server. So the commit that carries a new
-arbiter event is scored by the new servers and the old one has no say
-over its own replacement, whatever it rules or declines to rule; and
-members, who already resolve the state a commit seals, can compute every
-electorate without a round trip.
+**Which rulings count.** A commit's *electorate* is the server list in
+the arbiter event of the state its `prev_state_events` resolve to (the
+state it seals, §7). A committer reports to every server in its
+electorate in parallel. It sends the commit once a majority has answered
+or a short timeout has passed, with every ruling it got (`rulings` in the
+commit content; `ruling` stays as the first for older clients). A member
+that receives a commit lacking a ruling from one of its electorate
+reports it there (§5.1). A ruling counts for a branch only if its signer
+is in the electorate of the first commit on that branch, and each server
+has its own chain of rulings. So the commit that carries a new arbiter
+event is scored by the new servers, and the old arbiter has no say over
+its own replacement. Members already resolve the state each commit
+seals, so they can compute every electorate without a round trip.
 
-**Who wins a fork.** For each extremity, its branch's electorate (the
-union over the extremities, where they differ); for each server in that
-union, the branch it heard of first, by the lowest ruling index on the
-branch since the fork point as in §5.3, a branch without that server's
-ruling losing to one with it. The winner is the branch that wins under
-the most servers; a tie, including every branch at zero, falls to the
-lowest epoch id as in §5.3. With one server throughout this is §5.3
-exactly, so it changes nothing for rooms that stay at one arbiter.
+**Who wins a fork.** Take the union of the electorates of the fork's
+branches. For each server in it, find the branch that server heard of
+first, by the lowest ruling index on the branch as in §5.3; a branch
+without that server's ruling loses to one with it. The winner is the
+branch that wins under the most servers. A tie, including every branch
+winning under none, goes to the lowest epoch id as in §5.3. With one
+server throughout this is exactly §5.3, so rooms that keep one arbiter
+are unaffected.
 
-**What it buys.** A censoring arbiter (security considerations) is
-replaced by an admin's state event and one commit, which it cannot
-block. With three servers, say the admins' homeservers, one that
-censors or is down is outvoted by two, so the room neither freezes nor
-hands the choice to one operator; two down leave ties, which the epoch
-id breaks, so liveness degrades to §5.5 rather than stopping. Two
-admins rotating to different servers at once produce two branches each
-scored by its own server, a tie broken by epoch id, and state
-resolution picks between the two arbiter events: an admin fight, settled by the power levels like any other. A majority of
-colluding servers can still choose among honest concurrent commits
-(*Potential issues*, 1), as one can; nothing lets any number of them forge a
-commit, read one, or move anyone (§5.6).
+**What it gives.** An admin replaces an arbiter that withholds rulings
+(*Security considerations*) with a state event and one commit, which the
+old arbiter cannot block. With three servers, one that withholds rulings
+or is down is outvoted by the other two. With two down, branches tie and
+the epoch id decides, so the room behaves as in §5.5 rather than
+stopping. Two admins rotating to different servers at once produce two
+branches, each scored by its own server; the tie goes to the epoch id,
+and state resolution picks between the two arbiter events by power level
+as for any conflicting state. A colluding majority of servers can still
+choose among honest commits made at the same time, as a single arbiter
+can. No number of them can forge a commit, read one, or change
+membership (§5.6).
 
 **Costs.** One report per server per commit, one ruling per server in
 the commit event (about 300 bytes each), and one state resolution per
-commit applied to find its electorate, which the receiver keeps with the
-epoch. A server named for the first time starts its chain at index 0.
+applied commit to find its electorate, which the receiver stores with
+the epoch. A server named for the first time starts its chain at index
+0. The arbiter server itself needs no change: it already keeps one chain
+per room and needs no knowledge of the other servers.
 
-#### 5.8 Sequenced (vanilla MLS) rooms: the arbiter as an encrypted log
+#### 5.8 Sequenced rooms: the arbiter keeps an encrypted log
 
-A room created with `vanilla_mls: true` in its arbiter event has no
-forks, so a vanilla MLS client (one holding a single epoch, with no
-sibling extremities and no resolutions) can be a member. The arbiter
-keeps a log of the room's commits, encrypted so that it reads none of
-them, and members apply the log in order, every one of them reaching
-the same verdict on every entry.
+A room created with `vanilla_mls: true` in its arbiter event is
+*sequenced*: it never forks, so a client that holds a single epoch can be
+a member. (Such a client is still not an unmodified RFC 9420 client: the
+message format of §2 and the key schedule of §6 are this document's.)
+The arbiter keeps a log of the room's commits in encrypted form, which it
+cannot read. Members apply the log in order, and every member reaches
+the same decision on every entry.
 
 The wire:
 
-- A report carries `vanilla_mls: true` and `commit`: the commit as it is
-  fanned out, the TLS-serialised MLS application message carrying the
-  commit event, encrypted under the epoch the commit is built on
-  (§2), base64. `epoch` is the unpadded-base64 SHA-256 of those bytes,
-  which the arbiter checks; the ruling's `canonical` is therefore the
-  ciphertext's name, and the epoch the commit starts is named by it.
-  The arbiter refuses (`{tip}`, the last entry's name) a report whose
-  `base` is neither the room id (genesis) nor an entry it still holds,
-  and a blob over 256 KiB. It keeps the blob for seven days.
-- The ruling rides beside the ciphertext: the to-device envelope
-  (`…fermion.v1.encrypted`) gains `ruling`, and the Welcome payload
-  gains `ruling`, the ruling on the commit that added the joiner. A
-  receiver ignores a `ruling` whose `canonical` is not the hash of the
-  `message` beside it. The commit event itself carries no ruling in a
-  vanilla room.
-- `GET …/commits?arbiter=…&since=N` answers `{rulings, commits}`: the
+- A report carries `vanilla_mls: true` and `commit`: the base64 of the
+  commit exactly as it will be sent to the room, that is the `message`
+  value of the `…fermion.v1.encrypted` to-device content (§2) that
+  carries the commit event, encrypted under the epoch the commit is
+  built on. `epoch` is the SHA-256 of those bytes, which the arbiter
+  checks. The ruling's `canonical` is therefore the hash of the
+  ciphertext, and that hash is the name of the epoch the commit starts.
+  The arbiter accepts a report only if its `base` is the room's name to
+  the arbiter (genesis) or the name of an entry the log still holds.
+  Otherwise it issues no ruling and replies `{tip}`, the name of the
+  last entry. A `commit` over 256 KiB gets `413 M_TOO_LARGE`, and an
+  `epoch` that is not the hash of `commit` gets `400 M_INVALID_PARAM`.
+  The arbiter keeps each entry's ciphertext for seven days.
+- The ruling travels beside the ciphertext, not inside the commit event:
+  in `ruling` of the to-device content, and in `ruling` of the Welcome
+  payload for the commit that added the joiner. A receiver ignores a
+  `ruling` whose `canonical` is not the hash of the `message` beside it.
+- `GET …/commits?arbiter=…&since=N` returns `{rulings, commits}`: the
   log's rulings with index greater than `N`, oldest first, at most 64,
-  and the blobs it still holds for them by `canonical`. Without
-  `since`, the latest eight rulings, with their blobs.
+  and the ciphertexts the log still holds for them, keyed by
+  `canonical`. `since=-1` reads from the start. Without `since` it
+  returns the latest eight rulings with their ciphertexts.
 
 The client:
 
-- **Order.** A member holds the index of the last entry it processed
-  (the highest ruling it has noted). A commit arriving by fan-out whose
-  ruling's index is not the next one is not applied; the member reads
-  the log from its index and processes each entry in turn: decrypt
-  under its current epoch and apply, or skip for good if the entry does
-  not decrypt, is not a commit, or does not apply. An entry whose
-  ruling fails to verify stops the read. The verdict on an entry is a
-  function of the entry and the ones before it, so every member skips
-  and applies alike.
+- **Order.** A member tracks the index of the last log entry it
+  processed. It does not apply a commit that arrives from the room with
+  a ruling index beyond the next one. Instead it reads the log from its
+  own index and processes each entry in turn: it decrypts the entry
+  under its current epoch and applies it, or skips it for good if it
+  does not decrypt, is not a commit, or does not apply. It does not
+  apply an entry whose ruling's `base` is not the name of its current
+  epoch. An entry whose ruling fails to verify stops the read. The
+  decision on an entry depends only on that entry and the ones before
+  it, so every member skips and applies the same entries. A member that
+  holds a logged commit it cannot apply yet (its event is waiting for
+  earlier events) makes no commit until it can.
 - **The committer.** It reads the log before building. It sends nothing
-  without a ruling: refused, or unable to reach the arbiter, it clears
-  its pending commit and commits again after a delay. If the ruling's
-  index is not the next it expected, it reads the entries between
-  before merging; if its epoch moved, it discards its commit (noting
-  the ruling, so the log is read past it); if not, it merges and sends.
+  without a ruling: if the arbiter refuses the report or cannot be
+  reached, the committer discards its commit and tries again after a
+  delay. If the ruling's index is beyond the next one it expected, it
+  first reads the entries in between. If one of them moved its epoch, it
+  discards its commit (but records the ruling, so later reads pass it).
+  Otherwise it merges and sends.
 - **Refused commits are followed.** A commit that applies but fails §4
-  (a leaf not bound to a wanted device, a wanted device removed) is
-  merged all the same, instead of held tainted: the §4 verdict depends
-  on a device list members may not see alike at the moment, and a
-  split verdict in a vanilla room is a split group. The leaves such a
-  commit added are *unaccepted*: application messages from them are
-  dropped, and the next reconcile removes them (a reconcile removes any
-  leaf not bound to a wanted device). A wanted device it removed is
-  re-added.
-- A second Welcome starts the joiner over.
+  is merged as the current epoch, not held as tainted. The outcome of §4
+  depends on device lists that members may not see alike at that
+  moment, and in a sequenced room members who decided differently would
+  be in different groups for good. Leaves that such a commit added are
+  *unaccepted*: members drop application messages from them, and the
+  next reconcile removes them (a reconcile removes any leaf not bound to
+  an eligible device) and adds back any eligible device the commit
+  removed. This limits the damage to one round of commits, except for a
+  ruled commit that removes every other leaf, which leaves nobody to
+  undo it.
+- **A second Welcome** makes the joiner start over from it. (In a room
+  that is not sequenced, the epoch of a second Welcome becomes another
+  extremity, or the Welcome is dropped if the device holds that epoch or
+  knows the room has moved past it.)
 
-What a member can do to the log, and what it costs: garbage is skipped
-by everyone and costs the arbiter storage; a commit on a stale base is
-logged, skipped by everyone else and strands its author; a fictitious
-entry cannot exist, since the arbiter holds what it rules. What the
-arbiter learns beyond §5's DMLS case is each blob's MLS epoch number
-and size, for the retention window.
+What a member can do to the log: an entry that is not a valid commit is
+skipped by everyone and costs the arbiter storage. A commit built on an
+epoch the room has left is logged and skipped by everyone else; an
+author that merged it anyway is left alone on its epoch. An entry with
+no commit behind it cannot exist, since the arbiter stores what it
+rules. Compared with other rooms, the arbiter additionally learns the
+size of each commit's ciphertext, which it holds for the seven days.
 
-The cost is the Delivery Service's: without the arbiter nobody can
-commit, so a partition that does not hold it keeps sending in its epoch
-but can add, remove or rotate nobody until the arbiter is back. It
-fails safe: **membership is frozen** while the arbiter is unreachable
-(a client checks before sending a membership event, and refuses the
-change if the arbiter does not answer), so a kick is never shown as
-done while the kicked leaf still reads the room. As a backstop for the
-moment between a kick and its commit (the arbiter lost in between, or
-the kick received before the commit), a member whose group holds a leaf
-of a user the state has removed sends nothing until the commit is in. A
-member further behind than the log's retention cannot catch up and is
-removed and re-added. With `vanilla_mls` unset nothing changes: the new
-fields are absent and the log is not kept.
+The cost is that of any Delivery Service: without the arbiter nobody can
+commit. Members cut off from it keep sending in their current epoch but
+cannot add or remove anyone or rotate keys until it is back. To keep
+that safe, **membership is frozen** while the arbiter is unreachable: a
+client checks that the arbiter answers before sending a membership
+event, and fails the change if it does not. A kick is therefore never
+shown as done while the kicked device can still read the room. As a
+second safeguard for the time between a kick and its commit, a member
+whose group still has a leaf of a user the room's state has removed
+sends nothing until the commit arrives.
 
-### 6. Forward secrecy with retained epochs
+A member that is further behind than the log's seven days cannot catch
+up: it reads past the entries whose ciphertext is gone and stays behind.
+*Proposed*: it asks to be removed and re-added.
 
-Keeping several epoch partitions is in tension with MLS's rule to delete
-old epoch secrets at once. The MLS library (`DESIGN.md` §7) bounds the
-loss of forward secrecy along two axes:
+With `vanilla_mls` unset none of this applies: the extra fields are
+absent and the arbiter keeps no log.
 
-- **Across the epoch chain**: the `init_secret` chaining between epochs
-  runs through a puncturable PRF. Deriving a child epoch punctures the
-  parent's state at that point: the retained parent can still decrypt its
-  own traffic and process already-witnessed sibling commits, but cannot
-  re-derive the child's secrets.
-- **Within an epoch**: a sender's message keys, used or skipped, are kept
-  an hour (the library's default is to keep none), which covers the
-  replay after a federation outage; a ciphertext replayed within the
-  hour decrypts again. On entering an epoch (creation, Welcome, or
-  a merge, on the live group or a loaded sibling) the member *compacts*
-  it: each sender's ratchet is initialised and the secret tree, root
-  included, is dropped and the compacted head written to the partition.
-  A stored partition then yields only the keys its ratchets have reached
-  and the skipped keys within their hour, never the rest of the epoch.
+### 6. Forward secrecy with several held epochs
 
-A partition is retired an hour after its epoch left the extremity set, a
-wall-clock bound on the local device, not conditioned on any member's
-liveness. Traffic for a retired epoch is undecryptable, as if forward
-secrecy had been enforced eagerly. Retirement also sweeps the HPKE key
-pairs: the store's global index keeps every key a commit path wrote (so a
-fork-merge can find a member's own leaf key whichever partition wrote
-it), and a sweep keeps only the member's own leaf key at each held epoch.
-A KeyPackage's private keys live in its stored bundle, out of the sweep's
-reach until a Welcome consumes it.
+MLS deletes an epoch's secrets as soon as the next epoch starts. Holding
+several epochs weakens that. The MLS library (`DESIGN.md` §7) limits the
+loss in two ways:
 
-Post-compromise security is MLS's: every commit rotates the committer's
-leaf. Fresher leaves from a losing branch are not folded in at a merge: a
-resolution changes nothing, and the next reconcile rotates.
+- **Between epochs.** The `init_secret` that links one epoch to the next
+  is derived through a puncturable PRF (a keyed function whose key can
+  be updated so that a chosen output can no longer be derived). Deriving
+  a child epoch updates the parent's key in this way. The held parent
+  can still decrypt its own messages and process other commits built on
+  it, but can no longer derive that child's secrets.
+- **Within an epoch.** Each sender's message keys, used or skipped, are
+  kept for an hour (the library's default is to keep none). That covers
+  messages replayed after a federation outage, and it means a ciphertext
+  replayed within the hour decrypts again. On entering an epoch (by
+  creating the group, by a Welcome, or by a merge) the member derives
+  each sender's starting key and then deletes the epoch's secret tree,
+  including its root. The stored state of an epoch then yields only the
+  keys each sender has reached and the skipped keys still within their
+  hour, never the rest of the epoch's keys.
+
+A device deletes an epoch's group state an hour after the epoch stopped
+being an extremity (or, for a tainted epoch, an hour after it was
+merged). The hour is measured on the local clock and does not wait for
+any other member. Messages for a deleted epoch cannot be decrypted. The
+same step deletes the HPKE key pairs left by that epoch's commits: a
+member keeps only its own leaf key at each epoch it still holds, and a
+KeyPackage's private keys until a Welcome uses them.
+
+Post-compromise security is as in MLS: every commit replaces the
+committer's leaf keys. A commit that closes a fork does not carry over
+newer leaf keys from the losing branches; the next reconcile's commit
+replaces them.
 
 ### 7. Room state is sealed to the commit order
 
-The arbiter orders commits. Room state is Matrix state events carried as
-application messages in the room DAG and resolved by every client with
-state resolution v2 (MSC4242 state links). Who is in the group, and who
-may change it, is room state, so every member of an epoch must read the
-same state for it. The **seal** binds state events to the commit order.
+Room state is Matrix state events, carried as application messages and
+resolved by every client with state resolution v2 over MSC4242 state
+links. Who is in the group, and who may change it, is room state, so
+every member of an epoch must read the same state for it. The **seal**
+ties state events to the commit order.
 
-The seal is the `prev_state_events` of the commit event that opened the
-winning epoch (§5.3), as every member computes it, and the *sealed
-state* is the resolved state at those heads. A state event *counts*
-under a seal iff it is a state-DAG ancestor of the seal (the committer
-saw it), or one of its own `prev_state_events` is the seal or descends
-from it (it was built on the sealed state), or it passes the auth rules
-against the sealed state (its sender may still send it there). The last
-admits what a partitioned member wrote that the winning committer never
-saw, where the winning side left that member's standing alone; state
-resolution then merges it as it does any concurrent event. Any other
-state event is **void**: kept in the DAG for the events that cite it, soft
-failed, no part of the resolved state and never a head of the member's
-own events. A user's own membership events are never void (a join needs
-a live invite, a leave only loses, and a joiner whose join a seal voided
-would see itself invited meanwhile).
+The seal is the `prev_state_events` of the commit event that started the
+winning epoch (§5.3). That commit also writes it into the MLS group
+context (§4), and members read it from there. The *sealed state* is the
+resolved state at those events. A state event **counts** under a seal if
+any of these holds:
 
-Whether a state event counts towards state resolution is decided when
-it arrives, against the seal then in force. When the winner moves (a commit
-lands, a fork resolves, a ruling arrives) the seal moves with it and
-whether each state event counts is recomputed from the DAG; if any
-answer changed, the room is rebuilt from its events under the new seal
-and the state that results shown. Whether an event counts is a function
-of the DAG, the epochs and the rulings alone, never of arrival order, so
-members that momentarily disagree converge once they hold the same.
+- it is one of the seal's events or their state-DAG ancestors (the
+  committer had seen it);
+- one of its own `prev_state_events` is in the seal or descends from it
+  (it was written on top of the sealed state);
+- it passes the auth rules against the sealed state (its sender is
+  still allowed to send it there). This admits what a member wrote
+  while cut off that the winning committer never saw, provided the
+  winning side did not change that member's rights. State resolution
+  then merges it like any concurrent event.
+
+Any other state event is **void**. A void event is kept so that events
+citing it remain valid, is soft-failed, is not part of the resolved
+state, and is never cited as a state head by the member's own events. A
+user's own membership events (their join or leave) are never void: a
+join needs a valid invite and a leave only gives up access, and a joiner
+whose join was void would see itself as still invited.
+
+A device decides whether a state event counts when the event arrives,
+against the current seal. When the winner changes (a commit arrives, a
+fork closes, a ruling arrives) the seal changes with it, and the device
+works out again which state events count. If any answer changed, it
+rebuilds the room from its events under the new seal and shows the
+resulting state. Whether an event counts depends only on the room's
+events, the epochs and the rulings, never on arrival order, so members
+who briefly disagree converge once they hold the same data.
 
 An event that fails the auth rules against the state before it, and has
-a soft-failed state event among its state-DAG ancestors, is soft failed
-and not rejected. It may fail only for what a seal voided (a join whose
-invite is void), and rejecting it would reject its descendants on some
-members and not others, by whether the seal moved before or after it
-arrived.
+a soft-failed state event among its state-DAG ancestors, is soft-failed
+rather than rejected. Such an event may have failed only because of what
+a seal made void (for example a join whose invite is void). Rejecting it
+would reject its descendants on some members and not on others,
+depending on whether the seal moved before or after it arrived.
 
-Two rules bring in the honest state that is left. A member that
-holds a live power-level or arbiter event of its own the seal's
-committer had not seen commits at once (a rotation if it has nothing
-else to commit), as the author of a membership change already does;
-other state (name, topic, ...) is not worth an epoch and is not sealed.
-A member whose state event
-a seal voided re-issues it on the sealed state, unless the slot has moved
-on since (its current event is not among the void event's state
-ancestors: someone else's change took it, and the void one is let go).
-What is void and honest is thus a change whose sender relied on a grant
-the seal's committer had not seen (a promotion and the promoted member's
-first act, both made while a commit was in flight); it is void for one
-round trip and lands again.
+Two rules bring in state that is void but legitimate:
+
+- A member that has sent a power-levels or arbiter event which still
+  counts and which the seal's committer had not seen commits at once (a
+  commit that only replaces its own leaf keys, if it has nothing else to
+  commit), so that the next seal covers it. The author of a membership
+  change already commits for it. Other state (name, topic and so on) is
+  not sealed.
+- A member whose state event a seal made void sends it again on top of
+  the sealed state, unless someone else has changed the same state key
+  since.
+
+What ends up void and legitimate is a change whose sender relied on a
+right the seal's committer had not seen: for example a promotion and the
+promoted member's first action, both made while a commit was in flight.
+Such a change is void for one round trip and then applies again.
 
 ## Potential issues
 
-1. **A current member can churn until kicked.** The arbiter cannot tell a
-   good commit from a refused one, so a member who keeps committing on a
-   dead branch, or keeps forking good ones, churns the group until it is
-   kicked. After the kick its commits are refused by every member (§4),
-   and tainted partitions mean a refused branch of any depth is resolved
-   in one commit; it can still make the arbiter mint rulings, which cost
-   nobody anything but the arbiter's log. What remains is the
-   cost: each resolution is an epoch, and a member who refuses an honest
-   commit for want of state (its device list behind the room's) taints
-   it for good rather than retrying it, so the honest committer is moved
-   onto the resolution and its change is redone by the next reconcile.
-2. **Validation against current, not positional, state.** A commit is
-   validated against the receiver's resolved state once its parents are
-   in, which also includes events on other branches; a concurrent kick on
-   a sibling branch can refuse an add that was valid where it was made.
-   The delay in §5.4 keeps it harmless.
-3. **The arbiter's keys are cached** until the key object's
-   `valid_until_ts`, and fetched again when a signature fails against
-   what is held (a key rotated before the old one expired); old keys
-   listed under `old_verify_keys` verify rulings signed before the
-   rotation. A client that cannot reach its homeserver for the keys drops
-   the ruling and looks again next time.
-4. **Epoch names leak the commit DAG's shape** to the arbiter and to the
-   servers relaying reports, as epoch ids leak it on envelopes.
-5. **Storage growth**: retained partitions cost O(extremities × an hour),
-   compacted. The key sweep loads every held partition's group; an index
-   would do if the past set gets long.
-6. **A re-added device starts over** from its Welcome and cannot read
-   messages lagging members encrypted under the epochs it held before.
-   Keeping its old partitions across a re-Welcome would fix that. The
+1. **A member can force extra commits until it is kicked.** The arbiter
+   cannot tell a valid commit from a refused one, so a member who keeps
+   making refused commits, or keeps forking valid ones, makes the group
+   spend an epoch closing each. After a kick every member refuses its
+   commits (§4), and one commit closes a refused branch of any length
+   (§5.4). It can still make the arbiter issue rulings, which cost only
+   the arbiter. Separately, a member whose state is behind (its view of
+   device lists, say) refuses a valid commit for good (§4). The
+   committer is then moved onto the commit that closes the branch, and
+   the next reconcile redoes its change.
+2. **Adds are checked against the receiver's current state**, not the
+   state where the commit was made. That state includes events from
+   other branches, so a kick on one branch can cause an add that was
+   valid where it was made to be refused, for good on that receiver (1).
+   Removals are also checked against the state the committer saw (§4).
+3. **Storage** grows with the number of extremities and the epochs past
+   or tainted within the last hour. Deleting old key pairs (§6) loads
+   every held epoch's group state.
+4. **A re-added device starts over** from its Welcome and cannot read
+   messages that slower members encrypted under epochs it held before.
+   Keeping its old epochs across the new Welcome would fix that. The
    events still reach it by repair.
-7. **A seal moving rebuilds the room** from every event it holds when
-   whether any state event counts changes (§7): a walk of the whole state
-   DAG and a re-acceptance of every event. Rare (a state change the
-   new seal no longer authorises, or newly does) and cheap at the rooms
-   tried; an
-   incremental recompute from the earliest changed event is the upgrade.
-8. **A voided state change costs a round trip** (§7): it is shown, then
-   reverted, then re-issued and shown again. Only a change the sealed
-   state does not authorise is voided, so this takes a change in its
-   sender's standing concurrent with it.
-9. **A room without an arbiter has no seal that moves**: cut off, forks
-   resolve by epoch id (§5.5) and the seal follows the winner, so the
-   seal still binds state to that order; the order itself is then the
-   weaker one.
-10. **One arbiter, for life** (§5.7 is proposed only): a censoring or dead
-   arbiter is visible to the room but stays. In a vanilla MLS room
-   (§5.8) a dead arbiter also stops every commit. §5.7's electorate is the
-   arbiter list in the state each commit seals, so the change is to the
-   scoring in §5.3, the report fan-out and the commit content, and to
-   nothing in the arbiter server, which already keeps one chain per
-   room and needs no knowledge of the others.
+5. **A change of seal can rebuild the room** from every event the device
+   holds (§7): a walk of all state events and a fresh check of every
+   event. This happens only when the new seal changes whether some state
+   event counts. Recomputing from the earliest affected event would be
+   cheaper.
+6. **A void state change costs a round trip** (§7): it is shown,
+   reverted, sent again and shown again. Only a change the sealed state
+   does not authorise is void, so this takes a change in the sender's
+   rights at the same time as the event.
+7. **A room without an arbiter has a weaker order.** Forks close by
+   epoch id (§5.5) and the seal follows, but a committer can try many
+   commits to get a low epoch id, and so choose the order.
+8. **The arbiter keeps 64 rulings per room.** A commit reported again
+   after 64 others gets a second ruling at a later index. That is not an
+   equivocation (§5.3), but members holding different rulings for one
+   commit can rank its branch differently. The arbiter should keep every
+   ruling it may still be asked for.
+9. **One arbiter for the life of the room** (§5.7 is only proposed). An
+   arbiter that withholds rulings or has gone away is visible to the
+   room but cannot be replaced. In a sequenced room (§5.8) an arbiter
+   that has gone away also stops every commit.
+
+## Alternatives
+
+- **RFC 9420 unchanged, with the homeserver as Delivery Service.** This
+  needs a server-side room in which to order commits and a server that
+  picks winners. Photon rooms have neither, and every room would pay
+  §5.8's cost (no commits without the server).
+- **An arbiter that validates commits** and refuses invalid ones. It
+  would need the room's state, which photon keeps from servers.
+- **No arbiter.** This is §5.5 for every room, and is what a room gets
+  if its creator names none. The order is then by epoch id, which a
+  committer can influence (*Potential issues*, 7).
+- **Several arbiters from the start.** This is §5.7, proposed.
 
 ## Security considerations
 
-- **The arbiter is trusted for ordering only.** It cannot add or remove
-  anyone (§4 runs on every member), cannot read anything, and its fraud,
-  two rulings with one index naming different commits, or a ruling whose
-  `prev` is not the ruling before it, is visible to anyone holding both:
-  a member that sees it (§5.3) ignores the arbiter's rulings from then on
-  and resolves forks as without it (§5.5). The two signed rulings are
-  the proof, for whoever wants to take it up with the server's operator.
-  Every ruling rides in the commit it names, so an arbiter keeping two
-  members on two histories must keep two chains apart for good: the first
-  ruling of either chain to reach a member holding the other's previous
-  link is the proof, whatever it names. What an honest-looking arbiter
-  can do is order: receipt the commit of its choice first among
-  concurrent ones, which decides forks the way a misbehaving member's
-  churn would and no more, and is a matter of record.
-- **A ruling's courier is not trusted.** A ruling is only as good as its
-  signature, whichever commit carries it; a member can withhold or delay
-  a commit, and the next member to commit carries the next ruling.
-- **`resolves` filtering and bounding** (§3): a commit cannot evict an
-  extremity the receiver lives on by naming it, only by being a commit the
-  receiver merges that supersedes it.
-- **The validation hook has no bypass**: forks, retries and the Welcome's
-  commit all pass through it; a rejection leaves the extremities
-  untouched. The tainted partition a rejected commit is merged into holds
-  secrets the unwanted device also holds; nothing is ever sent under
-  them by a member who refused the commit, so nothing of theirs is
-  exposed, and what the unwanted device can read there is what the
-  misbehaving committer sent, which it could read regardless.
-- **Sender binding**: the event's sender must be the user of the credential
-  that signed the commit; a member cannot commit as another.
-- **Forward secrecy deltas from RFC 9420** are those of §6: per-message
-  within an hour, PPRF-bounded across branches, full after retirement.
-- **History visibility**: photon repair and the Welcome's history carry
-  plaintext events over Olm, so they are what decides whether forward
-  secrecy holds against members rather than the network. An answerer
-  sends a device every state event (an invitee's bundle is the whole
-  state DAG already, and auth needs it) but only the messages in whose
-  state that device's user was joined or invited; a joiner reads nothing
-  from before its invite, an ex-member nothing from after its removal. This is per user, like key backup: a member's new device
-  reads what its user could, not only what its own leaves held.
-- **State is sealed to the order** (§7): every member of an epoch reads
-  the room's state as its committer saw it.
-- **No membership proof to the arbiter** (§5.6): a ruling grants
-  nothing, so none is needed. A report from a stranger, a kicked device
-  or a phantom (a commit reported and never sent) is receipted like any
-  other and moves nobody: members build only on commits they hold and
-  did not refuse, and a commit nobody holds plays no part in anyone's
-  fork. Nothing the arbiter says can wedge the room: a commit it names
-  that nobody holds costs a committer one delay, not a wait per name
-  (§5.2).
-- **The arbiter's keys are not pinned.** A member takes them from its own
-  homeserver's key query, trusting only keys the arbiter signed itself.
-  A member's homeserver can therefore pass off a key of its own as the
-  arbiter's to that member. Pinning needs the key in the arbiter state
-  event.
-- **Censorship.** The arbiter can decline to rule a commit, and an
-  unruled branch loses to a ruled one (§5.3), so it can keep a member's
-  commits from standing. It cannot do so quietly: every member that
-  holds the commit reports it (§5.1) and sees the refusal, and the
-  commit sits in the room unruled for all to see. What it can still do
-  unseen is choose, among concurrent honest commits, which it receipts
-  first. Ending censorship takes a change of arbiter (§5.7,
-  proposed): a majority of several servers, if the room has them, or an
-  admin's state event naming another, which the old one cannot block.
-- **Denial of service**: a member can fork and refuse prolifically; each
-  costs the group a resolution. Kicking them is the remedy, with the
-  caveat of *Potential issues*, 1. Anyone a homeserver relays for can fill the
-  arbiter's log; it is bounded per room, and the reporting server and
-  user are known to it.
+- **The arbiter is trusted for ordering only** (§5.6). It cannot add or
+  remove anyone, because every member runs §4, and it cannot read
+  anything. If it equivocates (§5.3), any member holding both rulings
+  can see it, and the two signed rulings are proof to show the server's
+  operator. Because every ruling travels in the commit it names, an
+  arbiter that shows two members different histories has to keep two
+  chains apart for good: the first ruling of either chain to reach a
+  member who holds the other chain's previous ruling exposes it. What an
+  arbiter can do without being detected is choose which of several
+  commits made at the same time it rules first. That decides forks no
+  more than a misbehaving member's forking would, and the rulings record
+  it.
+- **Withholding rulings.** The arbiter can decline to rule a commit, and
+  a branch without a ruling loses to one with (§5.3), so it can keep a
+  member's commits from winning. It cannot do so unseen: every member
+  that holds the commit reports it (§5.1), gets no ruling, and sees the
+  commit sitting in the room without one. Stopping it takes a change of
+  arbiter (§5.7, proposed).
+- **Whoever relays a ruling is not trusted.** A ruling is only as good
+  as its signature. A member can withhold or delay a commit, but the
+  next member to commit carries the next ruling.
+- **The arbiter's keys are not pinned.** A member takes them from its
+  own homeserver's key query. That homeserver can therefore pass off a
+  key of its own as the arbiter's to that member. Pinning needs the key
+  in the arbiter state event.
+- **Every commit is validated.** Commits from forks, retried commits and
+  the commit inside a Welcome all go through §4. A tainted epoch holds
+  secrets that a device the room rejected also holds. A member who
+  refused the commit never sends under that epoch, so nothing of that
+  member's is exposed. What the rejected device can read there is what
+  the misbehaving committer sent, which it could read anyway.
+- **Forward secrecy** is weaker than RFC 9420's only in the ways §6
+  describes.
+- **History visibility.** Photon's repair and the Welcome's `history`
+  carry plaintext events over Olm, so they decide what a member can read
+  of the past. A device answering a request sends another device every
+  state event (the events an invitee is sent already include all state,
+  and auth needs it) but only the messages sent while that device's user
+  was joined or invited. A joiner reads nothing from before its invite
+  and a former member nothing from after its removal. This is per user,
+  as with key backup: a user's new device can read what the user could,
+  not only what that device's own leaves were present for.
+- **Denial of service.** A member can fork and make refused commits
+  repeatedly; each costs the group a commit to close. Kicking the member
+  is the remedy (*Potential issues*, 1). Anyone a homeserver relays for
+  can fill the arbiter's storage; that is bounded per room, and the
+  arbiter knows the reporting server and user.
 
 ## Unstable prefixes
 
@@ -713,23 +852,30 @@ round trip and lands again.
 | encrypted payload | `org.matrix.experimental.fermion.v1.encrypted` |
 | commit | `org.matrix.experimental.fermion.v1.commit` |
 | Welcome | `org.matrix.experimental.fermion.v1.welcome` |
-| arbiter designation (state event) | `org.matrix.experimental.fermion.v1.arbiter` |
-| KeyPackage one-time-key algorithm | `org.matrix.experimental.fermion.v1.key_package` |
+| arbiter state event | `org.matrix.experimental.fermion.v1.arbiter` |
+| KeyPackage one-time-key algorithm | `org.matrix.experimental.fermion.v1.key_package`, `…key_package.xwing` |
+| seal extension | group context extension `0xf5ea` |
 | report | `POST /_matrix/client/unstable/org.matrix.experimental.fermion.v1/rooms/{roomId}/commits` |
 | latest rulings | `GET /_matrix/client/unstable/org.matrix.experimental.fermion.v1/rooms/{roomId}/commits?arbiter=…` |
 | federation relay | `PUT` and `GET /_matrix/federation/unstable/org.matrix.experimental.fermion.v1/rooms/{roomId}/commits` |
-| arbiter keys | `GET /_matrix/key/v2/query/{serverName}` (the federation key query, from the client) |
-| Synapse versions flag | `org.matrix.experimental.fermion.arbiter` |
+| arbiter keys | `GET /_matrix/key/v2/query/{serverName}` (the federation key query, called by the client) |
 | exporter label | `"DMLS epoch ID"` |
+| room's name to the arbiter | hash label `org.matrix.experimental.hadron.arbiter_room`, domain `arbiter.invalid` |
+
+A server acts as arbiter only where its configuration enables it
+(Synapse: `experimental_features.fermion_arbiter_enabled`). There is no
+`/versions` flag.
 
 ## Dependencies
 
-- RFC 9420 with the MLS library's extensions (`DESIGN.md` §7): per-epoch
-  storage partitions, PPRF-punctured `init_secret` chaining, epoch ids
-  from the exporter, and the id of the epoch a staged commit would start.
-- Hubert Chathi's [*Decentralised MLS*](https://matrix.uhoreg.ca/mls/decentralised.html)
-  for the epoch DAG (§1, §3, §6) and the election of a fork's resolver by
-  lowest extremity. The branch it resolves on is the arbiter's choice
-  (§5.3).
+- RFC 9420 with the changes of Hubert Chathi's
+  [*Decentralised MLS*](https://matrix.uhoreg.ca/mls/decentralised.html):
+  `init_secret` derived through a puncturable PRF, epoch ids from the
+  exporter, several epochs held at once (§1, §3, §6), and the rule that
+  the author of the lowest extremity closes a fork. This document names
+  those changes and does not specify them. They change the key schedule,
+  so a client cannot be built from this text and RFC 9420 alone; an MSC
+  needs them written down, or an MLS extension to cite.
 - ERA (arXiv:2601.22963) for the arbiter's trust model.
 - Photon (`docs/photon/MSC.md`) for the rooms.
+- MSC4242 for state links (`prev_state_events`).
