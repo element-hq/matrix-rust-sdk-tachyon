@@ -2419,6 +2419,23 @@ impl Encryption {
         });
     }
 
+    /// Track `users` and fetch their device lists now, instead of waiting for
+    /// the next sync's outgoing-requests pass.
+    #[cfg(feature = "experimental-photon")]
+    pub(crate) async fn track_and_query_users(&self, users: &[OwnedUserId]) -> Result<()> {
+        let request = {
+            let olm = self.client.olm_machine().await;
+            let Some(olm) = olm.as_ref() else { return Ok(()) };
+            olm.update_tracked_users(users.iter().map(AsRef::as_ref)).await?;
+            olm.query_keys_for_users(users.iter().map(AsRef::as_ref))
+        };
+        let (request_id, request) = request;
+        if !request.device_keys.is_empty() {
+            self.client.keys_query(&request_id, request.device_keys).await?;
+        }
+        Ok(())
+    }
+
     /// Encrypts then send the given content via the `/sendToDevice` end-point
     /// using Olm encryption.
     ///

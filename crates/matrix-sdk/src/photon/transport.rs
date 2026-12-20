@@ -1,0 +1,162 @@
+//! The to-device wire types photon exchanges.
+
+use ruma::{
+    OwnedRoomId,
+    events::{macros::EventContent, room::encrypted::RoomEncryptedEventContent},
+    serde::Raw,
+};
+use serde::{Deserialize, Serialize};
+
+use super::event::PduWire;
+
+/// A room event: the Megolm plaintext inside [`PhotonEncryptedContent`].
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
+#[ruma_event(type = "org.matrix.experimental.photon.v1.event", kind = ToDevice)]
+pub struct PhotonEventContent {
+    /// The event.
+    pub event: PduWire,
+}
+
+/// A Megolm-encrypted [`PhotonEventContent`], sent as a plaintext to-device
+/// message with the same bytes to every recipient device. The Megolm
+/// session's sender device authenticates the PDU's `sender`.
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
+#[ruma_event(type = "org.matrix.experimental.photon.v1.encrypted", kind = ToDevice)]
+pub struct PhotonEncryptedContent {
+    /// The room the Megolm session belongs to.
+    // Shortcut: visible to the server; drop it by looking sessions up by id.
+    pub room_id: OwnedRoomId,
+    /// The `m.room.encrypted` content.
+    pub ciphertext: Raw<RoomEncryptedEventContent>,
+}
+
+/// The field every photon payload carries with [`device_list_hash`] of its
+/// sender's own devices, so recipients notice device-list changes without
+/// polling.
+pub const DEVICES_FIELD: &str = "devices";
+
+/// Unpadded standard base64 of the SHA-256 of the canonical JSON of the
+/// sorted `[device_id, ed25519 key]` pairs of a user's eligible devices.
+pub fn device_list_hash<'a>(devices: impl Iterator<Item = (&'a str, String)>) -> String {
+    use sha2::{Digest, Sha256};
+    let pairs: std::collections::BTreeSet<_> = devices.collect();
+    let json = serde_json::to_vec(&pairs).expect("string pairs always serialize");
+    ruma::serde::Base64::<ruma::serde::base64::Standard>::new(Sha256::digest(json).to_vec())
+        .encode()
+}
+
+/// The `/versions` flag for [`shared_to_device`].
+pub const SHARED_TO_DEVICE_FEATURE: &str = "org.matrix.experimental.photon.shared_to_device";
+
+/// A recipient of a to-device message.
+pub type Recipient = (ruma::OwnedUserId, ruma::OwnedDeviceId);
+
+/// The hash a server caches a recipient set under: unpadded standard base64
+/// of the SHA-256 of the canonical JSON of the sorted pairs.
+pub fn recipient_set_hash(set: &std::collections::BTreeSet<Recipient>) -> String {
+    use sha2::{Digest, Sha256};
+    // A sorted array of string pairs is already canonical as serde_json
+    // writes it.
+    let json = serde_json::to_vec(set).expect("string pairs always serialize");
+    ruma::serde::Base64::<ruma::serde::base64::Standard>::new(Sha256::digest(json).to_vec())
+        .encode()
+}
+
+/// `PUT /sendToDevice` with the content once and the recipients as a delta
+/// against a set the server has cached (see `docs/photon/MSC.md`).
+pub mod shared_to_device {
+    use ruma::{
+        OwnedTransactionId,
+        api::{
+            IncomingResponse, Metadata, OutgoingBodyJson, OutgoingRequest,
+            auth_scheme::AccessToken,
+            error::{DeserializationError, IntoHttpError},
+            path_builder::PathBuilder,
+        },
+        exports::http,
+        metadata,
+        serde::Raw,
+    };
+    use serde::{Deserialize, Serialize};
+
+    use super::Recipient;
+    use crate::RumaApiError;
+
+    metadata! {
+        @for Request,
+        method: PUT,
+        rate_limited: false,
+        authentication: AccessToken,
+        history: {
+            unstable => "/_matrix/client/v3/sendToDevice/{event_type}/{txn_id}",
+        },
+    }
+
+    /// The request.
+    #[derive(Clone, Debug)]
+    pub struct Request {
+        /// The to-device event type.
+        pub event_type: String,
+        /// The transaction id.
+        pub txn_id: OwnedTransactionId,
+        /// The body.
+        pub body: RequestBody,
+    }
+
+    /// The request body.
+    #[derive(Clone, Debug, Serialize, OutgoingBodyJson)]
+    pub struct RequestBody {
+        /// Sent unchanged to every recipient.
+        pub content: Raw<serde_json::Value>,
+        /// Who gets it.
+        pub recipients: Recipients,
+    }
+
+    /// The recipient set: `base`'s set, minus `remove`, plus `add`.
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    pub struct Recipients {
+        /// The hash of a set the server has seen from this device.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub base: Option<String>,
+        /// Recipients to add.
+        #[serde(skip_serializing_if = "Vec::is_empty", default)]
+        pub add: Vec<Recipient>,
+        /// Recipients to remove.
+        #[serde(skip_serializing_if = "Vec::is_empty", default)]
+        pub remove: Vec<Recipient>,
+    }
+
+    impl OutgoingRequest for Request {
+        type Body = RequestBody;
+        type EndpointError = RumaApiError;
+        type IncomingResponse = Response;
+
+        fn try_into_http_request_inner(
+            self,
+            base_url: &str,
+            path_builder_input: <Self::PathBuilder as PathBuilder>::Input<'_>,
+        ) -> Result<http::Request<Self::Body>, IntoHttpError> {
+            let url = Self::make_endpoint_url(
+                path_builder_input,
+                base_url,
+                &[&self.event_type, &self.txn_id],
+                "",
+            )?;
+            Ok(http::Request::builder().method(Self::METHOD).uri(url).body(self.body)?)
+        }
+    }
+
+    /// The (empty) response.
+    #[derive(Clone, Debug)]
+    pub struct Response {}
+
+    impl IncomingResponse for Response {
+        type EndpointError = RumaApiError;
+
+        fn try_from_http_response_inner(
+            _response: http::Response<&[u8]>,
+        ) -> Result<Self, DeserializationError> {
+            Ok(Self {})
+        }
+    }
+}

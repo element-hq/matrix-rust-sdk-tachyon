@@ -661,6 +661,19 @@ impl super::Photon {
         })
     }
 
+    /// The member id the room knows an address by, else the address.
+    pub(crate) async fn member_in(
+        &self,
+        room_id: &ruma::RoomId,
+        user: &UserId,
+    ) -> Result<OwnedUserId> {
+        Ok(self
+            .with_dag(room_id, |dag| member_of(dag, user))
+            .await?
+            .flatten()
+            .unwrap_or_else(|| user.to_owned()))
+    }
+
     /// Where we can be reached: our mxid, since to-device messages are the
     /// only transport this crate implements.
     pub(crate) fn my_locators(&self) -> Vec<Locator> {

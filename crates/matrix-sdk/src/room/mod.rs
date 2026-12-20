@@ -3407,6 +3407,18 @@ impl Room {
         C::StateKey: Borrow<K>,
         K: AsRef<str> + ?Sized,
     {
+        #[cfg(feature = "experimental-photon")]
+        if self.is_photon() {
+            let event_type = content.event_type().to_string();
+            return self
+                .send_state_event_raw(
+                    &event_type,
+                    state_key.as_ref(),
+                    serde_json::to_value(&content)?,
+                )
+                .await;
+        }
+
         self.ensure_room_joined()?;
         let request =
             send_state_event::v3::Request::new(self.room_id().to_owned(), state_key, &content)?;
