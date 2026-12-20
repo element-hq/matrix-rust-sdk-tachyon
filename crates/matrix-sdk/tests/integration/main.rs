@@ -41,6 +41,10 @@ mod fermion;
 mod fermion_fork;
 #[cfg(feature = "experimental-hadron")]
 mod hadron;
+// A load jig; its one test is `#[ignore]`d. It measures the heap with a
+// macOS-only allocator call.
+#[cfg(all(feature = "experimental-hadron", target_os = "macos"))]
+mod hadron_scale;
 #[cfg(feature = "experimental-hadron")]
 mod hadron_shared;
 mod has_encrypted_rooms;

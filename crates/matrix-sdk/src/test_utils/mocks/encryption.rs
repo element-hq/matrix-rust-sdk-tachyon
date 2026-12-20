@@ -103,6 +103,24 @@ impl MatrixMockServer {
         )
     }
 
+    /// How many one-time keys the server holds for that device, which is
+    /// what a real server would report in a sync response.
+    pub fn one_time_key_count(&self, user_id: &UserId, device_id: &DeviceId) -> u64 {
+        let keys = self.keys.lock().unwrap();
+        keys.one_time_keys
+            .get(user_id)
+            .and_then(|devices| devices.get(device_id))
+            .map_or(0, |keys| keys.len() as u64)
+    }
+
+    /// From now on, serve that device's last one-time key to every claim
+    /// instead of running out, as a server does with a fallback key. Only
+    /// for a device that will never decrypt again: a live device can use a
+    /// one-time key once.
+    pub fn never_exhaust_one_time_keys(&self, user_id: OwnedUserId, device_id: OwnedDeviceId) {
+        self.keys.lock().unwrap().never_exhausted.insert((user_id, device_id));
+    }
+
     /// From now on `/keys/query` returns device keys only for the user
     /// making the request; for other users it returns their cross-signing
     /// keys alone.
@@ -987,7 +1005,7 @@ fn mock_keys_claimed_request(keys: Arc<Mutex<Keys>>) -> impl Fn(&Request) -> Res
         let params: Parameters = req.body_json().unwrap();
 
         let mut keys = keys.lock().unwrap();
-        let known_otks = &mut keys.one_time_keys;
+        let Keys { one_time_keys: known_otks, never_exhausted, .. } = &mut *keys;
 
         let mut found_one_time_keys: BTreeMap<
             OwnedUserId,
@@ -997,12 +1015,18 @@ fn mock_keys_claimed_request(keys: Arc<Mutex<Keys>>) -> impl Fn(&Request) -> Res
         for (user, requested_one_time_keys) in params.one_time_keys {
             for device_id in requested_one_time_keys.keys() {
                 let device_id = device_id.clone();
-                let found_key = known_otks
+                let held = known_otks
                     .entry(user.clone())
                     .or_default()
                     .entry(device_id.clone())
-                    .or_default()
-                    .pop_first();
+                    .or_default();
+                let found_key = if held.len() == 1
+                    && never_exhausted.contains(&(user.clone(), device_id.clone()))
+                {
+                    held.first_key_value().map(|(id, key)| (id.clone(), key.clone()))
+                } else {
+                    held.pop_first()
+                };
                 if let Some((id, raw_otk)) = found_key {
                     found_one_time_keys
                         .entry(user.clone())

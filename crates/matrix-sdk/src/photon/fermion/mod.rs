@@ -36,7 +36,10 @@ use std::{
 
 use openmls::{group::dmls::dmls_group::DmlsGroup, prelude::*};
 use openmls_basic_credential::SignatureKeyPair;
+#[cfg(feature = "experimental-hadron-pq")]
+use openmls_libcrux_crypto::CryptoProvider as RustCrypto;
 use openmls_memory_storage::DmlsMemoryStorage;
+#[cfg(not(feature = "experimental-hadron-pq"))]
 use openmls_rust_crypto::RustCrypto;
 use openmls_traits::{
     OpenMlsProvider,
@@ -54,7 +57,13 @@ use tracing::warn;
 use super::{Error, Photon, Result};
 
 /// The one ciphersuite fermion speaks.
+#[cfg(not(feature = "experimental-hadron-pq"))]
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+/// X-Wing: ML-KEM-768 with X25519 for key agreement. Signatures stay
+/// Ed25519, so this guards past traffic against a later quantum computer,
+/// not authentication against a present one.
+#[cfg(feature = "experimental-hadron-pq")]
+pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
 
 /// OpenMLS's own count of past epochs kept inside a group state. Zero: under
 /// DMLS a past epoch is a retained partition, and a copy of its message
@@ -111,8 +120,11 @@ fn row_key(partition: &[u8], key: &[u8]) -> Vec<u8> {
     format!("fermion/mls/{}/{}", encode(partition), encode(key)).into_bytes()
 }
 
-/// The backend of [`CIPHERSUITE`].
+/// The backend of [`CIPHERSUITE`]: RustCrypto has no X-Wing.
 pub(crate) fn new_crypto() -> RustCrypto {
+    #[cfg(feature = "experimental-hadron-pq")]
+    return RustCrypto::new().expect("the system has randomness");
+    #[cfg(not(feature = "experimental-hadron-pq"))]
     RustCrypto::default()
 }
 

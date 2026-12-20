@@ -360,6 +360,20 @@ impl Photon {
         self.rekey_leaves().await
     }
 
+    /// Test access: forget the MLS state held in memory (it is read back
+    /// from the store when next used), for measuring what it takes up.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn unload_mls_for_testing(&self) {
+        *self.state().fermion.mls.lock().await = None;
+    }
+
+    /// Test access: forget every room's DAG working set, as
+    /// [`Self::unload_mls_for_testing`].
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn unload_dags_for_testing(&self) {
+        self.state().dags.lock().await.clear();
+    }
+
     /// Test access: change our leaf's key and move no room's leaf to it,
     /// as a device that stopped half way through [`Self::rekey_leaves`].
     #[cfg(any(test, feature = "testing"))]
