@@ -64,6 +64,8 @@ pub mod futures {
 
     pub use super::client::futures::SendRequest;
 }
+#[cfg(feature = "experimental-photon")]
+pub mod photon;
 pub mod sliding_sync;
 pub mod sync;
 #[cfg(feature = "experimental-widgets")]
