@@ -430,8 +430,23 @@ impl Room {
         // declining the invite.
         let should_forget = matches!(self.state(), RoomState::Invited);
 
-        let request = leave_room::v3::Request::new(self.inner.room_id().to_owned());
-        let response = self.client.send(request).await;
+        #[cfg(feature = "experimental-photon")]
+        let response = if self.is_photon() {
+            // The room does not exist on the server: author the leave
+            // event and send it to the other members.
+            if let Err(error) = self.client.photon().leave(self.room_id()).await {
+                return (Err(error.into()), self);
+            }
+            Ok(leave_room::v3::Response::new())
+        } else {
+            let request = leave_room::v3::Request::new(self.inner.room_id().to_owned());
+            self.client.send(request).await
+        };
+        #[cfg(not(feature = "experimental-photon"))]
+        let response = {
+            let request = leave_room::v3::Request::new(self.inner.room_id().to_owned());
+            self.client.send(request).await
+        };
 
         // The server can return with an error that is acceptable to ignore.
         // Let's find which one.
@@ -534,6 +549,11 @@ impl Room {
                 "Invited or Left",
                 prev_room_state,
             ))));
+        }
+
+        #[cfg(feature = "experimental-photon")]
+        if self.is_photon() {
+            return Ok(self.client.photon().join(self.room_id()).await?);
         }
 
         self.client.join_room_by_id(self.room_id()).await?;
@@ -2170,6 +2190,20 @@ impl Room {
     /// * `reason` - The reason for banning this user.
     #[instrument(skip_all)]
     pub async fn ban_user(&self, user_id: &UserId, reason: Option<&str>) -> Result<()> {
+        #[cfg(feature = "experimental-photon")]
+        if self.is_photon() {
+            return Ok(self
+                .client
+                .photon()
+                .set_membership(
+                    self.room_id(),
+                    user_id,
+                    ruma::events::room::member::MembershipState::Ban,
+                    reason,
+                )
+                .await?);
+        }
+
         let request = assign!(
             ban_user::v3::Request::new(self.room_id().to_owned(), user_id.to_owned()),
             { reason: reason.map(ToOwned::to_owned) }
@@ -2187,6 +2221,20 @@ impl Room {
     /// * `reason` - The reason for unbanning this user.
     #[instrument(skip_all)]
     pub async fn unban_user(&self, user_id: &UserId, reason: Option<&str>) -> Result<()> {
+        #[cfg(feature = "experimental-photon")]
+        if self.is_photon() {
+            return Ok(self
+                .client
+                .photon()
+                .set_membership(
+                    self.room_id(),
+                    user_id,
+                    ruma::events::room::member::MembershipState::Leave,
+                    reason,
+                )
+                .await?);
+        }
+
         let request = assign!(
             unban_user::v3::Request::new(self.room_id().to_owned(), user_id.to_owned()),
             { reason: reason.map(ToOwned::to_owned) }
@@ -2205,6 +2253,20 @@ impl Room {
     /// - `reason` - Optional reason why the room member is being kicked out.
     #[instrument(skip_all)]
     pub async fn kick_user(&self, user_id: &UserId, reason: Option<&str>) -> Result<()> {
+        #[cfg(feature = "experimental-photon")]
+        if self.is_photon() {
+            return Ok(self
+                .client
+                .photon()
+                .set_membership(
+                    self.room_id(),
+                    user_id,
+                    ruma::events::room::member::MembershipState::Leave,
+                    reason,
+                )
+                .await?);
+        }
+
         let request = assign!(
             kick_user::v3::Request::new(self.room_id().to_owned(), user_id.to_owned()),
             { reason: reason.map(ToOwned::to_owned) }
@@ -2220,6 +2282,11 @@ impl Room {
     /// * `user_id` - The `UserId` of the user to invite to the room.
     #[instrument(skip_all)]
     pub async fn invite_user_by_id(&self, user_id: &UserId) -> Result<()> {
+        #[cfg(feature = "experimental-photon")]
+        if self.is_photon() {
+            return Ok(self.client.photon().invite(self.room_id(), user_id).await?);
+        }
+
         #[cfg(feature = "e2e-encryption")]
         if self.client.inner.enable_share_history_on_invite {
             shared_room_history::share_room_history(self, user_id.to_owned()).await?;

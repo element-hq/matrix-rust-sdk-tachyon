@@ -26,34 +26,77 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Deref as _,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
-use matrix_sdk_base::crypto::CollectStrategy;
-use matrix_sdk_common::executor::spawn;
+use matrix_sdk_base::{
+    RoomState,
+    crypto::{CollectStrategy, DecryptionSettings, TrustRequirement},
+    deserialized_responses::{AlgorithmInfo, EncryptionInfo, VerificationLevel, VerificationState},
+};
+use matrix_sdk_common::{executor::spawn, sleep::sleep};
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, TransactionId,
-    UserId,
-    events::{AnySyncStateEvent, StaticEventContent as _, room::member::MembershipState},
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId,
+    RoomId, TransactionId, UserId,
+    events::{
+        AnySyncStateEvent, StaticEventContent as _, ToDeviceEvent, room::member::MembershipState,
+    },
     serde::Raw,
     to_device::DeviceIdOrAllDevices,
 };
 use serde::Serialize;
 use tokio::sync::Mutex;
-use tracing::{debug, info, instrument};
+use tracing::{Instrument as _, debug, info, info_span, instrument, warn};
 
 use self::{
     dag::{DagError, RoomDag, StateMap, Verdict},
     event::{Pdu, PduError, PduWire},
     inject::RoomUpdate,
     transport::{
-        DEVICES_FIELD, PhotonEncryptedContent, PhotonEventContent, Recipient,
+        DEVICES_FIELD, PhotonEncryptedContent, PhotonEventContent, PhotonInviteContent, Recipient,
         SHARED_TO_DEVICE_FEATURE, device_list_hash, recipient_set_hash, shared_to_device,
     },
 };
-use crate::{Client, encryption::identities::Device};
+use crate::{
+    Client,
+    encryption::identities::Device,
+    event_handler::{EventHandlerHandle, RawEvent},
+};
+
+/// The device-list hash in a to-device event's (or Megolm plaintext's)
+/// content.
+fn claim(event: &serde_json::value::RawValue) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Content {
+        devices: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Event {
+        content: Content,
+    }
+    serde_json::from_str::<Event>(event.get()).ok()?.content.devices
+}
+
+/// How long inbound events wait to be injected together.
+const SHOW_BATCH_DELAY: Duration = Duration::from_millis(50);
+
+/// The longest shown tail re-sent to keep the timeline in canonical order
+/// when older events arrive; past it only the new events go, appended out
+/// of order. Without the cap, every repair answer in a busy room re-injects
+/// most of the timeline, and the view falls minutes behind the DAG.
+// Shortcut: an insert-at-position event cache API would remove the
+// trade-off.
+const MAX_SHOWN_TAIL: usize = 64;
+
+/// The most events parked for one room, and the most rooms parked for (or
+/// asked for). Past either, an arrival is dropped: any authenticated user
+/// can make us park, and a dropped event that mattered is a missing parent
+/// the next heads exchange asks for.
+pub(crate) const MAX_PARKED: usize = 4096;
+pub(crate) const MAX_PARKED_ROOMS: usize = 1024;
 
 /// A user's devices photon talks to, and their [`device_list_hash`].
 struct Eligible {
@@ -77,15 +120,39 @@ impl Eligible {
 pub(crate) struct PhotonState {
     /// Loaded room DAG working sets.
     dags: Mutex<HashMap<OwnedRoomId, RoomDag>>,
+    /// Events whose parents haven't arrived yet, per room (see
+    /// [`MAX_PARKED`]).
+    parked: Mutex<HashMap<OwnedRoomId, Vec<Pdu>>>,
+    /// The device each parked event came from, which holds its ancestry and
+    /// so is the one to ask for its missing parents.
+    parked_from: Mutex<HashMap<OwnedEventId, OwnedDeviceId>>,
+    handler: OnceLock<[EventHandlerHandle; 2]>,
+    /// Event ids a peer was asked for and answered without, per room:
+    /// nobody has supplied them, so events waiting on them may be accepted
+    /// over the gap. Still accepted from any answer that brings them.
+    lacking: Mutex<HashMap<OwnedRoomId, HashSet<OwnedEventId>>>,
+    /// Parents of accepted events that the DAG lacks (accepted over gaps),
+    /// per room: asked for on every repair, and never claimed as held, as
+    /// a peer takes every ancestor of what we hold as held too.
+    // Shortcut: in memory; a restart forgets them until rediscovered.
+    holes: Mutex<HashMap<OwnedRoomId, HashSet<OwnedEventId>>>,
     /// Users whose device lists we have queried; later changes reach us via
     /// the device-list hash their messages carry.
     queried: Mutex<HashSet<OwnedUserId>>,
+    /// The last device-list hash each user claimed that made us re-query
+    /// them, so a claim we can't match (their view is stale, or the server
+    /// hides a device) isn't re-queried on every message.
+    claims: Mutex<HashMap<OwnedUserId, String>>,
     /// The recipient set we last sent each room's events to, as a base for
     /// the next delta when the server supports shared to-device content.
     sent_sets: Mutex<HashMap<OwnedRoomId, BTreeSet<Recipient>>>,
     /// The resolved state we last injected for each room, so injections carry
     /// only what resolution changed.
     shown: Mutex<HashMap<OwnedRoomId, Arc<StateMap>>>,
+    /// Inbound events waiting to be injected together, per room.
+    pending_show: Mutex<HashMap<OwnedRoomId, Vec<Pdu>>>,
+    /// Keeps batched injections in order.
+    show_lock: Mutex<()>,
     /// Only talk to devices cross-signed by their owner (and require our own
     /// cross-signing). Off in tests.
     require_cross_signed: AtomicBool,
@@ -97,6 +164,9 @@ pub(crate) struct PhotonState {
     eligible_gen: AtomicU64,
     /// Whether the task that invalidates `eligible` is running.
     watching_devices: AtomicBool,
+    /// How many timeline events [`Photon::show`] has injected, ever.
+    #[cfg(any(test, feature = "testing"))]
+    shown_timeline: AtomicU64,
 }
 
 impl PhotonState {
@@ -146,6 +216,38 @@ impl From<Error> for crate::Error {
     }
 }
 
+/// What became of an inbound event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ingested {
+    /// Accepted into the DAG (and injected if we're joined).
+    Accepted,
+    /// Known already, soft-failed or rejected; nothing shown.
+    Ignored(String),
+    /// Waiting for its parents.
+    Parked,
+    /// Dropped before evaluation (sender mismatch, unknown room, untrusted
+    /// device).
+    Dropped(String),
+}
+
+/// Run an inbound handler in a span naming our user, logging its outcome and
+/// whether it was slow.
+async fn handled(client: &Client, kind: &str, handler: impl Future<Output = Result<Ingested>>) {
+    let span = info_span!("photon", me = ?client.user_id());
+    let started = ruma::time::Instant::now();
+    let outcome = handler.instrument(span.clone()).await;
+    let _entered = span.enter();
+    let ms = started.elapsed().as_millis();
+    if ms > 20 {
+        debug!(kind, ms, "photon: slow inbound");
+    }
+    match outcome {
+        Ok(Ingested::Accepted) => {}
+        Ok(outcome) => debug!(kind, ?outcome, "photon: inbound not accepted"),
+        Err(error) => warn!(kind, ?error, "photon: failed to handle inbound"),
+    }
+}
+
 /// The photon handle of a [`Client`].
 #[derive(Clone, Debug)]
 pub struct Photon {
@@ -155,13 +257,39 @@ pub struct Photon {
 impl Client {
     /// Photon: client-side rooms over to-device messages.
     pub fn photon(&self) -> Photon {
-        Photon { client: self.clone() }
+        let photon = Photon { client: self.clone() };
+        photon.state().handler.get_or_init(|| {
+            let events = self.add_event_handler(
+                |event: ToDeviceEvent<PhotonEncryptedContent>, client: Client| async move {
+                    let photon = client.photon();
+                    handled(&client, "event", photon.receive(event)).await;
+                },
+            );
+            let invites = self.add_event_handler(
+                |event: ToDeviceEvent<PhotonInviteContent>,
+                 info: Option<EncryptionInfo>,
+                 raw: RawEvent,
+                 client: Client| async move {
+                    let photon = client.photon();
+                    handled(&client, "invite", photon.receive_invite(event, info, claim(&raw)))
+                        .await;
+                },
+            );
+            [events, invites]
+        });
+        photon
     }
 }
 
 impl Photon {
     fn state(&self) -> &PhotonState {
         &self.client.inner.photon
+    }
+
+    /// Test access: how many timeline events `show` has injected, ever.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn shown_timeline_for_testing(&self) -> u64 {
+        self.state().shown_timeline.load(Ordering::Relaxed)
     }
 
     /// Whether to only use devices cross-signed by their owner (default:
@@ -332,6 +460,13 @@ impl Photon {
         }
     }
 
+    /// Forget that we queried `user`'s devices, so the next send or check
+    /// asks the server again.
+    pub(crate) async fn forget_queried(&self, user: &UserId) {
+        self.state().queried.lock().await.remove(user);
+        self.state().eligible.lock().await.remove(user);
+    }
+
     /// Fetch `users`' keys from their homeservers, and if `track` also
     /// subscribe to changes to them.
     pub(crate) async fn query_keys(&self, users: &[OwnedUserId], track: bool) -> Result<()> {
@@ -458,6 +593,26 @@ impl Photon {
             content.deserialize_as_unchecked().map_err(crate::Error::from)?;
         object.insert(DEVICES_FIELD.to_owned(), self.devices_hash(&me).await?.into());
         Ok(Raw::new(&object).map_err(crate::Error::from)?.cast_unchecked())
+    }
+
+    /// Re-query `sender`'s device list if the hash of its devices that it
+    /// claims differs from ours, unless we already did for that claim.
+    pub(crate) async fn check_devices(&self, sender: &UserId, claim: Option<String>) {
+        let Some(claim) = claim else { return };
+        if self.devices_hash(sender).await.is_ok_and(|ours| ours == claim) {
+            return;
+        }
+        {
+            let mut claims = self.state().claims.lock().await;
+            if claims.get(sender) == Some(&claim) {
+                return;
+            }
+            claims.insert(sender.to_owned(), claim);
+        }
+        debug!(%sender, "photon: device list changed, re-querying");
+        if let Err(error) = self.query_keys(&[sender.to_owned()], true).await {
+            warn!(?error, "photon: re-querying device list failed");
+        }
     }
 
     /// Encrypt a PDU once and send the same ciphertext to every eligible
@@ -628,6 +783,436 @@ impl Photon {
             }
         }
         self.state().sent_sets.lock().await.insert(room_id.to_owned(), set);
+        Ok(())
+    }
+
+    /// Olm-encrypt a to-device message to every eligible device of `users`,
+    /// after refreshing their device lists.
+    pub(crate) async fn send_to_users(
+        &self,
+        users: &[OwnedUserId],
+        event_type: &str,
+        content: &impl Serialize,
+    ) -> Result<()> {
+        let devices = self.devices(users).await?;
+        self.send_to_devices(&devices, event_type, content).await
+    }
+
+    /// Olm-encrypt a to-device message to exactly `devices`.
+    pub(crate) async fn send_to_devices(
+        &self,
+        devices: &[Device],
+        event_type: &str,
+        content: &impl Serialize,
+    ) -> Result<()> {
+        if devices.is_empty() {
+            return Ok(());
+        }
+        let failures = self
+            .client
+            .encryption()
+            .encrypt_and_send_raw_to_device(
+                devices.iter().collect(),
+                event_type,
+                self.stamp(Raw::new(content).map_err(crate::Error::from)?.cast_unchecked()).await?,
+                self.strategy(),
+            )
+            .await?;
+        if !failures.is_empty() {
+            warn!(event_type, ?failures, "photon: some devices did not get the message");
+        }
+        Ok(())
+    }
+
+    /// Check an inbound message was encrypted by a device of
+    /// `claimed_sender` that we trust, and return the authenticated sender.
+    pub(crate) async fn authenticate(
+        &self,
+        claimed_sender: &UserId,
+        info: Option<&EncryptionInfo>,
+    ) -> std::result::Result<OwnedUserId, String> {
+        let Some(info) = info else {
+            return Err("not encrypted".into());
+        };
+        if info.sender != claimed_sender {
+            return Err("encrypting user != event sender".into());
+        }
+        if self.require_cross_signed()
+            && matches!(
+                info.verification_state,
+                VerificationState::Unverified(
+                    VerificationLevel::UnsignedDevice
+                        | VerificationLevel::None(_)
+                        | VerificationLevel::MismatchedSender
+                )
+            )
+            && !self.signed_after_query(info).await
+        {
+            return Err(format!("sender device not trusted: {:?}", info.verification_state));
+        }
+        Ok(info.sender.clone())
+    }
+
+    /// No server room is shared, so device-list changes never reach us: the
+    /// sender may be a device we never queried, or one cross-signed since we
+    /// did. Query it and look again.
+    // Shortcut: one /keys/query per message from a genuinely unsigned
+    // device; remember recent misses if that gets noisy.
+    async fn signed_after_query(&self, info: &EncryptionInfo) -> bool {
+        if !matches!(
+            info.verification_state,
+            VerificationState::Unverified(
+                VerificationLevel::None(_) | VerificationLevel::UnsignedDevice
+            )
+        ) {
+            return false;
+        }
+        if let Err(error) = self.query_keys(std::slice::from_ref(&info.sender), true).await {
+            warn!(?error, "photon: querying sender keys failed");
+            return false;
+        }
+        self.sender_device(info).await.is_some_and(|d| d.is_cross_signed_by_owner())
+    }
+
+    /// The device that encrypted a message, by its Curve25519 key.
+    pub(crate) async fn sender_device(&self, info: &EncryptionInfo) -> Option<Device> {
+        let key = match &info.algorithm_info {
+            AlgorithmInfo::MegolmV1AesSha2 { curve25519_key, .. } => curve25519_key,
+            AlgorithmInfo::OlmV1Curve25519AesSha2 { curve25519_public_key_base64 } => {
+                curve25519_public_key_base64
+            }
+        };
+        let devices = self.client.encryption().get_user_devices(&info.sender).await.ok()?;
+        devices.devices().find(|d| d.curve25519_key().is_some_and(|k| k.to_base64() == *key))
+    }
+
+    /// A Megolm-encrypted event arrived.
+    async fn receive(&self, event: ToDeviceEvent<PhotonEncryptedContent>) -> Result<Ingested> {
+        let ToDeviceEvent { sender, content, .. } = event;
+        let PhotonEncryptedContent { room_id, ciphertext } = content;
+        // `decrypt_room_event` wants a room event; the id and timestamp are
+        // placeholders, the PDU inside carries the real ones.
+        let wrapped = Raw::new(&serde_json::json!({
+            "type": "m.room.encrypted",
+            "content": ciphertext,
+            "sender": sender,
+            "room_id": room_id,
+            "event_id": "$photon",
+            "origin_server_ts": 0,
+        }))
+        .map_err(crate::Error::from)?
+        .cast_unchecked();
+        // We check trust ourselves in `authenticate`.
+        let settings =
+            DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
+        let decrypted = {
+            let olm = self.client.olm_machine().await;
+            let olm = olm.as_ref().ok_or(crate::Error::NoOlmMachine)?;
+            // Shortcut: an event that beats its room key is dropped, not
+            // retried; key shares are sent first so this needs reordering.
+            match olm.decrypt_room_event(&wrapped, &room_id, &settings).await {
+                Ok(decrypted) => decrypted,
+                Err(error) => return Ok(Ingested::Dropped(format!("undecryptable: {error}"))),
+            }
+        };
+        let event_type = decrypted.event.get_field::<String>("type")?;
+        if event_type.as_deref() != Some(PhotonEventContent::TYPE) {
+            return Ok(Ingested::Dropped("not a photon event".into()));
+        }
+        let Some(content) = decrypted.event.get_field::<PhotonEventContent>("content")? else {
+            return Ok(Ingested::Dropped("no content".into()));
+        };
+        let sender = match self.authenticate(&sender, Some(&decrypted.encryption_info)).await {
+            Ok(sender) => sender,
+            Err(reason) => return Ok(Ingested::Dropped(reason)),
+        };
+        self.check_devices(&sender, claim(decrypted.event.json())).await;
+        let pdu = Pdu::from_wire(content.event)?;
+        if pdu.room_id() != room_id {
+            return Ok(Ingested::Dropped("PDU room != Megolm session room".into()));
+        }
+        if self.with_dag(&room_id, |_| Ok(())).await?.is_none() {
+            // An event sent by a member key is instead checked by its
+            // signature once the room is here.
+            if !identity::is_member_key(&pdu.wire.sender) && pdu.wire.sender != sender {
+                return Ok(Ingested::Dropped("PDU sender != authenticated sender".into()));
+            }
+            self.park(&room_id, [pdu]).await;
+            return Ok(Ingested::Parked);
+        }
+        self.ingest(&sender, pdu).await
+    }
+
+    /// Park events until their parents (or their room) arrive, within
+    /// [`MAX_PARKED`] and [`MAX_PARKED_ROOMS`].
+    pub(crate) async fn park(&self, room_id: &RoomId, pdus: impl IntoIterator<Item = Pdu>) {
+        let mut parked = self.state().parked.lock().await;
+        if !parked.contains_key(room_id) && parked.len() >= MAX_PARKED_ROOMS {
+            warn!(%room_id, "photon: too many rooms with parked events, dropping");
+            return;
+        }
+        let room = parked.entry(room_id.to_owned()).or_default();
+        let space = MAX_PARKED.saturating_sub(room.len());
+        room.extend(pdus.into_iter().take(space));
+    }
+
+    /// Evaluate an event whose `sender` has been authenticated as `sender`.
+    pub(crate) async fn ingest(&self, sender: &UserId, pdu: Pdu) -> Result<Ingested> {
+        let room_id = pdu.room_id();
+        let event_id = pdu.event_id.clone();
+        // An mxid sender must be the user whose device encrypted the event.
+        // A member key's events are signed, which the DAG checks. Mapping
+        // the key to a user through room state here instead would drop an
+        // event that arrives before its sender's invite, rather than park
+        // it.
+        let outcome = self
+            .with_dag(&room_id, |dag| {
+                if !identity::is_member_key(&pdu.wire.sender)
+                    && !identity::reaches(dag, &pdu.wire.sender, sender)?
+                {
+                    return Ok(None);
+                }
+                Ok(Some(dag.accept(pdu.clone())?))
+            })
+            .await;
+        let verdict = match outcome {
+            Ok(Some(Some(verdict))) => verdict,
+            Ok(Some(None)) => {
+                return Ok(Ingested::Dropped("PDU sender != authenticated sender".into()));
+            }
+            // An event alone never makes us hold a room.
+            Ok(None) => return Ok(Ingested::Dropped(format!("unknown room {room_id}"))),
+            Err(Error::Dag(DagError::MissingParents(missing))) => {
+                debug!(%event_id, ?missing, "photon: parking event until its parents arrive");
+                self.park(&room_id, [pdu]).await;
+                return Ok(Ingested::Parked);
+            }
+            Err(Error::Dag(error @ DagError::Unsigned(_))) => {
+                return Ok(Ingested::Dropped(error.to_string()));
+            }
+            Err(e) => return Err(e),
+        };
+        if verdict != Verdict::Accepted {
+            info!(%event_id, ?verdict, "photon: event not shown");
+            return Ok(Ingested::Ignored(format!("{verdict:?}")));
+        }
+        debug!(%event_id, %sender, "photon trace: accepted live");
+        let mut accepted = vec![pdu];
+
+        // Its arrival may unblock parked descendants.
+        accepted.extend(self.drain_parked(&room_id, None).await?);
+
+        self.show_later(&room_id, accepted).await;
+        Ok(Ingested::Accepted)
+    }
+
+    /// Retry the room's parked events. On a peer's final answer
+    /// (`gaps_from` is that peer), an event may be accepted over unknown
+    /// `prev_events` if every one of them was asked of some peer that did
+    /// not have it. Returns the events now live, in canonical order.
+    pub(crate) async fn drain_parked(
+        &self,
+        room_id: &RoomId,
+        gaps_from: Option<&DeviceId>,
+    ) -> Result<Vec<Pdu>> {
+        let parked = self.state().parked.lock().await.remove(room_id).unwrap_or_default();
+        if parked.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A gap is a parent that was asked for and not sent, whichever
+        // peer was asked and whichever peer the parked event came from.
+        // Requiring the ask keeps us from accepting over (and then
+        // forgetting) parents nobody was asked for. Not requiring it to be
+        // of the answering peer matters because an event's parents may be
+        // spread over many peers, and some (messages concurrent with our
+        // invite) are withheld by all of them.
+        let lacked: Option<HashSet<OwnedEventId>> = match gaps_from {
+            Some(_) => {
+                Some(self.state().lacking.lock().await.get(room_id).cloned().unwrap_or_default())
+            }
+            None => None,
+        };
+        let outcome = self
+            .with_dag(room_id, |dag| {
+                // Events we already hold (a repair answer re-sending
+                // ancestors) are duplicates, not news: only what this round
+                // added counts.
+                let mut leftovers = dag.accept_all(parked.clone())?;
+                let mut holes = HashSet::new();
+                // Layer by layer, to a fixed point: an event parked on
+                // both a gap and another parked event becomes acceptable
+                // once that other event is in. Taking one layer per answer
+                // would leave a long chain waiting for many rounds of
+                // repair.
+                while let Some(lacked) = &lacked
+                    && !lacked.is_empty()
+                {
+                    let parents: Vec<_> =
+                        leftovers.iter().flat_map(|p| p.prev_events.iter().cloned()).collect();
+                    dag.get_all(&parents)?;
+                    let (mut gaps, mut rest) = (Vec::new(), Vec::new());
+                    for p in leftovers {
+                        let mut gappy = true;
+                        for id in &p.prev_events {
+                            if gappy && !lacked.contains(id) && !dag.contains(id)? {
+                                gappy = false;
+                            }
+                        }
+                        if gappy { gaps.push(p) } else { rest.push(p) }
+                    }
+                    let tried = gaps.clone();
+                    leftovers = dag.accept_all_with_gaps(gaps)?;
+                    let mut gapped = Vec::new();
+                    for p in tried {
+                        if leftovers.iter().any(|l| l.event_id == p.event_id) {
+                            continue;
+                        }
+                        for id in &p.prev_events {
+                            if !dag.contains(id)? {
+                                holes.insert(id.clone());
+                            }
+                        }
+                        gapped.push(p.event_id);
+                    }
+                    // What waited on the gap-accepted ones can follow now.
+                    leftovers.extend(dag.accept_all(rest)?);
+                    if gapped.is_empty() {
+                        break;
+                    }
+                    debug!(%room_id, from = ?gaps_from, ?gapped, "photon trace: accepted with gaps");
+                }
+                Ok((leftovers, dag.fresh_live(), holes))
+            })
+            .await?;
+        let (leftovers, live, holes) =
+            outcome.unwrap_or((parked.clone(), Vec::new(), HashSet::new()));
+        {
+            let mut all = self.state().holes.lock().await;
+            let mine = all.entry(room_id.to_owned()).or_default();
+            mine.extend(holes);
+            for p in &live {
+                mine.remove(&p.event_id);
+            }
+        }
+        {
+            let kept: HashSet<_> = leftovers.iter().map(|p| &p.event_id).collect();
+            let mut from = self.state().parked_from.lock().await;
+            for p in parked.iter().filter(|p| !kept.contains(&p.event_id)) {
+                from.remove(&p.event_id);
+            }
+        }
+        if !leftovers.is_empty() {
+            self.state()
+                .parked
+                .lock()
+                .await
+                .entry(room_id.to_owned())
+                .or_default()
+                .extend(leftovers);
+        }
+        Ok(live)
+    }
+
+    /// Queue inbound events for [`Self::show`], so a burst becomes one
+    /// injection: each costs a sync-processing pass and an event cache store
+    /// round trip, which is too slow to pay per event.
+    pub(crate) async fn show_later(&self, room_id: &RoomId, pdus: Vec<Pdu>) {
+        if pdus.is_empty() {
+            return;
+        }
+        let first = {
+            let mut pending = self.state().pending_show.lock().await;
+            let queued = pending.entry(room_id.to_owned()).or_default();
+            let first = queued.is_empty();
+            queued.extend(pdus);
+            first
+        };
+        if first {
+            // Weak, so a pending task doesn't keep the client alive.
+            let client = self.client.downgrade();
+            let room_id = room_id.to_owned();
+            spawn(
+                async move {
+                    sleep(SHOW_BATCH_DELAY).await;
+                    let Some(client) = client.get() else { return };
+                    if let Err(error) = client.photon().flush_shows(&room_id).await {
+                        warn!(?error, "photon: failed to show inbound events");
+                    }
+                }
+                .instrument(tracing::Span::current()),
+            );
+        }
+    }
+
+    async fn flush_shows(&self, room_id: &RoomId) -> Result<()> {
+        let _ordered = self.state().show_lock.lock().await;
+        let pdus = self.state().pending_show.lock().await.remove(room_id).unwrap_or_default();
+        self.show(room_id, &pdus).await
+    }
+
+    /// Show queued inbound events now rather than after the batching delay.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn flush_for_testing(&self) {
+        let rooms: Vec<_> = self.state().pending_show.lock().await.keys().cloned().collect();
+        for room_id in rooms {
+            self.flush_shows(&room_id).await.unwrap();
+        }
+    }
+
+    /// Inject newly accepted events if we're joined (an invited room shows
+    /// only its invite shell), keeping the timeline in canonical order: if
+    /// one sorts before events already shown (fetched history, or a
+    /// concurrent event with an earlier timestamp), the shown tail from it
+    /// onwards is re-sent too, up to [`MAX_SHOWN_TAIL`] events; past that
+    /// the new events go alone, appended out of order. The event cache
+    /// drops a re-delivered event's old copy and appends the new one, so a
+    /// re-sent tail lands in order. The state delta is unaffected either
+    /// way: resolution, not timeline order, decides what the room shows.
+    pub(crate) async fn show(&self, room_id: &RoomId, pdus: &[Pdu]) -> Result<()> {
+        if pdus.is_empty()
+            || !self.client.get_room(room_id).is_some_and(|r| r.state() == RoomState::Joined)
+        {
+            return Ok(());
+        }
+        let new: HashSet<&OwnedEventId> = pdus.iter().map(|p| &p.event_id).collect();
+        let tail = self
+            .with_dag(room_id, |dag| {
+                let mut first: Option<String> = None;
+                for id in &new {
+                    if let Some(time) = dag.time_of(id)?
+                        && first.as_deref().is_none_or(|first| time < first)
+                    {
+                        first = Some(time.to_owned());
+                    }
+                }
+                let Some(first) = first else { return Ok(Vec::new()) };
+                let tail = dag.timeline(Some(&first))?;
+                let tail = if tail.len() > MAX_SHOWN_TAIL { pdus.iter().collect() } else { tail };
+                let tail: Vec<Pdu> = tail.into_iter().cloned().collect();
+                let mut shown = Vec::with_capacity(tail.len());
+                for p in tail {
+                    if dag.unauthorised_redaction(&p)? {
+                        info!(event_id = %p.event_id, "photon: a redaction its sender may not make");
+                        continue;
+                    }
+                    let prev = dag.prev_content(&p).map(ToOwned::to_owned);
+                    shown.push((p, prev));
+                }
+                Ok(shown)
+            })
+            .await?
+            .unwrap_or_default();
+        #[cfg(any(test, feature = "testing"))]
+        self.state().shown_timeline.fetch_add(tail.len() as u64, Ordering::Relaxed);
+        let update = RoomUpdate {
+            state: self.state_delta(room_id).await?,
+            timeline: tail
+                .iter()
+                .map(|(p, prev)| p.to_sync_event_with(None, prev.as_deref()))
+                .collect(),
+            bump_stamp: pdus.iter().map(|p| p.wire.origin_server_ts.0).max(),
+        };
+        self.inject_update(room_id, update).await?;
         Ok(())
     }
 
@@ -808,6 +1393,17 @@ fn submit(dag: &mut RoomDag, pdu: Pdu) -> Result<Pdu> {
     }
 }
 
+/// A member event's `membership`, reading nothing else: auth looks at this
+/// field alone, so content that is otherwise malformed (a numeric
+/// `displayname`) is still a membership and must not fail the room.
+pub(crate) fn membership_of(content: &serde_json::value::RawValue) -> Option<MembershipState> {
+    #[derive(serde::Deserialize)]
+    struct Content {
+        membership: MembershipState,
+    }
+    serde_json::from_str::<Content>(content.get()).ok().map(|c| c.membership)
+}
+
 /// Members with one of `memberships`, as the Matrix users they are reached
 /// at (see [`identity`]), which is what recipient lists, device lists and
 /// sender checks need. The member ids themselves are in the DAG's state.
@@ -821,7 +1417,7 @@ pub(crate) fn members(
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use matrix_sdk_test::async_test;
-    use ruma::owned_user_id;
+    use ruma::{owned_user_id, user_id};
     use serde_json::json;
 
     use super::*;
@@ -1024,6 +1620,61 @@ mod tests {
     }
 
     #[async_test]
+    async fn test_ingest_binds_sender_and_parks_until_parents_arrive() {
+        let client = logged_in_client(None).await;
+        let photon = client.photon();
+        let (mut dag, room_id) = room_with(&client).await;
+        let (cache, _) = client.event_cache().unwrap().room(&room_id).await.unwrap();
+        let baseline = cache.subscribe().await.unwrap().0.len();
+
+        // Spoofed sender: Olm says bob, PDU says alice.
+        let spoof = pdu(&dag, ALICE, "m.room.message", None, json!({"body": "spoof"}));
+        assert!(matches!(
+            photon.ingest(user_id!("@bob:example.org"), spoof).await.unwrap(),
+            Ingested::Dropped(_)
+        ));
+
+        // Alice's second message arrives before her first.
+        let first = pdu(&dag, ALICE, "m.room.message", None, json!({"body": "1"}));
+        dag.accept(first.clone()).unwrap();
+        let second = pdu(&dag, ALICE, "m.room.message", None, json!({"body": "2"}));
+        let alice = owned_user_id!("@alice:example.org");
+        assert_eq!(photon.ingest(&alice, second.clone()).await.unwrap(), Ingested::Parked);
+        assert_eq!(cache.subscribe().await.unwrap().0.len(), baseline);
+        assert_eq!(photon.ingest(&alice, first.clone()).await.unwrap(), Ingested::Accepted);
+        photon.flush_for_testing().await;
+        let events = cache.subscribe().await.unwrap().0;
+        assert_eq!(events.len(), baseline + 2);
+        assert_eq!(events[baseline].event_id(), Some(&*first.event_id));
+        assert_eq!(events[baseline + 1].event_id(), Some(&*second.event_id));
+        assert_eq!(
+            photon.ingest(&alice, first).await.unwrap(),
+            Ingested::Ignored("Duplicate".into())
+        );
+
+        // An outsider is ignored, and so is anything for a room we don't have.
+        let carol = owned_user_id!("@carol:example.org");
+        let spam = pdu(&dag, carol.as_str(), "m.room.message", None, json!({"body": "spam"}));
+        assert!(matches!(photon.ingest(&carol, spam).await.unwrap(), Ingested::Ignored(_)));
+        let other = RoomDag::new(
+            Pdu::from_wire(PduWire {
+                origin_server_ts: MilliSecondsSinceUnixEpoch::now(),
+                ..create().wire
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let stray = pdu(&other, ALICE, "m.room.member", Some(ALICE), json!({"membership": "join"}));
+        assert!(matches!(photon.ingest(&alice, stray).await.unwrap(), Ingested::Dropped(_)));
+
+        // The DAG survives a fresh load from the store.
+        photon.state().dags.lock().await.clear();
+        let heads =
+            photon.with_dag(&room_id, |d| Ok(d.event_extremities())).await.unwrap().unwrap();
+        assert_eq!(heads, vec![second.event_id]);
+    }
+
+    #[async_test]
     async fn test_members_by_membership() {
         let client = logged_in_client(None).await;
         let (mut dag, _) = room_with(&client).await;
@@ -1088,7 +1739,187 @@ mod send_tests {
         matchers::{method, path_regex},
     };
 
-    use crate::{send_queue::RoomSendQueueUpdate, test_utils::logged_in_client_with_server};
+    use super::MAX_SHOWN_TAIL;
+    use crate::{
+        photon::{
+            dag::RoomDag,
+            event::{Pdu, PduWire},
+        },
+        send_queue::RoomSendQueueUpdate,
+        test_utils::logged_in_client_with_server,
+    };
+
+    #[async_test]
+    async fn test_device_lists_are_requeried_only_when_a_claimed_hash_differs() {
+        let (client, server) = logged_in_client_with_server().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/_matrix/client/.*/keys/query"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"device_keys": {"@bob:localhost": {}}})),
+            )
+            // The first use, then one per new mismatching claim.
+            .expect(3)
+            .mount(&server)
+            .await;
+        let photon = client.photon();
+        photon.set_require_cross_signed_devices(false);
+        let bob = ruma::owned_user_id!("@bob:localhost");
+        photon.devices(std::slice::from_ref(&bob)).await.unwrap();
+        photon.devices(std::slice::from_ref(&bob)).await.unwrap();
+
+        let ours = photon.devices_hash(&bob).await.unwrap();
+        photon.check_devices(&bob, Some(ours)).await;
+        photon.check_devices(&bob, None).await;
+        photon.check_devices(&bob, Some("changed".into())).await;
+        // Still unmatched after the re-query: don't ask again for it.
+        photon.check_devices(&bob, Some("changed".into())).await;
+        photon.check_devices(&bob, Some("changed again".into())).await;
+    }
+
+    #[async_test]
+    async fn test_payloads_carry_our_device_list_hash() {
+        let (client, _server) = logged_in_client_with_server().await;
+        let photon = client.photon();
+        let stamped = photon
+            .stamp(ruma::serde::Raw::new(&json!({"body": "hi"})).unwrap().cast_unchecked::<()>())
+            .await
+            .unwrap();
+        let event = serde_json::value::to_raw_value(&json!({"content": stamped})).unwrap();
+        let ours = photon.devices_hash(client.user_id().unwrap()).await.unwrap();
+        assert_eq!(super::claim(&event), Some(ours));
+    }
+
+    #[async_test]
+    async fn test_redelivered_old_state_does_not_override_resolved_state() {
+        let (client, server) = logged_in_client_with_server().await;
+        client.photon().set_require_cross_signed_devices(false);
+        Mock::given(method("POST"))
+            .and(path_regex("/_matrix/client/.*/keys/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"device_keys": {}})))
+            .mount(&server)
+            .await;
+        let photon = client.photon();
+        let room_id = photon.create_room(Some("one")).await.unwrap();
+        photon
+            .send_event(&room_id, "m.room.name", Some(""), &json!({"name": "two"}))
+            .await
+            .unwrap();
+        let room = client.get_room(&room_id).unwrap();
+        assert_eq!(room.name().as_deref(), Some("two"));
+
+        // A repair answer re-delivers the original name event.
+        let old = photon
+            .with_dag(&room_id, |dag| {
+                Ok(dag
+                    .linearize()?
+                    .into_iter()
+                    .find(|p| p.wire.event_type == "m.room.name")
+                    .cloned()
+                    .unwrap())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        photon.state().parked.lock().await.insert(room_id.clone(), vec![old.clone()]);
+        assert!(photon.drain_parked(&room_id, None).await.unwrap().is_empty(), "not news");
+        // Even if it were shown, it can't override what resolution chose.
+        photon.show(&room_id, &[old]).await.unwrap();
+        assert_eq!(room.name().as_deref(), Some("two"));
+    }
+
+    /// Past [`MAX_SHOWN_TAIL`] an old event goes alone; within it the tail
+    /// is re-sent so order holds.
+    #[async_test]
+    async fn test_showing_an_old_event_re_sends_a_bounded_tail() {
+        let (client, server) = logged_in_client_with_server().await;
+        client.photon().set_require_cross_signed_devices(false);
+        Mock::given(method("POST"))
+            .and(path_regex("/_matrix/client/.*/keys/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"device_keys": {}})))
+            .mount(&server)
+            .await;
+        let photon = client.photon();
+        let room_id = photon.create_room(Some("tail")).await.unwrap();
+        // Old events hang off genesis, so they sort before everything sent.
+        let genesis = photon
+            .with_dag(&room_id, |dag| Ok((dag.event_extremities(), dag.state_extremities())))
+            .await
+            .unwrap()
+            .unwrap();
+        let old = |_: &RoomDag, i: u64| {
+            Pdu::from_wire(PduWire {
+                event_type: "m.room.message".into(),
+                content: serde_json::value::to_raw_value(
+                    &json!({"body": format!("old {i}"), "msgtype": "m.text"}),
+                )
+                .unwrap(),
+                state_key: None,
+                sender: client.user_id().unwrap().to_owned(),
+                origin_server_ts: ruma::MilliSecondsSinceUnixEpoch(1u32.into()),
+                room_id: Some(room_id.clone()),
+                prev_events: genesis.0.clone(),
+                prev_state_events: genesis.1.clone(),
+                hashes: None,
+                signatures: None,
+            })
+            .unwrap()
+        };
+        for i in 0..10 {
+            photon
+                .send_event(
+                    &room_id,
+                    "m.room.message",
+                    None,
+                    &json!({"body": format!("m{i}"), "msgtype": "m.text"}),
+                )
+                .await
+                .unwrap();
+        }
+        // A fetched event older than everything shown: the tail (it and the
+        // ten after it, plus genesis) is re-sent while it is short.
+        let before = photon.shown_timeline_for_testing();
+        let pdu = photon
+            .with_dag(&room_id, |dag| {
+                let p = old(dag, 0);
+                dag.accept(p.clone())?;
+                Ok(p)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        photon.show(&room_id, &[pdu]).await.unwrap();
+        let short = photon.shown_timeline_for_testing() - before;
+        assert!(short > 1 && short as usize <= MAX_SHOWN_TAIL, "{short}");
+
+        for i in 0..MAX_SHOWN_TAIL {
+            photon
+                .send_event(
+                    &room_id,
+                    "m.room.message",
+                    None,
+                    &json!({"body": format!("n{i}"), "msgtype": "m.text"}),
+                )
+                .await
+                .unwrap();
+        }
+        let before = photon.shown_timeline_for_testing();
+        let pdu = photon
+            .with_dag(&room_id, |dag| {
+                let p = old(dag, 1);
+                dag.accept(p.clone())?;
+                Ok(p)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        photon.show(&room_id, &[pdu]).await.unwrap();
+        assert_eq!(
+            photon.shown_timeline_for_testing() - before,
+            1,
+            "past the cap the old event goes alone"
+        );
+    }
 
     #[async_test]
     async fn test_room_send_paths_go_through_photon() {

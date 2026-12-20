@@ -30,6 +30,18 @@ pub struct PhotonEncryptedContent {
     pub ciphertext: Raw<RoomEncryptedEventContent>,
 }
 
+/// An invite: the room's state DAG so far, so the invitee can verify the
+/// invite and bootstrap the room. Olm-encrypted.
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
+#[ruma_event(type = "org.matrix.experimental.photon.v1.invite", kind = ToDevice)]
+pub struct PhotonInviteContent {
+    /// The room being invited to.
+    pub room_id: OwnedRoomId,
+    /// Every accepted state event of the room, any order; must contain the
+    /// `m.room.create` and the invite itself.
+    pub events: Vec<PduWire>,
+}
+
 /// The field every photon payload carries with [`device_list_hash`] of its
 /// sender's own devices, so recipients notice device-list changes without
 /// polling.

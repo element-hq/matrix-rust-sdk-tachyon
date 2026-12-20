@@ -651,6 +651,13 @@ impl super::Photon {
         Ok(seed.zip(published))
     }
 
+    /// `user`'s cross-signing master key, if we know their identity.
+    pub(crate) async fn master_key(&self, user: &UserId) -> Result<Option<Ed25519PublicKey>> {
+        let identity =
+            self.client.encryption().get_user_identity(user).await.map_err(crate::Error::from)?;
+        Ok(identity.and_then(|i| i.master_key().get_first_key()))
+    }
+
     /// Our member id: that of our master key, or our mxid if we have no
     /// cross-signing identity.
     pub async fn member_id(&self) -> Result<OwnedUserId> {
@@ -658,6 +665,39 @@ impl super::Photon {
         Ok(match self.account_key().await? {
             Some(key) => member_id_for_key(&key),
             None => me.to_owned(),
+        })
+    }
+
+    /// The id we are a member of the room under: whichever of our member id
+    /// and our mxid has a member event (the member id first), else our
+    /// member id. An invite addressed to our mxid (by someone who could
+    /// not see our identity) is therefore joined under that mxid.
+    pub(crate) async fn my_member_in(&self, room_id: &ruma::RoomId) -> Result<OwnedUserId> {
+        let member = self.member_id().await?;
+        let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
+        let known = self
+            .with_dag(room_id, |dag| {
+                let state = dag.current_state()?;
+                Ok([&member, &me]
+                    .into_iter()
+                    .find(|id| state.contains_key(&("m.room.member".to_owned(), id.to_string())))
+                    .cloned())
+            })
+            .await?
+            .flatten();
+        Ok(known.unwrap_or(member))
+    }
+
+    /// Another user's member id: that of their master key if we can fetch
+    /// their identity, else their mxid.
+    pub(crate) async fn member_id_for(&self, user: &UserId) -> Result<OwnedUserId> {
+        if is_member_key(user) {
+            return Ok(user.to_owned());
+        }
+        self.query_keys(&[user.to_owned()], false).await?;
+        Ok(match self.master_key(user).await? {
+            Some(key) => member_id_for_key(&key.to_base64()),
+            None => user.to_owned(),
         })
     }
 
