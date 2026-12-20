@@ -128,3 +128,53 @@ async fn test_a_second_device_takes_up_its_rooms_over_xmpp() {
         client.photon().disconnect_portable();
     }
 }
+
+/// A new user on the homeserver `PORTABLE_MATRIX_HS`, syncing.
+async fn matrix_user() -> Client {
+    use matrix_sdk::ruma::api::client::{account::register::v3::Request as Register, uiaa};
+    let client = Client::builder()
+        .homeserver_url(std::env::var("PORTABLE_MATRIX_HS").unwrap())
+        .request_config(RequestConfig::new().disable_retry())
+        .build()
+        .await
+        .unwrap();
+    let mut register = Register::new();
+    register.username = Some(format!("m-{}", DeviceId::new().as_str().to_lowercase()));
+    register.password = Some("secret".to_owned());
+    register.auth = Some(uiaa::AuthData::Dummy(uiaa::Dummy::new()));
+    client.matrix_auth().register(register).await.unwrap();
+    client.photon().set_commit_delay_ms(0);
+    client.encryption().bootstrap_cross_signing(None).await.unwrap();
+    let store = client.encryption().secret_storage().create_secret_store().await.unwrap();
+    client.photon().store_succession_key(&store).await;
+    client.photon().top_up_key_packages().await.unwrap();
+    let syncing = client.clone();
+    tokio::spawn(async move {
+        let _ = syncing.sync(matrix_sdk::config::SyncSettings::default()).await;
+    });
+    client
+}
+
+/// Through the bridge (`portable-matrix/bridge`, a component of the XMPP
+/// server): a room made from each side. Skipped unless
+/// `PORTABLE_MATRIX_HS` is set too.
+#[async_test]
+async fn test_a_matrix_user_and_an_xmpp_user_share_rooms() {
+    let Ok(ws) = std::env::var("PORTABLE_XMPP_WS") else { return };
+    if std::env::var("PORTABLE_MATRIX_HS").is_err() {
+        return;
+    }
+    let (alice, ..) = first_device(&ws).await;
+    let bob = matrix_user().await;
+    for (host, guest) in [(&alice, &bob), (&bob, &alice)] {
+        let room_id = room_of(host, guest).await;
+        say(guest, &room_id, "hello").await;
+        wait_for("the host to read", async || bodies(host, &room_id).await == ["hello"]).await;
+        say(host, &room_id, "and to you").await;
+        wait_for("the guest to read", async || {
+            bodies(guest, &room_id).await == ["hello", "and to you"]
+        })
+        .await;
+    }
+    alice.photon().disconnect_portable();
+}
