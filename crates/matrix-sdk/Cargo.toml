@@ -282,6 +282,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 ctor.workspace = true
 proptest.workspace = true
+stateright = "0.31.0"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 wiremock.workspace = true
 
@@ -291,6 +292,10 @@ wasm-bindgen-test.workspace = true
 [[test]]
 name = "integration"
 required-features = ["testing"]
+
+[[test]]
+name = "photon_model"
+required-features = ["experimental-photon"]
 
 [lints]
 workspace = true
