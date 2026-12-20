@@ -46,6 +46,26 @@ impl Client {
         Ok(())
     }
 
+    /// Where an event this device sent in a photon room has got to, by
+    /// user. `None` for any other event.
+    pub fn photon_delivery(&self, event_id: String) -> Option<PhotonDelivery> {
+        let delivery = self.inner.photon().delivery(&ruma::EventId::parse(event_id).ok()?)?;
+        let ids = |users: std::collections::BTreeSet<ruma::OwnedUserId>| {
+            users.iter().map(ToString::to_string).collect()
+        };
+        Some(PhotonDelivery {
+            direct: ids(delivery.direct),
+            server: ids(delivery.server),
+            relayed: ids(delivery.relayed),
+            pending: ids(delivery.pending),
+        })
+    }
+
+    /// A number that changes whenever a [`Self::photon_delivery`] does.
+    pub fn photon_delivery_version(&self) -> u64 {
+        self.inner.photon().delivery_version()
+    }
+
     /// Whether rooms created from now on name an arbiter (the default).
     pub fn photon_set_arbiter_rooms(&self, arbiter: bool) {
         self.inner.photon().set_arbiter_rooms(arbiter);
@@ -209,4 +229,18 @@ impl Room {
             if cfg!(feature = "experimental-hadron-pq") { "X-Wing" } else { "X25519" }.to_owned()
         })
     }
+}
+
+/// Who an event of ours has reached: each user it is for is in one of the
+/// four.
+#[derive(uniffi::Record)]
+pub struct PhotonDelivery {
+    /// A device of theirs took it from this one directly.
+    pub direct: Vec<String>,
+    /// Our homeserver took a copy for them.
+    pub server: Vec<String>,
+    /// They hold it, given by another member.
+    pub relayed: Vec<String>,
+    /// Nothing has taken it for them yet.
+    pub pending: Vec<String>,
 }

@@ -171,7 +171,7 @@ pub(crate) struct RouteState {
 }
 
 impl RouteState {
-    fn closed(&self) -> bool {
+    pub(crate) fn closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
 }
@@ -597,7 +597,9 @@ where
         if !ours.iter().any(|prefix| event_type.starts_with(prefix)) {
             return Ok(None);
         }
+        let named = r.messages.keys().cloned().collect();
         state.route.send(r).await;
+        crate::photon::delivery::carried(named, r.messages.keys().cloned());
         r.messages.is_empty().then(|| json!({}))
     } else if let Some(r) = request.downcast_mut::<get_keys::v3::Request>() {
         query(client, &*state.route, r).await

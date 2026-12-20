@@ -23,6 +23,7 @@ pub mod axion;
 #[path = "axion_off.rs"]
 pub mod axion;
 pub mod dag;
+pub mod delivery;
 pub mod ephemeral;
 pub mod event;
 #[cfg(feature = "experimental-fermion")]
@@ -176,6 +177,12 @@ pub(crate) struct PhotonState {
     // ponytail: in memory, cleared at EPOCH_OF_CAP entries; keep it with the
     // stored event if it should outlive a restart.
     pub(crate) by_route: std::sync::Mutex<HashSet<OwnedEventId>>,
+    /// Where the events this device sent have got to ([`delivery`]).
+    pub(crate) delivery: std::sync::Mutex<HashMap<OwnedEventId, delivery::Delivery>>,
+    /// Changes with `delivery`.
+    pub(crate) delivery_version: AtomicU64,
+    /// Whether `delivery` holds what was saved.
+    pub(crate) delivery_loaded: AtomicBool,
     /// Held from building an event to encrypting it, and across a commit,
     /// so an event is encrypted under the epoch it was built in: a commit's
     /// parents are then all readable before it, and receivers can apply
@@ -628,8 +635,39 @@ impl Photon {
         #[cfg(feature = "experimental-fermion")]
         self.stamp_own(room_id, &pdu.event_id, None).await?;
         self.inject_with_txn(room_id, &[&pdu], txn_id).await?;
-        self.fan_out(&recipients, &pdu).await?;
+        let (sent, direct) = delivery::watch(self.fan_out(&recipients, &pdu)).await;
+        if let Err(error) = &sent
+            && !self.left_to_repair(error)
+        {
+            return sent.map(|()| pdu.event_id);
+        }
+        self.note_sent(&pdu.event_id, &recipients, direct, sent.is_ok()).await;
+        if let Err(error) = sent {
+            warn!(%room_id, event_id = %pdu.event_id, ?error, "photon: the server took no copy of an event; left to repair");
+        }
         Ok(pdu.event_id)
+    }
+
+    /// Whether an event of ours that the server could not be handed is
+    /// sent all the same: with a route beside the server, when the server
+    /// did not answer. The event is in the room by then, the route has
+    /// carried it to whoever it reaches, and the rest pull it when they
+    /// next hear our heads ([`Self::resync`]). Failing instead would have
+    /// the caller send it again as a second event, and (the send queue
+    /// stops at a network error) hold back what the route could carry
+    /// until the server returns.
+    fn left_to_repair(&self, error: &Error) -> bool {
+        #[cfg(feature = "experimental-portable")]
+        if let Error::Sdk(crate::Error::Http(http)) = error {
+            use crate::error::RetryKind;
+            return self.state().route.get().is_some_and(|route| !route.closed())
+                && matches!(
+                    http.retry_kind(),
+                    RetryKind::NetworkFailure | RetryKind::Transient { .. }
+                );
+        }
+        let _ = error;
+        false
     }
 
     /// Build an event on the room's extremities and accept it into our DAG,

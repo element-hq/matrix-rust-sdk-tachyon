@@ -131,6 +131,23 @@ by public key, hole-punched or relayed.
   device group holds, which each acknowledgement states. Otherwise the
   server is sent the message as well, and a device reached both ways
   drops the second copy as a duplicate.
+- **When the server does not answer.** A message the route could not
+  carry to everyone is still sent: it is in the room, the route has taken
+  it to whoever it reaches, and the rest pull it when they next hear the
+  sender's heads (each resync). The send does not fail, because a caller
+  that sent it again would add a second event, and a send queue stopped
+  at the network error would hold back what the route can carry. So with
+  a route on, "sent" says the message is in the room, not that the
+  server or every member has it. Without a route a send fails as before.
+- **Where a message has got to.** Because "sent" no longer says, the
+  sender keeps, for each event it sends, which users took it directly,
+  which the server took a copy for, and which are still waiting
+  (`photon::delivery`, `Photon::delivery`). A waiting user moves on when
+  this device answers their request for what they miss, or when the
+  heads they announce show they hold it (another member gave it to
+  them). An application
+  shows the event as on its way until nobody is waiting. Kept on the
+  sending device only, for its last 512 events.
 - **Key queries.** A `/keys/query` is split by user. For each user with
   an endpoint known, a device of theirs is asked and answers with what
   `/keys/query` would say of its own user, from its own store: every
@@ -290,7 +307,9 @@ keys of the invitee and carrying no message (both ignored by default:
 they need multicast). In the SDK,
 `tests/integration/portable_route.rs` runs a route that hands things
 over in memory beside a mock homeserver, and checks the server is sent no
-message and asked for no keys or KeyPackage.
+message and asked for no keys or KeyPackage, and that a message sent
+while the server does not answer is in the room once and reaches a member
+with no route when the server is back.
 
 Not covered: XMPP between two servers, or a device catching up from the
 archive after being offline; iroh through relays or across NATs (the tests run on one
