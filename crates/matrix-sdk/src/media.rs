@@ -1008,7 +1008,17 @@ impl MediaFetcher for DefaultMediaFetcher {
 
             match &request.source {
                 MediaSource::Encrypted(file) => {
-                    let content = if use_auth {
+                    // Axion: where the homeserver supports it, fetch
+                    // anonymously, so that the media repository does not
+                    // learn which account read the file.
+                    #[cfg(feature = "experimental-axion")]
+                    let as_nobody =
+                        client.photon().get_file(&file.url).await.map_err(Error::from)?;
+                    #[cfg(not(feature = "experimental-axion"))]
+                    let as_nobody: Option<Vec<u8>> = None;
+                    let content = if let Some(content) = as_nobody {
+                        content
+                    } else if use_auth {
                         let request =
                             authenticated_media::get_content::v1::Request::from_uri(&file.url)?;
                         client

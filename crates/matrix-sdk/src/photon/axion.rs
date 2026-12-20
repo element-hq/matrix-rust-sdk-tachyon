@@ -18,6 +18,20 @@
 //!   the room) and no account.
 //! - A token is a blind signature (RSABSSA-SHA384-PSS, RFC 9474) the server
 //!   gave our account over a nonce it never saw.
+//!
+//! A joined member with no mailbox (their server has none) is reached by
+//! to-device, as is anything the server refuses. An invitee has none of
+//! their own until they join: their invite and Welcome are left for them
+//! without naming a sender, for a token, and the claim of their KeyPackage
+//! and the query for their keys are made the same way. Their leaf is in
+//! the tree from the invite, so until they join the room writes to the
+//! reception mailbox published with their KeyPackage
+//! (`docs/axion/INVARIANTS.md` U8).
+//!
+//! The same server API keeps *lockers* (a value under a name derived from
+//! a key, used in place of account data for what hadron saves) and files,
+//! and has a device woken by push when a mailbox of its user's is written
+//! to ([`Pusher`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,6 +64,26 @@ use crate::photon::{
     membership_of,
     transport::Recipient,
 };
+
+/// State store key prefix: the room a file (by its `mxc://` URI) was
+/// sent to.
+const FILE_ROOM_KEY: &[u8] = b"axion/file_room/";
+
+/// The create event's mark for a room only ever reached by mailbox.
+pub(crate) const ONLY: &str = "io.element.axion.only";
+
+/// The error for what a room reached by mailbox only refuses to do,
+/// because it would name a user to a server.
+pub(crate) fn not_by_name(why: &str) -> crate::photon::Error {
+    mls_err(format!("this room is reached by mailbox only: {why}")).into()
+}
+
+/// Whether `sender` is the placeholder a homeserver gives as the sender of
+/// what was left without naming one (an invite or a Welcome left for a
+/// token): only the signature inside such a message says who sent it.
+pub(crate) fn is_nobody(sender: &UserId) -> bool {
+    sender.localpart() == "_axion"
+}
 
 /// The member event content field naming the member's mailbox
 /// ([`Address`]).
@@ -116,10 +150,67 @@ struct Read {
     /// KeyPackage: when the package can no longer be used.
     #[serde(default)]
     until: Option<u64>,
+    /// When to tell the server again whom to wake for it (seconds): at
+    /// once, for one it has not been told of.
+    #[serde(default)]
+    wake_at: u64,
     /// When we first saw that no member event of ours names it (seconds):
     /// our leaf moved to another key and another mailbox, or we left.
     #[serde(default)]
     superseded: Option<u64>,
+}
+
+/// Where a wake-up for this device goes: its push gateway, the key that
+/// gateway takes sealed devices under, and what the gateway needs to push
+/// to it (as a Matrix pusher's `app_id`, `pushkey` and `data`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pusher {
+    /// The gateway's `…/_matrix/push/v1/notify`.
+    pub gateway: String,
+    /// The gateway's X25519 key (base64), from its
+    /// `…/_matrix/push/v1/axion_key`.
+    pub gateway_key: String,
+    /// The app the gateway pushes to.
+    pub app_id: String,
+    /// This device's token with the push provider.
+    pub pushkey: String,
+    /// What else the gateway is to be given for this device.
+    #[serde(default)]
+    pub data: Option<Value>,
+}
+
+/// HPKE's `info` for a device sealed to a push gateway.
+const PUSH_INFO: &[u8] = b"io.element.axion.push";
+
+/// How long a handle is good for at the gateway (seconds): longer than
+/// the interval at which we give the server a new one ([`renew_at`]).
+const HANDLE_LIFE_S: u64 = 45 * DAY_S;
+
+/// A handle: `pusher`'s device sealed to its gateway (RFC 9180, X25519,
+/// HKDF-SHA256, AES-128-GCM), so that the homeserver that passes it on
+/// learns nothing from it, and no two are alike.
+fn seal_handle(
+    crypto: &impl openmls_traits::crypto::OpenMlsCrypto,
+    pusher: &Pusher,
+    until: u64,
+) -> Result<String> {
+    use openmls_traits::types::{HpkeAeadType, HpkeConfig, HpkeKdfType, HpkeKemType};
+    let config =
+        HpkeConfig(HpkeKemType::DhKem25519, HpkeKdfType::HkdfSha256, HpkeAeadType::AesGcm128);
+    let key = Base64::<ruma::serde::base64::Standard>::parse(&pusher.gateway_key)
+        .map_err(mls_err)?
+        .into_inner();
+    let device = json!({
+        "app_id": pusher.app_id,
+        "pushkey": pusher.pushkey,
+        "data": pusher.data,
+        "until": until,
+    });
+    let sealed = crypto
+        .hpke_seal(config, &key, PUSH_INFO, &[], &serde_json::to_vec(&device)?)
+        .map_err(mls_err)?;
+    let bytes = [sealed.kem_output.as_slice(), sealed.ciphertext.as_slice()].concat();
+    Ok(Base64::<ruma::serde::base64::Standard>::new(bytes).encode())
 }
 
 /// What this device keeps: the mailboxes it reads and its stock of tokens.
@@ -143,6 +234,9 @@ pub(crate) struct Held {
     /// rest are derived from the pointer key, `Photon::pointer_key`).
     #[serde(default)]
     locker_roots: BTreeMap<String, Vec<u8>>,
+    /// Where a wake-up for this device goes, if the app said.
+    #[serde(default)]
+    pusher: Option<Pusher>,
 }
 
 /// A day, in seconds.
@@ -201,6 +295,15 @@ fn period_is_now(period: u64, now: u64) -> bool {
 
 fn now_s() -> u64 {
     super::fermion::now_ms() / 1000
+}
+
+/// The `Authorization` header of a request whose body is a file's bytes,
+/// so cannot carry `auth` (a token, or a mailbox's signature).
+fn authorization(auth: &Value) -> String {
+    format!(
+        "Axion {}",
+        Base64::<ruma::serde::base64::Standard>::new(auth.to_string().into_bytes()).encode()
+    )
 }
 
 /// `(ts, signature)`: the signature over `message|ts` by the key with
@@ -542,6 +645,302 @@ impl Photon {
         Err(mls_err("no tokens").into())
     }
 
+    /// Ask the homeserver for something that names another user "as
+    /// nobody": with no access token, for a blind token, so it does not
+    /// learn who asked. `None` where the server has no such endpoint or
+    /// refuses: the caller then asks as our account.
+    pub(crate) async fn ask_as_nobody(&self, what: &str, mut body: Value) -> Option<Value> {
+        if !self.unlinkable().await {
+            return None;
+        }
+        let asked = async {
+            body["token"] = serde_json::to_value(self.token().await?)?;
+            self.post(what, body).await
+        };
+        asked
+            .await
+            .inspect_err(|error| {
+                warn!(what, ?error, "axion: could not ask as nobody; asking as ourselves")
+            })
+            .ok()
+    }
+
+    /// Fetch `users`' keys as nobody: a query by our account says who we
+    /// are about to invite, whose invite we just opened, and who is in
+    /// our rooms. False where the server would not, and nothing was asked.
+    /// One user to a request, so no request says who is asked about
+    /// together (the members of a room), and so a token each: callers do
+    /// not ask again for one whose keys we hold ([`Self::keys_held`]).
+    pub(crate) async fn query_keys_as_nobody(&self, users: &[OwnedUserId]) -> Result<bool> {
+        // Concurrently, so a user whose server cannot be reached delays
+        // the others no longer than itself.
+        let asked = users.iter().map(|user| self.query_one_as_nobody(std::slice::from_ref(user)));
+        let mut all = true;
+        for answered in futures_util::future::join_all(asked).await {
+            all &= answered?;
+        }
+        Ok(all)
+    }
+
+    /// Have the homeserver wake this device when a mailbox of ours is
+    /// written to by a send that asks (`docs/axion/DESIGN.md` §12), by
+    /// way of `pusher`; `None`: no longer. The server is given a handle
+    /// for each mailbox, which only the gateway can open and which matches
+    /// no other; the gateway is never told a mailbox.
+    pub async fn set_pusher(&self, pusher: Option<Pusher>) -> Result<()> {
+        let was = self
+            .with_held(|held| {
+                if held.pusher == pusher {
+                    return (None, false);
+                }
+                held.boxes.values_mut().for_each(|read| read.wake_at = 0);
+                (Some(std::mem::replace(&mut held.pusher, pusher.clone())), true)
+            })
+            .await?;
+        // The pusher was removed, or its gateway changed: clear what the
+        // server holds for the old gateway.
+        if let Some(Some(was)) = was
+            && pusher.as_ref().is_none_or(|now| now.gateway != was.gateway)
+        {
+            let boxes: Vec<(String, Vec<u8>)> = self
+                .with_held(|held| {
+                    (
+                        held.boxes
+                            .iter()
+                            .map(|(id, read)| (id.clone(), read.seed.clone()))
+                            .collect(),
+                        false,
+                    )
+                })
+                .await?;
+            for (id, seed) in boxes {
+                if let Err(error) = self.set_wake(&id, &seed, &was.gateway, None).await {
+                    debug!(mailbox = %id, ?error, "axion: could not clear a wake-up");
+                }
+            }
+        }
+        self.register_wakes().await
+    }
+
+    /// Tell the server whom to wake for each mailbox it has not been
+    /// told of, or was told long enough ago that the handle wants
+    /// replacing.
+    // Shortcut: one request a mailbox, one after another (a server that
+    // watches sees them together, as it does the fetch that names them
+    // all); and each device of ours has a slot of its own, so the server
+    // sees how many of them take push. Share pushers in the device group
+    // and write one padded set to hide that.
+    async fn register_wakes(&self) -> Result<()> {
+        let now = now_s();
+        let (pusher, due): (Option<Pusher>, Vec<(String, Vec<u8>)>) = self
+            .with_held(|held| {
+                let due = held
+                    .boxes
+                    .iter()
+                    .filter(|(_, read)| read.wake_at <= now)
+                    .map(|(id, read)| (id.clone(), read.seed.clone()))
+                    .collect();
+                ((held.pusher.clone(), due), false)
+            })
+            .await?;
+        let Some(pusher) = pusher else { return Ok(()) };
+        for (id, seed) in due {
+            let handle = self
+                .with_loaded(|mls| seal_handle(mls.provider.crypto(), &pusher, now + HANDLE_LIFE_S))
+                .await?;
+            // If the server no longer has the mailbox, the fetch finds
+            // that out; this is not tried again before then.
+            if let Err(error) = self.set_wake(&id, &seed, &pusher.gateway, Some(handle)).await {
+                debug!(mailbox = %id, ?error, "axion: could not say whom to wake");
+            }
+            let again = renew_at(&seed);
+            self.with_held(|held| {
+                if let Some(read) = held.boxes.get_mut(&id) {
+                    read.wake_at = again;
+                }
+                ((), true)
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Tell the server the handle to wake this device by when `mailbox_id`
+    /// is written to (`None`: none any longer), signed with the mailbox's
+    /// read key.
+    async fn set_wake(
+        &self,
+        mailbox_id: &str,
+        seed: &[u8],
+        gateway: &str,
+        handle: Option<String>,
+    ) -> Result<()> {
+        let device = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
+        // This device's slot at the mailbox: only this device writes it,
+        // and its name cannot be linked to our slot at another mailbox.
+        let slot = Sha256::new()
+            .chain_update(b"axion.wake.slot")
+            .chain_update(seed)
+            .chain_update(device.as_bytes())
+            .finalize();
+        let slot = Base64::<ruma::serde::base64::UrlSafe>::new(slot.to_vec()).encode();
+        let said = format!("{slot}|{gateway}|{}", handle.as_deref().unwrap_or_default());
+        let digest =
+            Base64::<ruma::serde::base64::Standard>::new(Sha256::digest(&said).to_vec()).encode();
+        let (ts, signature) = signed(seed, &format!("axion.mailbox.wake|{mailbox_id}|{digest}"))
+            .ok_or_else(|| mls_err("no mailbox key"))?;
+        let body = json!({
+            "mailbox_id": mailbox_id,
+            "slot": slot,
+            "gateway": gateway,
+            "handle": handle,
+            "ts": ts,
+            "signature": signature,
+        });
+        self.post("mailboxes_wake", body).await?;
+        Ok(())
+    }
+
+    /// Remember which room each file named in `pdus` was sent to: a
+    /// fetch is vouched for by our mailbox there ([`Self::get_file`]).
+    pub(crate) async fn note_files(&self, room_id: &RoomId, pdus: &[crate::photon::event::Pdu]) {
+        for pdu in pdus {
+            let content = pdu.content.get();
+            for (at, _) in content.match_indices("mxc://") {
+                let uri = content[at..].split(['"', '\\']).next().unwrap_or_default();
+                let key = [FILE_ROOM_KEY, uri.as_bytes()].concat();
+                let store = self.client.state_store();
+                if let Err(error) =
+                    store.set_custom_value_no_read(&key, room_id.as_bytes().to_vec()).await
+                {
+                    debug!(?error, "axion: could not note a file's room");
+                }
+            }
+        }
+    }
+
+    /// Upload `bytes` to our homeserver as nobody, for a token. `None`
+    /// where the server has no such endpoint or refuses: the caller
+    /// uploads as our account.
+    // Shortcut: the room it is for is not known here, so a room reached
+    // by mailbox only cannot refuse the fallback.
+    pub(crate) async fn put_file(&self, bytes: &[u8]) -> Option<ruma::OwnedMxcUri> {
+        if !self.unlinkable().await {
+            return None;
+        }
+        let asked = async {
+            let authorization = authorization(&json!({ "token": self.token().await? }));
+            let request = api::put_media::Request { authorization, file: bytes.to_vec() };
+            let config = self
+                .client
+                .request_config()
+                .timeout(crate::media::Media::reasonable_upload_timeout(bytes));
+            let sent = self.client.send(request).with_request_config(config).await;
+            Ok::<_, crate::photon::Error>(serde_json::from_value(
+                sent.map_err(crate::Error::from)?.0["content_uri"].clone(),
+            )?)
+        };
+        asked
+            .await
+            .inspect_err(|error| {
+                warn!(?error, "axion: could not upload as nobody; uploading as ourselves")
+            })
+            .ok()
+    }
+
+    /// Fetch a file as nobody: vouched for by our mailbox in the room it
+    /// was sent to, if we know of one, else for a token. `None` where the
+    /// server will not (the caller fetches as our account), unless the
+    /// room is reached by mailbox only: then that is an error.
+    pub(crate) async fn get_file(&self, uri: &ruma::MxcUri) -> Result<Option<Vec<u8>>> {
+        if !self.unlinkable().await {
+            return Ok(None);
+        }
+        let key = [FILE_ROOM_KEY, uri.as_str().as_bytes()].concat();
+        let room_id = self.client.state_store().get_custom_value(&key).await.ok().flatten();
+        let room_id =
+            room_id.and_then(|id| ruma::OwnedRoomId::try_from(String::from_utf8(id).ok()?).ok());
+        match self.get_file_inner(uri, room_id.as_deref()).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) => match &room_id {
+                Some(room_id) if self.axion_only(room_id).await => Err(error),
+                _ => {
+                    warn!(%uri, ?error, "axion: could not fetch a file as nobody; fetching as ourselves");
+                    Ok(None)
+                }
+            },
+        }
+    }
+
+    async fn get_file_inner(
+        &self,
+        uri: &ruma::MxcUri,
+        room_id: Option<&RoomId>,
+    ) -> Result<Vec<u8>> {
+        let (server, media_id) = uri.parts().map_err(mls_err)?;
+        let ours = match room_id {
+            Some(room_id) => self.mailbox_said(room_id, false).await?,
+            None => None,
+        };
+        let seed = match &ours {
+            Some(ours) => {
+                self.with_held(|held| {
+                    (held.boxes.get(&ours.id).map(|read| read.seed.clone()), false)
+                })
+                .await?
+            }
+            None => None,
+        };
+        let auth = match ours.zip(seed) {
+            Some((ours, seed)) => {
+                let message = format!("axion.media.get|{}|{server}/{media_id}", ours.id);
+                let (ts, signature) =
+                    signed(&seed, &message).ok_or_else(|| mls_err("no mailbox key"))?;
+                json!({ "from": ours.id, "ts": ts, "signature": signature })
+            }
+            None => json!({ "token": self.token().await? }),
+        };
+        let request = api::get_media::Request {
+            authorization: authorization(&auth),
+            server: server.to_string(),
+            media_id: media_id.to_owned(),
+        };
+        Ok(self.client.send(request).await.map_err(crate::Error::from)?.0)
+    }
+
+    /// Whether `user`'s keys need not be asked for again: we hold their
+    /// identity, and a change to it reaches us by the room (a member
+    /// under another key, or a device we do not know, is looked up then).
+    pub(crate) async fn keys_held(&self, user: &UserId) -> bool {
+        self.unlinkable().await && self.master_key(user).await.ok().flatten().is_some()
+    }
+
+    /// One request of [`Self::query_keys_as_nobody`].
+    async fn query_one_as_nobody(&self, users: &[OwnedUserId]) -> Result<bool> {
+        use ruma::{
+            api::{IncomingResponseExt as _, client::keys::get_keys},
+            exports::http,
+        };
+        let me = self.client.user_id();
+        if users.iter().all(|user| Some(&**user) == me) {
+            return Ok(false);
+        }
+        let (id, request) = {
+            let olm = self.client.olm_machine().await;
+            let Some(olm) = olm.as_ref() else { return Ok(false) };
+            olm.query_keys_for_users(users.iter().map(AsRef::as_ref))
+        };
+        let body = json!({ "device_keys": request.device_keys });
+        let Some(answer) = self.ask_as_nobody("query", body).await else { return Ok(false) };
+        let bytes = serde_json::to_vec(&answer)?;
+        let response =
+            get_keys::v3::Response::try_from_http_response(http::Response::new(bytes.as_slice()))
+                .map_err(mls_err)?;
+        self.client.mark_request_as_sent(&id, &response).await.map_err(crate::Error::from)?;
+        self.client.encryption().update_state_after_keys_query(&response).await;
+        Ok(true)
+    }
+
     /// Make a mailbox for a room (`None`: one we are making), its read key
     /// derived from the key our leaf signs with there.
     async fn make_mailbox(&self, room_id: Option<&RoomId>, until: Option<u64>) -> Result<Address> {
@@ -565,6 +964,7 @@ impl Photon {
             after: Some(0),
             renew: renew_at(&seed),
             until,
+            wake_at: 0,
             superseded: None,
         };
         self.with_held(|held| (held.boxes.insert(mailbox_id.clone(), read), true)).await?;
@@ -643,8 +1043,14 @@ impl Photon {
             debug!(mailbox = %address.id, "axion: reading a mailbox another device of ours made");
             // We do not know how long its lease has left: renew within a day.
             let renew = now_s() + spread(&seed) % DAY_S;
-            let read =
-                Read { seed: seed.to_vec(), after: None, renew, until: None, superseded: None };
+            let read = Read {
+                seed: seed.to_vec(),
+                after: None,
+                renew,
+                until: None,
+                wake_at: 0,
+                superseded: None,
+            };
             self.with_held(|held| (held.boxes.insert(address.id.clone(), read), true)).await?;
         }
         Ok(())
@@ -778,7 +1184,18 @@ impl Photon {
         content: &Raw<Value>,
         wake: bool,
     ) -> Result<BTreeSet<Recipient>> {
+        let only = self.axion_only(room_id).await;
         match self.deliver_inner(room_id, &recipients, event_type, content, wake).await {
+            // A room reached by mailbox only: who has none is not sent
+            // to (the room's repair is how they catch up, if they come to
+            // have one), and a write that fails is not sent another way.
+            Ok(left) if only => {
+                if !left.is_empty() {
+                    warn!(%room_id, ?left, "axion: not sent to those with no mailbox");
+                }
+                Ok(BTreeSet::new())
+            }
+            Err(error) if only => Err(error),
             Ok(left) => Ok(left),
             Err(error) => {
                 warn!(%room_id, ?error, "axion: could not write to mailboxes; sending to devices");
@@ -848,6 +1265,9 @@ impl Photon {
         self.take_up_mailboxes().await;
         if let Err(error) = self.retire_mailboxes().await {
             debug!(?error, "axion: could not retire mailboxes");
+        }
+        if let Err(error) = self.register_wakes().await {
+            debug!(?error, "axion: could not say whom to wake");
         }
         let reading: Vec<(String, Read)> = self
             .with_held(|held| {
@@ -1189,6 +1609,12 @@ impl Photon {
         self.unlinkable().await
     }
 
+    /// Test access: behave as on a homeserver with no mailboxes.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_no_mailboxes_for_testing(&self) {
+        *self.mailboxes().supported.lock().unwrap() = Some(false);
+    }
+
     /// Test access: fetch only when asked
     /// ([`Self::fetch_mailboxes_for_testing`]).
     #[cfg(any(test, feature = "testing"))]
@@ -1308,6 +1734,149 @@ pub mod api {
         };
     }
 
+    /// `POST …/org.matrix.experimental.axion.v1/media`: the body is the file.
+    pub mod put_media {
+        use ruma::{
+            api::{
+                BytesBody, IncomingResponse, Metadata, OutgoingRequest,
+                auth_scheme::NoAuthentication,
+                error::{DeserializationError, IntoHttpError},
+                path_builder::PathBuilder,
+            },
+            exports::http::{self, header::AUTHORIZATION},
+            metadata,
+        };
+
+        use crate::RumaApiError;
+
+        metadata! {
+            @for Request,
+            method: POST,
+            rate_limited: false,
+            authentication: NoAuthentication,
+            history: {
+                unstable => "/_matrix/client/unstable/org.matrix.experimental.axion.v1/media",
+            },
+        }
+
+        /// The request.
+        #[derive(Clone, Debug)]
+        pub struct Request {
+            /// `Axion <base64 of a JSON object>`: who may.
+            pub authorization: String,
+            /// The file.
+            pub file: Vec<u8>,
+        }
+
+        impl OutgoingRequest for Request {
+            type Body = BytesBody;
+            type EndpointError = RumaApiError;
+            type IncomingResponse = Response;
+
+            fn try_into_http_request_inner(
+                self,
+                base_url: &str,
+                path_builder_input: <Self::PathBuilder as PathBuilder>::Input<'_>,
+            ) -> Result<http::Request<Self::Body>, IntoHttpError> {
+                let url = Self::make_endpoint_url(path_builder_input, base_url, &[], "")?;
+                Ok(http::Request::builder()
+                    .method(Self::METHOD)
+                    .uri(url)
+                    .header(AUTHORIZATION, self.authorization)
+                    .body(BytesBody(self.file))?)
+            }
+        }
+
+        /// The response: what the server answers.
+        #[derive(Clone, Debug)]
+        pub struct Response(pub serde_json::Value);
+
+        impl IncomingResponse for Response {
+            type EndpointError = RumaApiError;
+
+            fn try_from_http_response_inner(
+                response: http::Response<&[u8]>,
+            ) -> Result<Self, DeserializationError> {
+                Ok(Self(serde_json::from_slice(response.body())?))
+            }
+        }
+    }
+
+    /// `GET …/org.matrix.experimental.axion.v1/media/{server}/{media_id}`.
+    pub mod get_media {
+        use ruma::{
+            api::{
+                EmptyBody, IncomingResponse, Metadata, OutgoingRequest,
+                auth_scheme::NoAuthentication,
+                error::{DeserializationError, IntoHttpError},
+                path_builder::PathBuilder,
+            },
+            exports::http::{self, header::AUTHORIZATION},
+            metadata,
+        };
+
+        use crate::RumaApiError;
+
+        metadata! {
+            @for Request,
+            method: GET,
+            rate_limited: false,
+            authentication: NoAuthentication,
+            history: {
+                unstable => "/_matrix/client/unstable/org.matrix.experimental.axion.v1/media/{server}/{media_id}",
+            },
+        }
+
+        /// The request.
+        #[derive(Clone, Debug)]
+        pub struct Request {
+            /// `Axion <base64 of a JSON object>`: who may.
+            pub authorization: String,
+            /// The file's server.
+            pub server: String,
+            /// The file's id there.
+            pub media_id: String,
+        }
+
+        impl OutgoingRequest for Request {
+            type Body = EmptyBody;
+            type EndpointError = RumaApiError;
+            type IncomingResponse = Response;
+
+            fn try_into_http_request_inner(
+                self,
+                base_url: &str,
+                path_builder_input: <Self::PathBuilder as PathBuilder>::Input<'_>,
+            ) -> Result<http::Request<Self::Body>, IntoHttpError> {
+                let url = Self::make_endpoint_url(
+                    path_builder_input,
+                    base_url,
+                    &[&self.server, &self.media_id],
+                    "",
+                )?;
+                Ok(http::Request::builder()
+                    .method(Self::METHOD)
+                    .uri(url)
+                    .header(AUTHORIZATION, self.authorization)
+                    .body(EmptyBody)?)
+            }
+        }
+
+        /// The response: the file.
+        #[derive(Clone, Debug)]
+        pub struct Response(pub Vec<u8>);
+
+        impl IncomingResponse for Response {
+            type EndpointError = RumaApiError;
+
+            fn try_from_http_response_inner(
+                response: http::Response<&[u8]>,
+            ) -> Result<Self, DeserializationError> {
+                Ok(Self(response.body().to_vec()))
+            }
+        }
+    }
+
     endpoint!(authed, AccessToken);
     endpoint!(anon, NoAuthentication);
 }
@@ -1315,6 +1884,46 @@ pub mod api {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `sygnal/axion.py` sealed (`SUITE.encrypt`, to the key whose
+    /// private half is the bytes 0 to 31) opens here, and what we seal
+    /// opens as it would there: one HPKE.
+    #[test]
+    fn test_a_handle_is_what_the_gateway_opens() {
+        use openmls_traits::{
+            crypto::OpenMlsCrypto as _,
+            types::{HpkeAeadType, HpkeCiphertext, HpkeConfig, HpkeKdfType, HpkeKemType},
+        };
+        let crypto = crate::photon::fermion::new_crypto();
+        let config = || {
+            HpkeConfig(HpkeKemType::DhKem25519, HpkeKdfType::HkdfSha256, HpkeAeadType::AesGcm128)
+        };
+        let private: Vec<u8> = (0..32).collect();
+        let open = |handle: &str| {
+            let bytes =
+                Base64::<ruma::serde::base64::Standard>::parse(handle).unwrap().into_inner();
+            let sealed = HpkeCiphertext {
+                kem_output: bytes[..32].to_vec().into(),
+                ciphertext: bytes[32..].to_vec().into(),
+            };
+            let plain = crypto.hpke_open(config(), &sealed, &private, PUSH_INFO, &[]).unwrap();
+            serde_json::from_slice::<Value>(&plain).unwrap()
+        };
+        let theirs = "P4EsB5vXlSM2snCtp+HqMc1R3vUn1QZl4oryY3Sypivfp7JyCsmOmXlk7AU7g0LdgZ5rznYQzNxZn+Rb8HtLUwHjbHghCbSk3FO8sOS4clqLHgEDFS4=";
+        assert_eq!(open(theirs), json!({ "app_id": "a", "pushkey": "p", "until": 1 }));
+        let pusher = Pusher {
+            gateway: "https://push.example.org/_matrix/push/v1/notify".to_owned(),
+            gateway_key: "j0DFrbaPJWJK5bIU6nZ6bslNgp09e14a0bpvPiE4KF8=".to_owned(),
+            app_id: "app".to_owned(),
+            pushkey: "key".to_owned(),
+            data: None,
+        };
+        let (one, two) =
+            (seal_handle(&crypto, &pusher, 7).unwrap(), seal_handle(&crypto, &pusher, 7).unwrap());
+        assert_ne!(one, two);
+        assert_eq!(open(&one)["pushkey"], "key");
+        assert_eq!(open(&two)["until"], 7);
+    }
 
     #[test]
     fn test_a_blinded_token_hides_what_is_signed_and_unblinds_to_its_signature() {

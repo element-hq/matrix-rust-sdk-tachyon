@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use ruma::{
-    RoomId,
+    OwnedUserId, RoomId, UserId,
     events::{AnyGlobalAccountDataEventContent, GlobalAccountDataEventType},
     serde::Raw,
 };
@@ -17,7 +17,41 @@ use crate::photon::{Photon, Result, transport::Recipient};
 /// The member event content field naming the member's mailbox.
 pub(crate) const MAILBOX: &str = "io.element.axion.mailbox";
 
+/// The create event's mark for a room only ever reached by mailbox.
+pub(crate) const ONLY: &str = "io.element.axion.only";
+
+/// The error for what a room reached by mailbox only refuses to do,
+/// because it would name a user to a server.
+pub(crate) fn not_by_name(why: &str) -> crate::photon::Error {
+    super::fermion::mls_err(format!("this room is reached by mailbox only: {why}")).into()
+}
+
+/// Whether `sender` stands for no sender: never, without axion.
+pub(crate) fn is_nobody(_sender: &UserId) -> bool {
+    false
+}
+
+/// Where a wake-up for this device goes (axion: unused without it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pusher {
+    /// The gateway's `…/_matrix/push/v1/notify`.
+    pub gateway: String,
+    /// The gateway's X25519 key (base64).
+    pub gateway_key: String,
+    /// The app the gateway pushes to.
+    pub app_id: String,
+    /// This device's token with the push provider.
+    pub pushkey: String,
+    /// What else the gateway is to be given for this device.
+    pub data: Option<Value>,
+}
+
 impl Photon {
+    /// Axion's wake-ups: nothing without it.
+    pub async fn set_pusher(&self, _pusher: Option<Pusher>) -> Result<()> {
+        Ok(())
+    }
+
     /// There are no mailboxes to fetch.
     pub(crate) fn start_mailbox_loop(&self) {}
 
@@ -29,6 +63,28 @@ impl Photon {
 
     // The stubs below each report that nothing was done without naming our
     // account; the caller then does it as the account.
+
+    pub(crate) async fn query_keys_as_nobody(&self, _users: &[OwnedUserId]) -> Result<bool> {
+        Ok(false)
+    }
+
+    pub(crate) async fn note_files(&self, _room_id: &RoomId, _pdus: &[crate::photon::event::Pdu]) {}
+
+    pub(crate) async fn put_file(&self, _bytes: &[u8]) -> Option<ruma::OwnedMxcUri> {
+        None
+    }
+
+    pub(crate) async fn get_file(&self, _uri: &ruma::MxcUri) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    pub(crate) async fn keys_held(&self, _user: &UserId) -> bool {
+        false
+    }
+
+    pub(crate) async fn ask_as_nobody(&self, _what: &str, _body: Value) -> Option<Value> {
+        None
+    }
 
     pub(crate) async fn reception_mailbox(&self, _lifetime_s: u64) -> Option<Value> {
         None

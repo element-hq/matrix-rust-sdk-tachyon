@@ -295,6 +295,101 @@ fn by_name(queue: &Queue, user: &matrix_sdk::Client) -> usize {
         .count()
 }
 
+/// Room traffic is written to the members' mailboxes and never addressed to
+/// a user. Invites are delivered without a sender, key queries and claims
+/// are made without an access token and for one user at a time, and only
+/// the request for tokens identifies the client.
+#[async_test]
+async fn test_members_with_mailboxes_are_written_to_there() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+
+    // Alice makes a mailbox with the room and names it in her member event.
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    let hers = alice.photon().mailbox_for_testing(&room_id).await.unwrap();
+    // Bob names no mailbox until he accepts. His invite and Welcome have to
+    // go to his devices, since they are addressed to him as a user, but
+    // they arrive without a sender, and no account queried his keys or
+    // claimed his KeyPackage.
+    let before = server.server().received_requests().await.unwrap().len();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    {
+        let sent = queue.lock().unwrap();
+        let senders: BTreeSet<String> = sent
+            .values()
+            .flat_map(|devices| devices.values())
+            .flatten()
+            .map(|event| event.get_field::<String>("sender").unwrap().unwrap())
+            .collect();
+        assert_eq!(senders, ["@_axion:example.org".to_owned()].into());
+    }
+    let asked: Vec<String> = server.server().received_requests().await.unwrap()[before..]
+        .iter()
+        .map(|request| request.url.path().rsplit('/').take(2).collect::<Vec<_>>().join("/"))
+        .collect();
+    for what in ["query/org.matrix.experimental.axion.v1", "claim/org.matrix.experimental.axion.v1"]
+    {
+        assert!(asked.iter().any(|a| a == what), "{asked:?}");
+    }
+    assert!(!asked.iter().any(|a| a == "query/keys" || a == "claim/keys"), "{asked:?}");
+    relay(&server, &queue, &bob).await;
+    // What the room sends before he accepts goes to the mailbox that his
+    // KeyPackage was published with, which the invite event names.
+    say(&alice, &room_id, "before he answered").await;
+    assert_eq!(in_the_clear(&queue), 0);
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let his = bob.photon().mailbox_for_testing(&room_id).await.unwrap();
+    assert_ne!(hers.id, his.id);
+    assert_eq!(alice.photon().mailbox_for_testing(&room_id).await, Some(hers.clone()));
+    assert_eq!(group(&bob, &room_id).await, group(&alice, &room_id).await);
+
+    // From here on none of the room's traffic is addressed to a user.
+    let before = rig.lock().unwrap().boxes[&his.id].len();
+    say(&alice, &room_id, "by mailbox").await;
+    say(&bob, &room_id, "and back").await;
+    assert_eq!(in_the_clear(&queue), 0);
+    assert!(rig.lock().unwrap().boxes[&his.id].len() > before);
+    settle(&server, &queue, &[&alice, &bob]).await;
+    for client in [&alice, &bob] {
+        let mut seen = bodies(client, &room_id).await;
+        seen.sort();
+        assert_eq!(seen, ["and back", "before he answered", "by mailbox"]);
+        assert_eq!(client.photon().refusals_for_testing(), 0);
+    }
+
+    // Only the requests for tokens carried an access token.
+    let rig = rig.lock().unwrap();
+    assert!(rig.issued > 0);
+    assert!(rig.asked.iter().any(|what| what == "mailboxes_send"));
+    assert!(rig.asked.iter().any(|what| what == "mailboxes_fetch"));
+    assert!(rig.named.iter().all(|what| what == "tokens"), "{:?}", rig.named);
+    drop(rig);
+
+    // Each key query asked about one user only, so no query shows the
+    // server which users are in a room together.
+    let queries: Vec<Vec<String>> = server
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path().ends_with("axion.v1/query"))
+        .map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            body["device_keys"].as_object().unwrap().keys().cloned().collect()
+        })
+        .collect();
+    assert!(!queries.is_empty());
+    assert!(queries.iter().all(|users| users.len() == 1), "{queries:?}");
+}
+
 /// An invited user, whose leaf is in the tree from the invite on, receives
 /// what the room does before they accept (here another user is invited and
 /// kicked), through the mailbox their KeyPackage named. They are therefore
@@ -567,4 +662,215 @@ async fn test_a_mailbox_a_server_put_on_a_key_package_is_not_taken() {
     server.serve_key_packages_with("io.element.axion.mailbox", theirs);
     let invited = alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await;
     assert!(invited.is_err(), "invited by a package whose mailbox its leaf did not sign");
+}
+
+/// A payload too large to send inline (a Welcome or a commit) is uploaded
+/// and downloaded anonymously through axion's media endpoints. No request
+/// reaches the ordinary media repository, and none carries an access
+/// token.
+#[async_test]
+async fn test_a_big_payload_is_a_file_nobody_uploaded() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+    alice.photon().set_inline_limit_for_testing(64);
+    let room_id = alice.photon().create_room(Some("big")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    assert_eq!(group(&bob, &room_id).await, group(&alice, &room_id).await);
+    assert_eq!(bob.photon().refusals_for_testing(), 0);
+    {
+        let rig = rig.lock().unwrap();
+        assert!(!rig.files.is_empty());
+        assert!(rig.asked.iter().any(|what| what == "media_get"));
+        assert!(rig.named.iter().all(|what| what == "tokens"), "{:?}", rig.named);
+    }
+    let media: Vec<String> = server
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.url.path().to_owned())
+        .filter(|path| path.contains("/media/") && !path.contains("axion.v1"))
+        .collect();
+    assert!(media.is_empty(), "{media:?}");
+}
+
+/// A room created as reachable by mailbox only works like any other when
+/// every member has a mailbox. A user who has none cannot be invited at
+/// all, rather than being addressed as a user, and a client without
+/// mailboxes cannot create such a room.
+#[async_test]
+async fn test_a_room_reached_by_mailbox_only_refuses_what_would_name_a_user() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let _rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    set_up(&carl).await;
+    carl.photon().set_shared_leaf_for_testing();
+    // Carl's homeserver has no mailboxes: his KeyPackages name none.
+    carl.photon().set_no_mailboxes_for_testing();
+    carl.photon().make_succession_key().await.unwrap();
+    carl.photon().top_up_key_packages().await.unwrap();
+    for client in [&alice, &bob, &carl] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+
+    let room_id = alice.photon().create_axion_only_room(Some("only")).await.unwrap();
+    let room = alice.get_room(&room_id).unwrap();
+    room.invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    say(&alice, &room_id, "by mailbox").await;
+    say(&bob, &room_id, "and back").await;
+    assert_eq!(in_the_clear(&queue), 0);
+    settle(&server, &queue, &[&alice, &bob]).await;
+    for client in [&alice, &bob] {
+        let mut seen = bodies(client, &room_id).await;
+        seen.sort();
+        assert_eq!(seen, ["and back", "by mailbox"]);
+    }
+
+    // Carl could only be reached by addressing him as a user, so no
+    // invite is sent.
+    let before = queue.lock().unwrap().get(carl.user_id().unwrap()).map_or(0, |d| d.len());
+    let refused = room.invite_user_by_id(carl.user_id().unwrap()).await;
+    assert!(refused.is_err());
+    assert_eq!(queue.lock().unwrap().get(carl.user_id().unwrap()).map_or(0, |d| d.len()), before);
+    // In a room without that restriction he can be invited.
+    let open = alice.photon().create_room(Some("open")).await.unwrap();
+    alice.get_room(&open).unwrap().invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+
+    // And a client with no mailbox does not make such a room.
+    assert!(carl.photon().create_axion_only_room(Some("no")).await.is_err());
+}
+
+/// An attachment is uploaded anonymously, and downloaded by naming the
+/// downloader's mailbox in the room it was sent to as authorisation. The
+/// media repository receives no request that carries an access token.
+#[async_test]
+async fn test_an_attachment_is_fetched_by_the_rooms_mailbox() {
+    use matrix_sdk::{
+        media::{MediaFormat, MediaRequestParameters},
+        ruma::events::room::{
+            MediaSource,
+            message::{FileMessageEventContent, MessageType, RoomMessageEventContent},
+        },
+    };
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+    let room_id = alice.photon().create_axion_only_room(Some("files")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+
+    let picture = b"not really a picture".to_vec();
+    let file = alice.upload_encrypted_file(&mut picture.as_slice()).await.unwrap();
+    let content = RoomMessageEventContent::new(MessageType::File(
+        FileMessageEventContent::encrypted("picture".to_owned(), file.clone()),
+    ));
+    alice.get_room(&room_id).unwrap().send(content).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+
+    let request = MediaRequestParameters {
+        source: MediaSource::Encrypted(Box::new(file)),
+        format: MediaFormat::File,
+    };
+    let fetched = bob.media().get_media_content(&request, false).await.unwrap();
+    assert_eq!(fetched, picture);
+    let his = bob.photon().mailbox_for_testing(&room_id).await.unwrap();
+    {
+        let rig = rig.lock().unwrap();
+        assert_eq!(rig.vouched, [his.id]);
+        assert!(rig.named.iter().all(|what| what == "tokens"), "{:?}", rig.named);
+    }
+    let media: Vec<String> = server
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.url.path().to_owned())
+        .filter(|path| {
+            path.contains("/media/") && !path.contains("axion.v1") && !path.ends_with("/config")
+        })
+        .collect();
+    assert!(media.is_empty(), "{media:?}");
+}
+
+/// A device that wants push notifications registers an opaque handle for
+/// each of its mailboxes, which does not reveal its push token. Sending a
+/// room event asks the server to wake the mailboxes it is written to;
+/// other traffic, such as a commit, does not.
+#[async_test]
+async fn test_an_event_wakes_the_mailboxes_it_is_written_to() {
+    use matrix_sdk::photon::axion::Pusher;
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+    let room_id = alice.photon().create_axion_only_room(Some("push")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let his = bob.photon().mailbox_for_testing(&room_id).await.unwrap().id;
+    let hers = alice.photon().mailbox_for_testing(&room_id).await.unwrap().id;
+
+    let pusher = Pusher {
+        gateway: "https://push.example.org/_matrix/push/v1/notify".to_owned(),
+        gateway_key: "j0DFrbaPJWJK5bIU6nZ6bslNgp09e14a0bpvPiE4KF8=".to_owned(),
+        app_id: "io.element.test".to_owned(),
+        pushkey: "bobs-push-token".to_owned(),
+        data: None,
+    };
+    bob.photon().set_pusher(Some(pusher.clone())).await.unwrap();
+    let handles = |id: &str| -> Vec<String> {
+        let rig = rig.lock().unwrap();
+        rig.wakes.iter().filter(|((mailbox, _), _)| mailbox == id).map(|(_, h)| h.clone()).collect()
+    };
+    // Every mailbox bob reads has a handle, including those his
+    // KeyPackages were published with. No two handles are alike, and none
+    // contains his push token.
+    let all: Vec<String> = rig.lock().unwrap().wakes.values().cloned().collect();
+    assert_eq!(handles(&his).len(), 1);
+    assert!(all.len() > 1);
+    assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), all.len());
+    assert!(all.iter().all(|handle| !handle.contains("bobs-push-token")));
+    assert!(handles(&hers).is_empty());
+    // Setting the same pusher again sends nothing.
+    let asked = rig.lock().unwrap().asked.len();
+    bob.photon().set_pusher(Some(pusher)).await.unwrap();
+    assert_eq!(rig.lock().unwrap().asked.len(), asked);
+
+    // A commit does not wake a mailbox; a room event does.
+    settle(&server, &queue, &[&alice, &bob]).await;
+    rig.lock().unwrap().woken.clear();
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    assert!(!rig.lock().unwrap().woken.contains(&his), "{:?}", rig.lock().unwrap().woken);
+    say(&alice, &room_id, "wake up").await;
+    assert!(rig.lock().unwrap().woken.contains(&his));
+
+    // Removing the pusher removes every handle.
+    bob.photon().set_pusher(None).await.unwrap();
+    assert!(rig.lock().unwrap().wakes.is_empty());
 }

@@ -62,7 +62,16 @@ impl Photon {
         name: Option<&str>,
         vanilla_mls: bool,
     ) -> Result<OwnedRoomId> {
-        self.create_room_as(name, vanilla_mls, false).await
+        self.create_room_as(name, vanilla_mls, false, false).await
+    }
+
+    /// [`Self::create_room`], for a room that is only ever reached by
+    /// mailbox (`docs/axion/DESIGN.md` §3): nothing of it is addressed to
+    /// a user id or requested as an account. An operation that could only
+    /// be done that way (inviting a user whose server has no mailboxes)
+    /// fails instead.
+    pub async fn create_axion_only_room(&self, name: Option<&str>) -> Result<OwnedRoomId> {
+        self.create_room_as(name, false, false, true).await
     }
 
     /// [`Self::create_room_with`]. `devices` makes our device group (hadron
@@ -73,6 +82,7 @@ impl Photon {
         name: Option<&str>,
         vanilla_mls: bool,
         devices: bool,
+        axion_only: bool,
     ) -> Result<OwnedRoomId> {
         #[cfg(not(feature = "experimental-fermion"))]
         let _ = vanilla_mls;
@@ -101,6 +111,16 @@ impl Photon {
         if !devices {
             self.with_inbox(None, &mut my_member).await?;
         }
+        #[cfg(feature = "experimental-fermion")]
+        if axion_only && my_member.get(super::axion::MAILBOX).is_none() {
+            return Err(super::axion::not_by_name("we have no mailbox to be reached at"));
+        }
+        // Mailboxes need the MLS layers: without them there is none to be
+        // reached at.
+        #[cfg(not(feature = "experimental-fermion"))]
+        if axion_only {
+            return Err(super::Error::NotAuthorized("we have no mailbox to be reached at".into()));
+        }
         let mut create = RoomCreateEventContent::new_v11();
         create.room_version = ROOM_VERSION;
         #[cfg(feature = "experimental-fermion")]
@@ -109,7 +129,12 @@ impl Photon {
         }
         // No member event precedes the create event, so it carries its
         // sender's signing-key delegation itself.
-        let create = serde_json::to_value(&create)?;
+        #[cfg_attr(not(feature = "experimental-fermion"), allow(unused_mut))]
+        let mut create = serde_json::to_value(&create)?;
+        #[cfg(feature = "experimental-fermion")]
+        if axion_only {
+            create[super::axion::ONLY] = true.into();
+        }
         let mut create = serde_json::value::to_raw_value(&create)?;
         if let Some(signer) = signer {
             create = signer.delegate(&create)?;
@@ -196,11 +221,18 @@ impl Photon {
         #[cfg(feature = "experimental-fermion")]
         let package = match self.shared_in(room_id).await {
             true => {
-                let (package, mailbox) = self.invited_package(&member, user_id).await?;
+                let only = self.axion_only(room_id).await;
+                let (package, mailbox) = self.invited_package(&member, user_id, only).await?;
                 // The mailbox the room writes to them at until their own
                 // member event names one (`docs/axion/DESIGN.md` §6).
-                if let Some(mailbox) = mailbox {
-                    content[super::axion::MAILBOX] = mailbox;
+                match mailbox {
+                    Some(mailbox) => content[super::axion::MAILBOX] = mailbox,
+                    None if only => {
+                        return Err(super::axion::not_by_name(
+                            "the invitee's KeyPackage names no mailbox",
+                        ));
+                    }
+                    None => {}
                 }
                 Some(package)
             }

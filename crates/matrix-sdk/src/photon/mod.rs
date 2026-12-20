@@ -708,9 +708,33 @@ impl Photon {
         self.state().eligible.lock().await.remove(user);
     }
 
+    /// Whether the room is only to be reached by mailbox. The flag is in
+    /// the create event, so every member sees the same value and it can
+    /// never change.
+    #[cfg(feature = "experimental-fermion")]
+    pub(crate) async fn axion_only(&self, room_id: &RoomId) -> bool {
+        self.with_dag(room_id, |dag| {
+            let create = dag.create_id().to_owned();
+            Ok(dag.get(&create)?.is_some_and(|pdu| {
+                serde_json::from_str::<serde_json::Value>(pdu.content.get())
+                    .is_ok_and(|content| content[axion::ONLY] == true)
+            }))
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
+
     /// Fetch `users`' keys from their homeservers, and if `track` also
-    /// subscribe to changes to them.
+    /// subscribe to changes to them. With axion the query is made
+    /// anonymously where our homeserver allows it (`docs/axion/DESIGN.md`
+    /// §6).
     pub(crate) async fn query_keys(&self, users: &[OwnedUserId], track: bool) -> Result<()> {
+        #[cfg(feature = "experimental-fermion")]
+        if self.query_keys_as_nobody(users).await? {
+            return Ok(());
+        }
         let encryption = self.client.encryption();
         if track {
             return Ok(encryption.track_and_query_users(users).await?);
@@ -729,10 +753,25 @@ impl Photon {
         // their own devices that every message of theirs carries
         // (`check_devices`). Inbound traffic from a device we don't know
         // triggers its own query (`signed_after_query`).
-        let fresh: Vec<OwnedUserId> = {
+        #[cfg_attr(not(feature = "experimental-fermion"), allow(unused_mut))]
+        let mut fresh: Vec<OwnedUserId> = {
             let queried = self.state().queried.lock().await;
             users.iter().filter(|u| !queried.contains(*u)).cloned().collect()
         };
+        // Axion: each query costs a token and tells the server that
+        // somebody asked about this user, so a user whose keys we already
+        // hold is not queried again.
+        #[cfg(feature = "experimental-fermion")]
+        {
+            let mut held = Vec::new();
+            for user in &fresh {
+                if self.keys_held(user).await {
+                    held.push(user.clone());
+                }
+            }
+            fresh.retain(|user| !held.contains(user));
+            self.state().queried.lock().await.extend(held);
+        }
         if !fresh.is_empty() {
             self.query_keys(&fresh, true).await?;
             self.state().queried.lock().await.extend(fresh);
@@ -1489,6 +1528,8 @@ impl Photon {
     /// re-sent tail lands in order. The state delta is unaffected either
     /// way: resolution, not timeline order, decides what the room shows.
     pub(crate) async fn show(&self, room_id: &RoomId, pdus: &[Pdu]) -> Result<()> {
+        #[cfg(feature = "experimental-fermion")]
+        self.note_files(room_id, pdus).await;
         if pdus.is_empty()
             || !self.client.get_room(room_id).is_some_and(|r| r.state() == RoomState::Joined)
         {

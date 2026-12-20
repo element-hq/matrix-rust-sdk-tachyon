@@ -1152,7 +1152,13 @@ impl super::Photon {
         if is_member_key(user) {
             return Ok(user.to_owned());
         }
-        self.query_keys(&[user.to_owned()], false).await?;
+        #[cfg(feature = "experimental-fermion")]
+        let held = self.keys_held(user).await;
+        #[cfg(not(feature = "experimental-fermion"))]
+        let held = false;
+        if !held {
+            self.query_keys(&[user.to_owned()], false).await?;
+        }
         Ok(match self.master_key(user).await? {
             Some(key) => member_id_for_key(&key.to_base64()),
             None => user.to_owned(),
