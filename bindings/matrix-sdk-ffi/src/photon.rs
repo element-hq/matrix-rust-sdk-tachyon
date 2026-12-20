@@ -60,6 +60,23 @@ impl Client {
         Ok(())
     }
 
+    /// Hadron: take up the rooms the user's account data holds that this
+    /// device does not (their state, and a place in their MLS groups by an
+    /// external commit), returning how many. Needs the user's cross-signing
+    /// keys, so call it after recovery or verification; nobody else has to
+    /// be online. The first [`Self::photon_resync`] with the keys does it
+    /// too. A no-op without hadron.
+    pub async fn photon_restore_rooms(&self) -> Result<u32, ClientError> {
+        #[cfg(feature = "experimental-hadron")]
+        {
+            let count =
+                self.inner.photon().restore_rooms().await.map_err(matrix_sdk::Error::from)?;
+            Ok(count as u32)
+        }
+        #[cfg(not(feature = "experimental-hadron"))]
+        Ok(0)
+    }
+
     /// Debugging: a photon room's whole DAG and resolved current state, as
     /// JSON, for replaying offline.
     pub async fn photon_export_room(&self, room_id: String) -> Result<String, ClientError> {

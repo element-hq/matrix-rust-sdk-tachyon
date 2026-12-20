@@ -50,6 +50,7 @@ impl Photon {
         #[cfg(feature = "experimental-fermion")]
         {
             self.top_up_key_packages().await?;
+            self.restore_rooms_once().await;
             self.reconcile_all_later();
         }
         for room in self.client.joined_rooms().into_iter().filter(|r| r.is_photon()) {
@@ -75,6 +76,10 @@ impl Photon {
                 },
             };
             self.send_sync_to_users(&users, &content).await?;
+        }
+        #[cfg(feature = "experimental-fermion")]
+        if let Err(error) = self.save_snapshots().await {
+            warn!(?error, "hadron: could not save the rooms to account data");
         }
         Ok(())
     }

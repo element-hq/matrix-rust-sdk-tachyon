@@ -125,6 +125,8 @@ impl Photon {
         self.insert_dag(dag).await?;
         self.inject(&room_id, &all.iter().collect::<Vec<_>>()).await?;
         info!(%room_id, "photon: created room");
+        #[cfg(feature = "experimental-fermion")]
+        self.save_snapshots_later();
         Ok(room_id)
     }
 
@@ -167,6 +169,13 @@ impl Photon {
     /// room, tell everyone.
     #[instrument(skip(self))]
     pub async fn join(&self, room_id: &RoomId) -> Result<()> {
+        self.join_inner(room_id).await?;
+        #[cfg(feature = "experimental-fermion")]
+        self.save_snapshots_later();
+        Ok(())
+    }
+
+    async fn join_inner(&self, room_id: &RoomId) -> Result<()> {
         let me = self.my_member_in(room_id).await?;
         // Wait for any Welcome being processed: whether it put us in the
         // group decides how we join.

@@ -37,22 +37,29 @@
 //!
 //! Enabled by the `experimental-hadron` feature.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use openmls::{
     group::dmls::dmls_group::DmlsGroup,
     prelude::{tls_codec::Deserialize as _, *},
 };
-use openmls_traits::dmls_traits::{DmlsEpoch, DmlsStorageProvider as _};
+use openmls_traits::{
+    dmls_traits::{DmlsEpoch, DmlsStorageProvider as _},
+    types::AeadType,
+};
 use ruma::{
     OwnedDeviceId, OwnedEventId, OwnedRoomId, RoomId, UserId,
-    events::room::member::MembershipState, serde::Base64, time::Instant,
+    events::{GlobalAccountDataEventType, room::member::MembershipState},
+    serde::{Base64, Raw},
+    time::Instant,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use super::{
     arbiter::{COMMIT_TYPE, CommitContent},
+    blob::{deflate, inflate},
     commit_name, group_id, join_config, mls_err,
 };
 use crate::{
@@ -65,6 +72,21 @@ use crate::{
         transport::{EpochHead, GroupTicket, PhotonSyncContent, SyncBody},
     },
 };
+
+/// The account data event listing the user's rooms, sealed.
+const ROOMS_TYPE: &str = "org.matrix.experimental.hadron.rooms";
+/// The prefix of the account data event type of a room's snapshot (its
+/// state DAG and ticket, sealed). An HMAC of the room id under the
+/// snapshot key follows ([`room_type`]), so the server holding it cannot
+/// list our rooms.
+const ROOM_TYPE_PREFIX: &str = "org.matrix.experimental.hadron.room.";
+/// The label the snapshot key is derived with.
+const KEY_LABEL: &[u8] = b"org.matrix.experimental.hadron.snapshot";
+/// The snapshot key is 32 bytes: the first 16 seal (AES-128-GCM), the
+/// rest key the HMAC that names each room's account data
+/// ([`room_type`]), so no key does both.
+const SEAL_KEY_LEN: usize = 16;
+
 /// Per-client hadron state.
 #[derive(Default)]
 pub(crate) struct State {
@@ -75,12 +97,90 @@ pub(crate) struct State {
     /// Since when each room's group has looked out of our reach
     /// (`Photon::stranded`).
     stranded: Mutex<HashMap<OwnedRoomId, Instant>>,
+    /// What we last wrote to account data: for each room, its epoch and
+    /// state heads; and the room list.
+    saved:
+        Mutex<(HashMap<OwnedRoomId, (Vec<u8>, Vec<OwnedEventId>)>, Option<BTreeSet<OwnedRoomId>>)>,
+    /// The key those were written under. When it changes, everything is
+    /// written again.
+    saved_under: std::sync::Mutex<Vec<u8>>,
+    /// Whether this session has looked in account data for its rooms.
+    restored: std::sync::atomic::AtomicBool,
+    /// The snapshot key, if a test set one.
+    #[cfg(any(test, feature = "testing"))]
+    test_key: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+/// An account data event's content: deflated JSON under AES-128-GCM, the
+/// event type as associated data.
+#[derive(Serialize, Deserialize)]
+struct Sealed {
+    nonce: Base64,
+    ciphertext: Base64,
+}
+
+/// A room as account data keeps it: enough for a new device of the user
+/// to hold the room (its state DAG) and enter its group (the ticket),
+/// both as of the same moment.
+#[derive(Serialize, Deserialize)]
+struct RoomSnapshot {
+    room_id: OwnedRoomId,
+    events: Vec<PduWire>,
+    group: GroupTicket,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct RoomIndex {
+    rooms: BTreeSet<OwnedRoomId>,
+}
+
+/// The account data event type of `room_id`'s snapshot, under the snapshot
+/// key `key`.
+fn room_type(key: &[u8], room_id: &RoomId) -> String {
+    use hmac::{KeyInit as _, Mac as _};
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key[SEAL_KEY_LEN..])
+        .expect("HMAC takes any key length");
+    mac.update(ROOM_TYPE_PREFIX.as_bytes());
+    mac.update(room_id.as_bytes());
+    let name = Base64::<ruma::serde::base64::UrlSafe>::new(mac.finalize().into_bytes().to_vec());
+    format!("{ROOM_TYPE_PREFIX}{}", name.encode())
 }
 
 /// The state store key of the ticket kept for `room_id`
 /// ([`Photon::store_ticket`]).
 pub(super) fn ticket_key(room_id: &RoomId) -> Vec<u8> {
     format!("hadron/ticket/{room_id}").into_bytes()
+}
+
+/// Seal `plaintext` under the snapshot key `key` as a [`Sealed`].
+fn seal(key: &[u8], event_type: &str, plaintext: &[u8]) -> Result<Sealed> {
+    let crypto = openmls_rust_crypto::RustCrypto::default();
+    let nonce = crypto.random_vec(12).map_err(mls_err)?;
+    let deflated = deflate(plaintext).map_err(crate::Error::from)?;
+    let ciphertext = crypto
+        .aead_encrypt(
+            AeadType::Aes128Gcm,
+            &key[..SEAL_KEY_LEN],
+            &deflated,
+            &nonce,
+            event_type.as_bytes(),
+        )
+        .map_err(mls_err)?;
+    Ok(Sealed { nonce: Base64::new(nonce), ciphertext: Base64::new(ciphertext) })
+}
+
+/// Open what [`seal`] sealed.
+fn open(key: &[u8], event_type: &str, sealed: &Sealed) -> Result<Vec<u8>> {
+    let deflated = openmls_rust_crypto::RustCrypto::default()
+        .aead_decrypt(
+            AeadType::Aes128Gcm,
+            &key[..SEAL_KEY_LEN],
+            sealed.ciphertext.as_bytes(),
+            sealed.nonce.as_bytes(),
+            event_type.as_bytes(),
+        )
+        .map_err(mls_err)?;
+    Ok(inflate(&deflated).map_err(crate::Error::from)?)
 }
 
 impl Photon {
@@ -207,8 +307,10 @@ impl Photon {
         let (commit, number, epoch) =
             self.external_commit_with(room_id, ticket, &wanted, &me, &base).await?;
         let names = (ticket.name.clone(), commit_name(&commit));
-        self.external_commit_send(room_id, ticket, arbiter, device_id, commit, number, epoch, names)
-            .await
+        self.external_commit_send(
+            room_id, ticket, arbiter, device_id, commit, number, epoch, names,
+        )
+        .await
     }
 
     /// Build the external commit: its bytes, its epoch number and id.
@@ -517,6 +619,270 @@ impl Photon {
                 Ok(Ingested::Accepted)
             }
             _ => Ok(Ingested::Dropped("not in the room".into())),
+        }
+    }
+
+    /// The pointer key: derived from the self-signing key's seed, so every
+    /// device the user has recovered or verified holds it, it never
+    /// changes, and no server has it. `None` until this device has the
+    /// seed. Where each device has a leaf of its own it seals everything
+    /// saved; where a user's devices share a leaf, only our device group
+    /// ([`DEVICES_SNAPSHOT_TYPE`]).
+    // Shortcut: a signing key's seed is used as a KDF input
+    // (domain-separated by `KEY_LABEL`).
+    pub(crate) async fn pointer_key(&self) -> Result<Option<Vec<u8>>> {
+        use hmac::{KeyInit as _, Mac as _};
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(key) = self.state().fermion.hadron.test_key.lock().unwrap().clone() {
+            return Ok(Some(key));
+        }
+        let olm = self.client.olm_machine().await;
+        let Some(olm) = olm.as_ref() else { return Ok(None) };
+        let keys = olm.export_cross_signing_keys().await.map_err(mls_err)?;
+        let Some(seed) = keys.and_then(|keys| keys.self_signing_key.clone()) else {
+            return Ok(None);
+        };
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(seed.as_bytes())
+            .expect("HMAC takes any key length");
+        mac.update(KEY_LABEL);
+        Ok(Some(mac.finalize().into_bytes().to_vec()))
+    }
+
+    /// The snapshot key: the key we save our rooms under (the pointer
+    /// key).
+    pub(crate) async fn snapshot_key(&self) -> Result<Option<Vec<u8>>> {
+        self.pointer_key().await
+    }
+
+    /// Every key that may open what our devices saved.
+    async fn snapshot_keys(&self) -> Result<Vec<Vec<u8>>> {
+        Ok(self.snapshot_key().await?.into_iter().collect())
+    }
+
+    /// The list of our saved rooms and the key it opened under. `None`:
+    /// nothing is saved. `Some(None)`: it is, under a key we do not have.
+    async fn open_index(&self) -> Result<Option<Option<(Vec<u8>, RoomIndex)>>> {
+        let event_type = GlobalAccountDataEventType::from(ROOMS_TYPE);
+        let Some(raw) = self.client.account().fetch_account_data(event_type).await? else {
+            return Ok(None);
+        };
+        let sealed: Sealed = raw.deserialize_as_unchecked().map_err(crate::Error::from)?;
+        for key in self.snapshot_keys().await? {
+            if let Ok(plain) = open(&key, ROOMS_TYPE, &sealed) {
+                return Ok(Some(Some((key, serde_json::from_slice(&plain)?))));
+            }
+        }
+        Ok(Some(None))
+    }
+
+    /// Save our rooms now rather than at the next resync: we just joined
+    /// or made one, and a device of ours that logs in before then would
+    /// not find it (one that logs in with the recovery key and has no
+    /// device to ask would not be told of it later either).
+    pub(crate) fn save_snapshots_later(&self) {
+        if !cfg!(feature = "experimental-hadron") {
+            return;
+        }
+        let client = self.client.downgrade();
+        matrix_sdk_common::executor::spawn(async move {
+            let Some(client) = client.get() else { return };
+            if let Err(error) = client.photon().save_snapshots().await {
+                warn!(?error, "hadron: could not save our rooms");
+            }
+        });
+    }
+
+    /// Test access: seal snapshots under `key` (32 bytes), for clients
+    /// with no cross-signing keys to derive it from.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_snapshot_key_for_testing(&self, key: Vec<u8>) {
+        *self.state().fermion.hadron.test_key.lock().unwrap() = Some(key);
+    }
+
+    async fn put_sealed(&self, key: &[u8], event_type: &str, value: &impl Serialize) -> Result<()> {
+        let sealed = seal(key, event_type, &serde_json::to_vec(value)?)?;
+        let content = Raw::new(&sealed).map_err(crate::Error::from)?.cast_unchecked();
+        self.client
+            .account()
+            .set_account_data_raw(GlobalAccountDataEventType::from(event_type), content)
+            .await?;
+        Ok(())
+    }
+
+    async fn get_sealed<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &[u8],
+        event_type: &str,
+    ) -> Result<Option<T>> {
+        let event_type_id = GlobalAccountDataEventType::from(event_type);
+        let Some(raw) = self.client.account().fetch_account_data(event_type_id).await? else {
+            return Ok(None);
+        };
+        let sealed: Sealed = raw.deserialize_as_unchecked().map_err(crate::Error::from)?;
+        Ok(Some(serde_json::from_slice(&open(key, event_type, &sealed)?)?))
+    }
+
+    /// Write each joined hadron room whose epoch or state moved since we
+    /// last wrote it to the user's account data, sealed: its state DAG and
+    /// a ticket for the epoch we would commit on. A device of ours that
+    /// logs in later holds the room and enters its group from that alone
+    /// ([`Self::restore_rooms`]). Called on every [`Self::resync`].
+    // Shortcut: the whole state DAG and ratchet tree per write, last writer
+    // wins among our devices; split the two and send deltas if rooms grow.
+    pub async fn save_snapshots(&self) -> Result<()> {
+        if !cfg!(feature = "experimental-hadron") {
+            return Ok(());
+        }
+        let Some(key) = self.snapshot_key().await? else { return Ok(()) };
+        let listed = match self.open_index().await? {
+            None => RoomIndex::default(),
+            Some(Some((_, listed))) => listed,
+            // Saved under a key we do not hold (we are a new device, or
+            // behind our other devices): do not write over it.
+            Some(None) => return Ok(()),
+        };
+        let changed = {
+            let mut under = self.state().fermion.hadron.saved_under.lock().unwrap();
+            let changed = *under != key;
+            *under = key.clone();
+            changed
+        };
+        if changed {
+            *self.state().fermion.hadron.saved.lock().await = Default::default();
+        }
+        let mut rooms = BTreeSet::new();
+        for room in self.client.joined_rooms().into_iter().filter(|r| r.is_photon()) {
+            let room_id = room.room_id();
+            let Some(ticket) = self.ticket(room_id).await? else { continue };
+            rooms.insert(room_id.to_owned());
+            let Some(heads) = self.with_dag(room_id, |dag| Ok(dag.state_extremities())).await?
+            else {
+                continue;
+            };
+            let mark = (ticket.epoch.as_bytes().to_vec(), heads);
+            if self.state().fermion.hadron.saved.lock().await.0.get(room_id) == Some(&mark) {
+                continue;
+            }
+            let snapshot = RoomSnapshot {
+                room_id: room_id.to_owned(),
+                events: self.state_wires(room_id).await?,
+                group: ticket,
+            };
+            self.put_sealed(&key, &room_type(&key, room_id), &snapshot).await?;
+            debug!(%room_id, events = snapshot.events.len(), "hadron: saved the room to account data");
+            self.state().fermion.hadron.saved.lock().await.0.insert(room_id.to_owned(), mark);
+        }
+        // The list is our joined rooms plus whatever another device of
+        // ours listed that we do not hold yet. (A listed room we hold but
+        // are not joined to is one we left, so it is dropped.)
+        if self.state().fermion.hadron.saved.lock().await.1.as_ref() != Some(&rooms) {
+            let mut all = rooms.clone();
+            for room_id in listed.rooms {
+                if self.with_dag(&room_id, |_| Ok(())).await?.is_none() {
+                    all.insert(room_id);
+                }
+            }
+            self.put_sealed(&key, ROOMS_TYPE, &RoomIndex { rooms: all }).await?;
+            self.state().fermion.hadron.saved.lock().await.1 = Some(rooms);
+        }
+        Ok(())
+    }
+
+    /// Take up the rooms the user's account data lists that this device
+    /// does not hold, or holds without their group: adopt each room's state
+    /// DAG as saved and join its group by an external commit on the saved
+    /// ticket. Needs the user's cross-signing keys (recover or verify
+    /// first); nobody else has to be online. Returns how many rooms were
+    /// taken up.
+    pub async fn restore_rooms(&self) -> Result<usize> {
+        if !cfg!(feature = "experimental-hadron") {
+            return Ok(0);
+        }
+        let keys = self.snapshot_keys().await?;
+        if keys.is_empty() {
+            return Err(Error::Mls("no cross-signing keys to open the saved rooms with".into()));
+        }
+        let mut restored = 0;
+        let listed = match self.open_index().await? {
+            Some(Some((_, listed))) => listed,
+            _ => RoomIndex::default(),
+        };
+        for room_id in listed.rooms {
+            let held = self.with_dag(&room_id, |_| Ok(())).await?.is_some();
+            if held && self.in_group(&room_id).await? {
+                continue;
+            }
+            // Whichever of our devices wrote it last, under its key.
+            let mut snapshot: Option<RoomSnapshot> = None;
+            for key in &keys {
+                if let Ok(Some(saved)) = self.get_sealed(key, &room_type(key, &room_id)).await {
+                    snapshot = Some(saved);
+                    break;
+                }
+            }
+            let Some(snapshot) = snapshot.filter(|s| s.room_id == room_id) else {
+                warn!(%room_id, "hadron: could not open a saved room");
+                continue;
+            };
+            restored += usize::from(self.take_up(&room_id, snapshot).await?);
+        }
+        Ok(restored)
+    }
+
+    /// Take up a room as saved: adopt its state DAG if we do not hold it,
+    /// then enter its group. Returns whether we went on to join by an
+    /// external commit.
+    async fn take_up(&self, room_id: &RoomId, snapshot: RoomSnapshot) -> Result<bool> {
+        let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
+        let member = self.member_id().await?;
+        let held = self.with_dag(room_id, |_| Ok(())).await?.is_some();
+        if !held {
+            let (mut dag, _) = RoomDag::from_wires(snapshot.events)?;
+            let state = dag.current_state()?;
+            let joined = state
+                .get(&("m.room.member".to_owned(), member.to_string()))
+                .or_else(|| state.get(&("m.room.member".to_owned(), me.to_string())))
+                .map(|id| dag.get(id))
+                .transpose()?
+                .flatten()
+                .and_then(|pdu| crate::photon::membership_of(&pdu.wire.content))
+                == Some(MembershipState::Join);
+            if dag.room_id() != room_id || !joined {
+                warn!(%room_id, "hadron: a saved room that is not ours to take up");
+                return Ok(false);
+            }
+            let all: Vec<Pdu> = dag.linearize()?.into_iter().cloned().collect();
+            self.insert_dag(dag).await?;
+            self.inject(room_id, &all.iter().collect::<Vec<_>>()).await?;
+        } else if self.client.get_room(room_id).map(|r| r.state()) != Some(RoomState::Joined) {
+            return Ok(false);
+        }
+        info!(%room_id, "hadron: took up a room from account data");
+        self.rejoin(room_id, snapshot.group).await;
+        Ok(true)
+    }
+
+    /// [`Self::restore_rooms`] once per session, as soon as the keys are
+    /// here: on the first resync that finds them.
+    pub(crate) async fn restore_rooms_once(&self) {
+        use std::sync::atomic::Ordering;
+        if !cfg!(feature = "experimental-hadron") {
+            return;
+        }
+        let restored = &self.state().fermion.hadron.restored;
+        if restored.load(Ordering::SeqCst) || !matches!(self.snapshot_key().await, Ok(Some(_))) {
+            return;
+        }
+        if restored.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        match self.restore_rooms().await {
+            Ok(0) => {}
+            Ok(count) => info!(count, "hadron: restored rooms from account data"),
+            Err(error) => {
+                warn!(?error, "hadron: could not restore rooms from account data");
+                restored.store(false, Ordering::SeqCst);
+            }
         }
     }
 }

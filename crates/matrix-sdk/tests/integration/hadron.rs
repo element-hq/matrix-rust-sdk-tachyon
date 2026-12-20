@@ -76,11 +76,12 @@ pub(crate) async fn set_up(client: &Client) {
     assert!(is_member_key(&client.photon().member_id().await.unwrap()));
 }
 
-/// Test settings: accept devices that are not cross-signed, and commit
-/// without delay.
+/// Test settings: accept devices that are not cross-signed, commit without
+/// delay, and save rooms under a fixed key.
 pub(crate) fn tune(client: &Client) {
     client.photon().set_require_cross_signed_devices(false);
     client.photon().set_commit_delay_ms(0);
+    client.photon().set_snapshot_key_for_testing(vec![7; 32]);
 }
 
 /// Relay until nobody has anything queued.
@@ -187,6 +188,82 @@ async fn test_an_invitee_adds_itself_with_the_inviter_gone() {
         let mut seen = bodies(client, &room_id).await;
         seen.sort();
         assert_eq!(seen, ["hello alice", "hello bob"]);
+    }
+}
+
+/// A user's new device restores their rooms from account data alone and
+/// adds itself to each room's group by external commit. Throughout, the
+/// homeserver never sees the room id.
+#[async_test]
+async fn test_a_new_device_takes_up_its_rooms_from_account_data() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id) = joined(&server, &queue).await;
+    bob.photon().save_snapshots().await.unwrap();
+
+    // Bob logs in elsewhere. Nobody is told, nothing is relayed: the new
+    // device has the room, and is in its group, from account data alone.
+    let bob2 = server.set_up_new_device_for_encryption(&bob, "B0B2".into(), vec![&alice]).await;
+    tune(&bob2);
+    // The new device is verified: it holds bob's cross-signing keys, which
+    // it needs in order to sign events as him.
+    let keys = bob
+        .olm_machine_for_testing()
+        .await
+        .as_ref()
+        .unwrap()
+        .export_cross_signing_keys()
+        .await
+        .unwrap()
+        .unwrap();
+    bob2.encryption().request_user_identity(bob.user_id().unwrap()).await.unwrap();
+    bob2.olm_machine_for_testing()
+        .await
+        .as_ref()
+        .unwrap()
+        .import_cross_signing_keys(keys)
+        .await
+        .unwrap();
+    assert_eq!(bob2.photon().member_id().await.unwrap(), bob.photon().member_id().await.unwrap());
+    assert!(bob2.get_room(&room_id).is_none());
+    lose_all(&queue);
+    assert_eq!(bob2.photon().restore_rooms().await.unwrap(), 1);
+    let bob2_room = bob2.get_room(&room_id).expect("restored");
+    assert_eq!(bob2_room.state(), RoomState::Joined);
+    assert_eq!(bob2_room.name().as_deref(), Some("hadron"));
+    let mut all = vec![device(&alice), device(&bob), device(&bob2)];
+    all.sort();
+    assert_eq!(group(&bob2, &room_id).await, (2, all.clone()));
+    // Restoring again finds nothing new.
+    assert_eq!(bob2.photon().restore_rooms().await.unwrap(), 0);
+
+    // The other devices apply its commit when they next sync.
+    settle(&server, &queue, &[&alice, &bob, &bob2]).await;
+    assert_eq!(group(&alice, &room_id).await, (2, all.clone()));
+    assert_eq!(group(&bob, &room_id).await, (2, all));
+    assert_eq!(alice.photon().refusals_for_testing(), 0);
+    alice
+        .get_room(&room_id)
+        .unwrap()
+        .send(RoomMessageEventContent::text_plain("to all three"))
+        .await
+        .unwrap();
+    bob2_room.send(RoomMessageEventContent::text_plain("from the new one")).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob, &bob2]).await;
+    for client in [&alice, &bob, &bob2] {
+        let mut seen = bodies(client, &room_id).await;
+        seen.sort();
+        assert_eq!(seen, ["from the new one", "to all three"]);
+    }
+
+    // Through all of that (invite, joins, account data, commits, messages)
+    // the server was never shown the room's id, in a path or in a body.
+    let name = room_id.as_str().trim_start_matches('!');
+    let requests = server.server().received_requests().await.unwrap();
+    assert!(requests.len() > 20);
+    for request in requests {
+        let shown = format!("{} {}", request.url, String::from_utf8_lossy(&request.body));
+        assert!(!shown.contains(name), "the server saw the room id: {:.300}", shown);
     }
 }
 
@@ -529,6 +606,11 @@ async fn test_power_levels_set_by_address_apply_to_the_member_key() {
         let levels = client.get_room(&room_id).unwrap().power_levels().await.unwrap();
         assert_eq!(levels.for_user(bobs_address), int!(50));
     }
+}
+
+/// Drop everything in flight.
+fn lose_all(queue: &Queue) {
+    queue.lock().unwrap().clear();
 }
 
 /// A sequenced room still works with hadron enabled: members add an
