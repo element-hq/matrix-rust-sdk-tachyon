@@ -7,7 +7,7 @@ sealed, in their account data. With `experimental-hadron-shared` a user's
 devices also share one MLS leaf per room, control traffic is sealed to a
 key in the room's state in place of Olm, and a key kept in secret storage
 (the *succession key*) is what recovers a user's place in a room. Hadron
-does not hide the membership graph from homeservers (§8),
+does not hide the membership graph from homeservers (`docs/axion/` does),
 and its recovery is only as strong as the user's recovery key.
 
 This file describes the whole model, including a summary of the layers
@@ -580,7 +580,7 @@ id, state, membership events, or (with a shared leaf) which device of a
 user is which in a room. The arbiter also sees who commits, when, and
 the shape of the commit DAG. The recipient set gives the membership
 graph away, as do invites, key claims and key queries: hiding those is
-left to a later layer (axion).
+axion's business (`docs/axion/DESIGN.md`).
 
 ## 9. Open and accepted
 

@@ -4,7 +4,8 @@ What is open or deliberately accepted in hadron (`DESIGN.md`): external
 commits, saved rooms, member keys and the shared leaf. Each entry says
 what the issue is, what it costs and why it stands. The layers below have
 their own lists (`docs/boson/KNOWN_ISSUES.md`, `docs/photon/DESIGN.md`
-§12). The entries come from reading the code;
+§12), and what a homeserver learns is axion's
+(`docs/axion/KNOWN_ISSUES.md`). The entries come from reading the code;
 none has been exercised with a proof of concept unless it says so.
 
 Ids such as S13 or R8 are rows of `INVARIANTS.md`.
