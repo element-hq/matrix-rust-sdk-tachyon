@@ -17,6 +17,7 @@ SDK depends on none of their libraries.
 | A shared folder | `matrix-sdk-portable-fs` | `Transport` | yes | **built** |
 | atproto spaces | `matrix-sdk-portable-atproto` | `Transport` | yes | **built**, against the spaces alpha |
 | XMPP | `matrix-sdk-portable-xmpp` | `Transport` | yes | **built**, against Prosody |
+| Email | `matrix-sdk-portable-email` | `Transport` | yes | **built**, native only, against Stalwart (clear-text SMTP and IMAP) |
 | ActivityPub | `matrix-sdk-portable-activitypub` | `Transport` | yes | **built**, against a patched Mastodon 4.7 |
 | Katzenpost Pigeonhole | `matrix-sdk-portable-pigeonhole` | `Transport` | yes | **built**, native only; tested in memory and on Katzenpost mixnets (two users: local and namenlos; a second device: local only) |
 | iroh | `matrix-sdk-portable-iroh` | `Route` | no: a second route for messages, key queries and KeyPackage claims | **built**, native only |
@@ -362,6 +363,20 @@ type for Matrix to-device events (which are not bare MLS messages) and
 account data. As on atproto, a KeyPackage is the user's last-resort
 one.
 
+### 2.6 Email
+
+Specified in `../transports/MSC-email.md` (crate
+`matrix-sdk-portable-email`): SMTP submission out, IMAP in, against an
+unmodified mail server. `@alice:mail.example` is `alice@mail.example`.
+There is no key server, so keys go the Autocrypt way: every mail's body
+carries its sender's directory, and a reader remembers what it has
+read. A first contact and every claim (a one-time key, a KeyPackage)
+are a request mail and its reply, so the other user must have a device
+online; a claimed key is given once. What a user mails their own
+address is their account data and each change to their directory. Their
+devices share the mailbox, each keeping its own place in it, and a new
+device first reads the mailbox through for those mails alone.
+
 ## 3. A route
 
 A second way to a user's devices (`portable::route::Route`, given to
@@ -549,7 +564,8 @@ recovery with the succession key.
 ## 5. Tests
 
 Each transport's tests are in its crate (`tests/`); the atproto ones
-need `PORTABLE_ATPROTO_PDS`, the XMPP ones `PORTABLE_XMPP_WS` and the
+need `PORTABLE_ATPROTO_PDS`, the XMPP ones `PORTABLE_XMPP_WS`, the email
+ones `PORTABLE_IMAP` (a Stalwart whose admin API makes the mailboxes) and the
 ActivityPub ones `PORTABLE_AP_NEW_ACCOUNT` (the script that makes an
 account on the rig of two Mastodon servers; two users of different
 servers chat there too); the

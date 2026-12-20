@@ -1,0 +1,34 @@
+[package]
+name = "matrix-sdk-portable-email"
+description = "Hadron over email (SMTP out, IMAP in): a portable transport for matrix-sdk (experimental)."
+version = "0.21.0"
+edition = "2024"
+repository = "https://github.com/matrix-org/matrix-rust-sdk"
+license = "Apache-2.0"
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+async-imap = { version = "0.10", default-features = false, features = ["runtime-tokio"] }
+async-trait.workspace = true
+futures-util.workspace = true
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1", "builder", "pool"] }
+mail-parser = "0.11"
+matrix-sdk = { workspace = true, features = ["e2e-encryption", "experimental-portable"] }
+matrix-sdk-common.workspace = true
+ruma.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "net", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+matrix-sdk = { workspace = true, features = ["testing", "rustls-aws-lc-rs"] }
+matrix-sdk-portable-fs = { workspace = true, features = ["testing"] }
+matrix-sdk-test.workspace = true
+matrix-sdk-test-utils.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true
