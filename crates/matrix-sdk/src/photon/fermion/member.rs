@@ -360,23 +360,35 @@ impl Photon {
         self.reseal(room_id).await
     }
 
-    /// Move the room's seal to the state heads of the commit that opened the
-    /// winning epoch (see `photon::dag`): what that committer had not seen,
-    /// was not built on it and the state there does not authorise is void.
+    /// Move the room's seal to the state heads the winning epoch's group
+    /// context holds ([`super::sealed`]: those of the last commit a member
+    /// made on its branch; see `photon::dag`): what that committer had not
+    /// seen, was not built on it and the state there does not authorise is
+    /// void.
     pub(crate) async fn reseal(&self, room_id: &RoomId) -> Result<()> {
-        let opened = self
-            .with_loaded(|mls| {
-                Ok(mls.epochs.get(room_id).and_then(|h| h.sealed_by(h.winner()).cloned()))
-            })
-            .await?;
-        let Some(commit) = opened else { return Ok(()) };
+        let Some(held) = self.epochs(room_id).await? else { return Ok(()) };
         let heads = self
-            .with_dag(room_id, |dag| Ok(dag.get(&commit)?.map(|p| p.prev_state_events.clone())))
+            .with_group_at(room_id, held.winner(), |group, _, _| Ok(super::sealed(group)))
             .await?
             .flatten();
-        match heads {
-            Some(heads) => self.seal_at(room_id, heads).await,
-            None => Ok(()),
+        let Some(heads) = heads else { return Ok(()) };
+        // Heads we do not hold seal nothing: a member's commit names its
+        // event's, which we held before we applied it, so these are of a
+        // commit we refused (G11).
+        let held = self
+            .with_dag(room_id, |dag| {
+                for head in &heads {
+                    if dag.get(head)?.is_none() {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })
+            .await?
+            .unwrap_or(false);
+        match held {
+            true => self.seal_at(room_id, heads).await,
+            false => Ok(()),
         }
     }
 
@@ -625,12 +637,23 @@ impl Photon {
                             }
                             _ => false,
                         };
-                        let uninspected = staged.queued_proposals().any(|queued| {
-                            !matches!(
-                                queued.proposal(),
-                                Proposal::Add(_) | Proposal::Remove(_) | Proposal::ExternalInit(_)
-                            )
-                        });
+                        // A member's commit moves the seal to its event's
+                        // state heads, and says nothing else of the
+                        // group's context (G11).
+                        let seal = super::seal_context(&pdu.prev_state_events);
+                        let mut seals = false;
+                        let uninspected =
+                            staged.queued_proposals().any(|queued| match queued.proposal() {
+                                Proposal::Add(_)
+                                | Proposal::Remove(_)
+                                | Proposal::ExternalInit(_) => false,
+                                Proposal::GroupContextExtensions(context) => {
+                                    seals = *context.extensions() == seal;
+                                    !seals
+                                }
+                                _ => true,
+                            });
+                        let uninspected = uninspected || seals == external;
                         let refusal = judge(&CommitFacts {
                             tainted_base,
                             external,

@@ -1205,6 +1205,7 @@ impl Photon {
                     signature_key: forged.public().into(),
                 };
                 let bundle = KeyPackage::builder()
+                    .leaf_node_capabilities(super::capabilities(false))
                     .build(super::CIPHERSUITE, provider, &forged, credential)
                     .map_err(mls_err)?;
                 Ok(bundle.key_package().clone())
@@ -1389,6 +1390,16 @@ impl Photon {
             true => Some(self.with_loaded(|mls| mls.current_leaf_key()).await?),
             false => None,
         };
+        // The room's seal from this commit on: the state heads its event
+        // will have, fixed now since the commit carries them (G11).
+        let heads = self
+            .with_dag(room_id, |dag| Ok(dag.state_extremities()))
+            .await?
+            .ok_or_else(|| crate::photon::Error::UnknownRoom(room_id.to_owned()))?;
+        let context = match self.state().fermion.misseal.load(Ordering::Relaxed) {
+            true => super::seal_context(&[ruma::owned_event_id!("$not_the_heads")]),
+            false => super::seal_context(&heads),
+        };
         let Some((epoch, commit, welcome, listening, rekeyed)) = self
             .with_group_at(room_id, &base, |group, provider, signer| {
                 let listening = group.configuration().sibling_slot() == Some(dmls::LISTEN);
@@ -1413,7 +1424,7 @@ impl Photon {
                 });
                 let rekeyed = new_signer.is_some();
                 let bundle = group
-                    .commit_changing_signer(
+                    .commit_changing_context(
                         provider,
                         signer,
                         packages,
@@ -1421,6 +1432,7 @@ impl Photon {
                         Vec::new(),
                         leaf,
                         new_signer,
+                        Some(context),
                     )
                     .map_err(mls_err)?;
                 let welcome = bundle
@@ -1457,7 +1469,7 @@ impl Photon {
         // ciphertext, not inside it.
         let mut sealed = None;
         if vanilla {
-            let pdu = self.build_event(room_id, COMMIT_TYPE, None, &content).await?;
+            let pdu = self.build_event_on(room_id, COMMIT_TYPE, &content, heads.clone()).await?;
             // Not accepted into our DAG until it is logged: a refused
             // commit must leave no event behind.
             let Some(mut recipients) = self
@@ -1546,7 +1558,8 @@ impl Photon {
             }
             None => {
                 content.ruling = ruling.clone();
-                let pdu = self.build_event(room_id, COMMIT_TYPE, None, &content).await?;
+                let pdu =
+                    self.build_event_on(room_id, COMMIT_TYPE, &content, heads.clone()).await?;
                 info!(%room_id, epoch, added = added.len(), removed = removals.len(), resolves = resolves.len(), ruled = content.ruling.is_some(), "fermion: committing");
                 self.stamp_own(room_id, &pdu.event_id, Some(&base)).await?;
                 let mut recipients = self.accept_built(room_id, &pdu).await?;

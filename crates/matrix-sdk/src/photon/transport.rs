@@ -60,10 +60,6 @@ pub struct GroupTicket {
     pub epoch: ruma::serde::Base64,
     /// The epoch's name to the arbiter.
     pub name: String,
-    /// The commit event whose state heads are the room's seal at this
-    /// epoch, if there is one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sealed_by: Option<OwnedEventId>,
 }
 
 /// Repair traffic between two members' devices, addressed to one device

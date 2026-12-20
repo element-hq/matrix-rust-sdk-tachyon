@@ -93,7 +93,8 @@ path derived from the leaf key.
 - **Every member validates every commit** against its own resolution of
   the room state, at the commit's base epoch: signer bound to the
   event's sender, every Add wanted, every Remove unwanted, only Add,
-  Remove and ExternalInit proposals. A commit that fails is merged into
+  Remove and ExternalInit proposals and, in a member's commit, the one
+  that sets the seal (G11). A commit that fails is merged into
   a *tainted* partition (readable, never built on) and resolved away by
   the refuser's next commit, unless a later commit on it leaves only
   wanted leaves (`docs/boson/DESIGN.md` §3.3). **built**
@@ -113,6 +114,15 @@ path derived from the leaf key.
   and a re-invite that cross a join). Nothing judges it again. A member
   that hears a member of the room is on an epoch it refused mends as
   for a fork, and a device whose ticket's epoch the room built on asks
+- **The seal is in the group's context.** The seal is a fact of the
+  group, so the group holds it: each commit a member makes sets a
+  group context extension to the state heads of its event (receivers
+  refuse one that names anything else), an external commit cannot
+  change the context, and a GroupInfo is signed over it. So everyone
+  on an epoch reads one seal from their own group, a device that adds
+  itself included: a ticket names no seal, and a joiner needs no
+  commit from before it joined (it is sent none), only the state
+  events named (G11). Every leaf says it supports the extension.
   **built**
 - **The tree is a copy of the room's state.** The state (which no fork
   of the group can change) says who is in the room and, where a user's
@@ -140,8 +150,9 @@ path derived from the leaf key.
   were crossing the others'), until the room is whole again. Equivocation is
   detectable and makes members ignore it. It knows a room only by a hash
   of its id. **built**; replacing it or having several is **open**.
-- **The seal.** The state heads of the commit that opened the winning
-  epoch. A state event counts only if that committer saw it, it was
+- **The seal.** The state heads of the last commit a member made on
+  the winning epoch's branch (a device adding itself moves no seal),
+  held in the group's context (G11). A state event counts only if that committer saw it, it was
   built on the sealed state, or the sealed state authorises it; what a
   partition's other side wrote is not voided. **built**
 - **Sequenced mode** (`vanilla_mls` on the arbiter event): no forks. The

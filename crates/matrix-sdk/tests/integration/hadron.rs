@@ -334,6 +334,74 @@ async fn test_a_bad_ticket_does_not_cost_the_group_held() {
     assert_eq!(bodies(&alice, &room_id).await, ["still here"]);
 }
 
+/// Whoever is on an epoch seals the room's state where the others on it
+/// do, however they came there: the seal is in the group's context, which
+/// a joiner takes with the GroupInfo. (An invitee holds no commit from
+/// before it joined, so it could not seal at one a ticket named.)
+#[async_test]
+async fn test_a_joiner_seals_the_room_where_the_members_do() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = pair(&server, &queue).await;
+    let room_id = alice.photon().create_room(Some("hadron")).await.unwrap();
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    let sealed = alice.photon().seal_for_testing(&room_id).await;
+    assert!(sealed.is_some(), "a member's commit seals the room");
+
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    assert_eq!(group(&bob, &room_id).await, group(&alice, &room_id).await);
+    assert_eq!(alice.photon().seal_for_testing(&room_id).await, sealed, "a join moves no seal");
+    assert_eq!(bob.photon().seal_for_testing(&room_id).await, sealed);
+
+    // And the next commit moves it for both.
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let moved = alice.photon().seal_for_testing(&room_id).await;
+    assert_ne!(moved, sealed);
+    assert_eq!(bob.photon().seal_for_testing(&room_id).await, moved);
+}
+
+/// A member's commit that names, for the seal, anything but its event's
+/// state heads is refused and moves no seal; the room is mended by the
+/// commits that follow.
+#[async_test]
+async fn test_a_commit_that_misnames_the_seal_is_refused() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id) = joined(&server, &queue).await;
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let sealed = bob.photon().seal_for_testing(&room_id).await;
+    assert!(sealed.is_some());
+    let refused = bob.photon().refusals_for_testing();
+
+    alice.photon().misseal_for_testing(true);
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    alice.photon().misseal_for_testing(false);
+    settle(&server, &queue, &[&alice, &bob]).await;
+    assert!(bob.photon().refusals_for_testing() > refused, "bob took the commit");
+    assert_eq!(bob.photon().seal_for_testing(&room_id).await, sealed);
+    assert_eq!(alice.photon().seal_for_testing(&room_id).await, sealed);
+
+    for _ in 0..5 {
+        alice.photon().resync().await.unwrap();
+        bob.photon().resync().await.unwrap();
+        settle(&server, &queue, &[&alice, &bob]).await;
+    }
+    println!("alice {:?}, bob {:?}", group(&alice, &room_id).await, group(&bob, &room_id).await);
+    assert_eq!(group(&alice, &room_id).await, group(&bob, &room_id).await);
+    // No state was sent meanwhile, so the heads are those sealed before.
+    assert_eq!(alice.photon().seal_for_testing(&room_id).await, sealed);
+    assert_eq!(bob.photon().seal_for_testing(&room_id).await, sealed);
+    let text = RoomMessageEventContent::text_plain("mended");
+    bob.get_room(&room_id).unwrap().send(text).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    assert_eq!(bodies(&alice, &room_id).await, ["mended"]);
+}
+
 /// Invitees who all join at once, each by an external commit on the same
 /// epoch, end up in one group. No joiner holds that epoch, so none can read
 /// the others' commits; the inviter does, and brings them onto one branch.
