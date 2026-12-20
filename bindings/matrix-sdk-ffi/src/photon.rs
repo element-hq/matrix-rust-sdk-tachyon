@@ -56,6 +56,21 @@ impl Client {
         Ok(())
     }
 
+    /// Carry this client's hadron traffic over XMPP instead of a
+    /// homeserver: `ws_url` is the XMPP server's WebSocket, `jid` is
+    /// `local@domain` and the restored session's user id must be
+    /// `@local:domain`. Call before `photon_enable`.
+    #[cfg(feature = "experimental-portable")]
+    pub async fn photon_connect_xmpp(
+        &self,
+        ws_url: String,
+        jid: String,
+        password: String,
+    ) -> Result<(), ClientError> {
+        matrix_sdk_portable_xmpp::connect(&self.inner, ws_url, jid, password).await?;
+        Ok(())
+    }
+
     /// Where an event this device sent in a photon room has got to, by
     /// user. `None` for any other event.
     pub fn photon_delivery(&self, event_id: String) -> Option<PhotonDelivery> {
