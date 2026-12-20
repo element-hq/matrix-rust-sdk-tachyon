@@ -1108,6 +1108,19 @@ impl Photon {
         self.state().fermion.hadron.restored.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Look in account data for our rooms now: a device of ours just let us
+    /// in or gave us our leaf's key, and the user is waiting for the rooms
+    /// (the next resync may be a minute away).
+    pub(crate) fn restore_rooms_soon(&self) {
+        self.restore_rooms_again();
+        let client = self.client.downgrade();
+        matrix_sdk_common::executor::spawn(async move {
+            if let Some(client) = client.get() {
+                client.photon().restore_rooms_once().await;
+            }
+        });
+    }
+
     /// Test access: seal snapshots under `key` (32 bytes), for clients
     /// with no cross-signing keys to derive it from.
     #[cfg(any(test, feature = "testing"))]

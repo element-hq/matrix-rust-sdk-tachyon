@@ -1053,8 +1053,9 @@ async fn test_saved_rooms_open_with_the_leafs_key_or_the_succession_key() {
     bob2.photon().clear_snapshot_key_for_testing();
     assert_eq!(bob2.photon().restore_rooms().await.unwrap(), 1);
     assert!(bob2.get_room(&room_id).is_none());
+    // (It looks again by itself once it has the key.)
     settle(&server, &queue, &[&alice, &bob, &bob2]).await;
-    assert_eq!(bob2.photon().restore_rooms().await.unwrap(), 1);
+    bob2.photon().restore_rooms().await.unwrap();
     assert!(bob2.get_room(&room_id).is_some());
 
     // A third device with no other device online: it too restores only
@@ -1223,8 +1224,10 @@ async fn recovery_key_login(home: bool) {
         settle(&server, &queue, &all).await;
         assert!(in_group(&bob2, &devices).await);
         assert_eq!(bob2.photon().device_group_for_testing().await.unwrap(), devices);
-        // (A resync would restore its rooms like this.)
-        assert_eq!(bob2.photon().restore_rooms().await.unwrap(), 1);
+        // It restores its rooms by itself once let in (this is for a
+        // run where that has not finished yet).
+        bob2.photon().restore_rooms().await.unwrap();
+        assert!(bob2.get_room(&room_id).is_some());
         settle(&server, &queue, &all).await;
         say(&bob2, &room_id, "let in").await;
         agree(&server, &queue, &all, &room_id).await;

@@ -74,6 +74,13 @@ impl Photon {
     }
 
     async fn send_edu(&self, room_id: &RoomId, edu: Edu) -> Result<()> {
+        // A device that only listens in a shared leaf has no ratchet to
+        // send from until it commits, and a typing notice or a receipt is
+        // not worth a commit: it says nothing until the user sends.
+        #[cfg(feature = "experimental-fermion")]
+        if self.listening(room_id).await? {
+            return Ok(());
+        }
         let Some(users) =
             self.with_dag(room_id, |dag| members(dag, &[MembershipState::Join])).await?
         else {

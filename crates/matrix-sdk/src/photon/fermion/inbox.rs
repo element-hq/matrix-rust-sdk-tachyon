@@ -251,7 +251,7 @@ impl Photon {
             }
         }
         // The key is random, so no MLS state is needed to make it.
-        let crypto = openmls_rust_crypto::RustCrypto::default();
+        let crypto = super::new_crypto();
         let ikm = {
             use openmls_traits::random::OpenMlsRand as _;
             crypto.random_vec(32).map_err(mls_err)?

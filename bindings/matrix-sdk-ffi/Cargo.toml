@@ -56,6 +56,7 @@ experimental-photon = ["matrix-sdk/experimental-photon"]
 experimental-fermion = ["experimental-photon", "matrix-sdk/experimental-fermion"]
 experimental-hadron = ["experimental-fermion", "matrix-sdk/experimental-hadron"]
 experimental-axion = ["experimental-hadron", "matrix-sdk/experimental-axion"]
+experimental-hadron-pq = ["experimental-hadron", "matrix-sdk/experimental-hadron-pq"]
 experimental-x509-identity-verification = ["matrix-sdk-base/experimental-x509-identity-verification", "matrix-sdk/experimental-x509-identity-verification"]
 
 # Disable the minimum rotation period of Megolm sessions (room keys), this is

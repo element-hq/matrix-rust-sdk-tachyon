@@ -542,7 +542,14 @@ impl Photon {
                 if let Some(ticket) = group
                     && self.hadron(room_id).await
                 {
-                    self.rejoin(room_id, ticket).await;
+                    // As when the room comes from account data
+                    // (`restore_rooms`): ask our devices for our leaf, and
+                    // replace it only with none to ask (or, later, none
+                    // that answers). Replacing it puts them all out.
+                    self.store_ticket(room_id, &ticket).await?;
+                    if !self.ask_leaf(room_id).await? {
+                        self.rejoin(room_id, ticket).await;
+                    }
                 }
                 #[cfg(not(feature = "experimental-fermion"))]
                 let _ = group;

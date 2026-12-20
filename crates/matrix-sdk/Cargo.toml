@@ -96,7 +96,7 @@ experimental-hadron = ["experimental-fermion"]
 # Hadron on the X-Wing ciphersuite (ML-KEM-768 with X25519) and libcrux, to
 # measure what post-quantum key agreement costs. Not wire compatible with
 # the default ciphersuite.
-experimental-hadron-pq = ["experimental-hadron", "dep:openmls_libcrux_crypto"]
+experimental-hadron-pq = ["experimental-hadron", "dep:openmls_libcrux_crypto", "dep:getrandom3"]
 # Axion: hadron without anything on the homeserver that links a user to a
 # room: traffic goes to anonymous mailboxes, saved rooms to anonymous
 # lockers, and both are paid for with blind tokens. See
@@ -250,6 +250,9 @@ wiremock = { workspace = true, optional = true }
 [target.'cfg(target_family = "wasm")'.dependencies]
 gloo-timers = { workspace = true, features = ["futures"] }
 tokio = { workspace = true, features = ["macros"] }
+# libcrux draws on getrandom 0.3, which in a browser wants this feature (and
+# `--cfg getrandom_backend="wasm_js"` when compiling).
+getrandom3 = { version = "0.3.4", package = "getrandom", default-features = false, features = ["wasm_js"], optional = true }
 
 [dev-dependencies]
 num-bigint = "0.4.8"
