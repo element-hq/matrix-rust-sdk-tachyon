@@ -71,6 +71,46 @@ impl Client {
         Ok(())
     }
 
+    /// Carry this client's hadron traffic over atproto instead of a
+    /// homeserver: `pds` is the account's PDS, `plc` the PLC directory,
+    /// `access_jwt` a full-access session token of the PDS. The restored
+    /// session's user id must be `@<id>:plc.atproto.invalid` for
+    /// `did:plc:<id>`. `bridge` is the DID of a bridge to users of other
+    /// networks, if any; `notify` the URL of a notify relay, without which
+    /// the inbox is polled. Call before `photon_enable`.
+    #[cfg(feature = "experimental-portable")]
+    pub async fn photon_connect_atproto(
+        &self,
+        pds: String,
+        plc: String,
+        did: String,
+        access_jwt: String,
+        bridge: Option<String>,
+        notify: Option<String>,
+    ) -> Result<(), ClientError> {
+        use matrix_sdk_portable_atproto::{AtprotoConfig, connect};
+        connect(&self.inner, AtprotoConfig { pds, plc, did, access_jwt, bridge, notify }).await?;
+        Ok(())
+    }
+
+    /// Hand the atproto transport the session's refreshed access token.
+    #[cfg(feature = "experimental-portable")]
+    pub fn photon_set_atproto_token(&self, access_jwt: String) {
+        if let Some(transport) = matrix_sdk_portable_atproto::of(&self.inner) {
+            transport.set_token(access_jwt);
+        }
+    }
+
+    /// Publish the account's cross-signing identity from this device too,
+    /// once the recovery key has given it to this device.
+    #[cfg(feature = "experimental-portable")]
+    pub async fn photon_atproto_publish_identity(&self) -> Result<(), ClientError> {
+        if let Some(transport) = matrix_sdk_portable_atproto::of(&self.inner) {
+            transport.publish_identity().await.map_err(matrix_sdk::Error::from)?;
+        }
+        Ok(())
+    }
+
     /// Where an event this device sent in a photon room has got to, by
     /// user. `None` for any other event.
     pub fn photon_delivery(&self, event_id: String) -> Option<PhotonDelivery> {
