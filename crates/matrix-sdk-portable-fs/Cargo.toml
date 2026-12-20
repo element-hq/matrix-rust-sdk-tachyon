@@ -1,0 +1,36 @@
+[package]
+name = "matrix-sdk-portable-fs"
+description = "Hadron over a shared folder: a portable transport for matrix-sdk (experimental)."
+version = "0.21.0"
+edition = "2024"
+repository = "https://github.com/matrix-org/matrix-rust-sdk"
+license = "Apache-2.0"
+rust-version.workspace = true
+publish = false
+
+[features]
+# Helpers the portable transports' tests share.
+testing = ["matrix-sdk/testing"]
+
+[dependencies]
+async-trait.workspace = true
+matrix-sdk = { workspace = true, features = ["e2e-encryption", "experimental-portable"] }
+matrix-sdk-common.workspace = true
+ruma.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+notify = "8"
+
+[dev-dependencies]
+matrix-sdk = { workspace = true, features = ["testing", "rustls-aws-lc-rs"] }
+matrix-sdk-test.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+matrix-sdk-portable-fs = { path = ".", features = ["testing"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

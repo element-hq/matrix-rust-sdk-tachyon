@@ -46,6 +46,16 @@ impl Client {
         Ok(())
     }
 
+    /// Carry this client's hadron traffic through a directory shared with
+    /// everyone it talks to, instead of a homeserver. The restored
+    /// session's user id names the user's folder. Call before
+    /// `photon_enable`.
+    #[cfg(all(feature = "experimental-portable", not(target_family = "wasm")))]
+    pub async fn photon_connect_folder(&self, root: String) -> Result<(), ClientError> {
+        matrix_sdk_portable_fs::connect(&self.inner, root.into()).await?;
+        Ok(())
+    }
+
     /// Where an event this device sent in a photon room has got to, by
     /// user. `None` for any other event.
     pub fn photon_delivery(&self, event_id: String) -> Option<PhotonDelivery> {
