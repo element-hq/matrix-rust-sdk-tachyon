@@ -51,6 +51,18 @@ impl Photon {
     /// optionally a name. Nobody else is in it yet, so nothing is sent.
     #[instrument(skip(self))]
     pub async fn create_room(&self, name: Option<&str>) -> Result<OwnedRoomId> {
+        self.create_room_with(name, false).await
+    }
+
+    /// [`Self::create_room`], sequenced for vanilla MLS if `vanilla_mls`
+    /// (see `fermion::arbiter::ArbiterContent`).
+    pub async fn create_room_with(
+        &self,
+        name: Option<&str>,
+        vanilla_mls: bool,
+    ) -> Result<OwnedRoomId> {
+        #[cfg(not(feature = "experimental-fermion"))]
+        let _ = vanilla_mls;
         #[cfg(feature = "experimental-fermion")]
         let server = self
             .client
@@ -102,14 +114,14 @@ impl Photon {
         }
         #[cfg(feature = "experimental-fermion")]
         if self.arbiter_rooms() {
-            let content = super::fermion::arbiter::arbiter_content(&server)?;
+            let content = super::fermion::arbiter::arbiter_content(&server, vanilla_mls)?;
             let event_type = super::fermion::arbiter::ARBITER_TYPE;
             author_into(&mut dag, me.clone(), event_type, Some(""), content, signer)?;
         }
         let room_id = dag.room_id().to_owned();
         let all: Vec<Pdu> = dag.linearize()?.into_iter().cloned().collect();
         #[cfg(feature = "experimental-fermion")]
-        self.create_group(&room_id).await?;
+        self.create_group(&room_id, vanilla_mls).await?;
         self.insert_dag(dag).await?;
         self.inject(&room_id, &all.iter().collect::<Vec<_>>()).await?;
         info!(%room_id, "photon: created room");

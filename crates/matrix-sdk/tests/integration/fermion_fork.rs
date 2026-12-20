@@ -10,6 +10,9 @@
 //! does so as soon as it sees the fork, on a task of its own. So every test
 //! captures all traffic for its whole run, and none asserts on whether that
 //! task has run yet.
+//!
+//! The tests of sequenced rooms (`vanilla_mls`, §3.8), where the arbiter
+//! keeps a log of commits and the group never forks, are at the end.
 
 use std::{
     future::Future,
@@ -40,8 +43,8 @@ use matrix_sdk_test::async_test;
 use serde_json::json;
 
 use super::fermion::{
-    bobs_group, device, group, hold, joined_pair_with, lose, relay, release, resolution_base,
-    timeline_bodies,
+    bobs_group, device, group, hold, joined_pair_in, joined_pair_with, lose, relay, release,
+    resolution_base, timeline_bodies,
 };
 
 type Queue = Arc<Mutex<PendingToDeviceMessages>>;
@@ -145,7 +148,16 @@ async fn joined_trio(
     server: &MatrixMockServer,
     queue: &Queue,
 ) -> (Client, Client, Client, OwnedRoomId, MockArbiter) {
-    let (alice, bob, room_id, arbiter) = joined_pair_with(server, queue).await;
+    joined_trio_in(server, queue, false).await
+}
+
+/// [`joined_trio`], in a sequenced room if `vanilla_mls`.
+async fn joined_trio_in(
+    server: &MatrixMockServer,
+    queue: &Queue,
+    vanilla_mls: bool,
+) -> (Client, Client, Client, OwnedRoomId, MockArbiter) {
+    let (alice, bob, room_id, arbiter) = joined_pair_in(server, queue, vanilla_mls).await;
     let carl = carl_for(server, &alice, &bob).await;
     {
         let _traffic = capture_all(server, queue, &[&alice, &bob, &carl]).await;
@@ -1316,4 +1328,307 @@ async fn test_two_camps_kicking_each_other_merge_after_the_split() {
         );
     }
     assert!(!timeline_bodies(&bob, &room_id).await.contains(&"merged".to_owned()));
+}
+
+/// A sequenced room never forks. A commit that is logged behind one its
+/// committer had not seen is discarded by the committer (who reads the log
+/// and finds that its epoch has moved on) and skipped by everyone else, and
+/// the committer commits again once it is on the tip.
+#[async_test]
+async fn test_a_vanilla_mls_room_is_sequenced_and_never_forks() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_in(&server, &queue, true).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+    let e1 = extremities(&alice, &room_id).await;
+    assert_eq!(e1, extremities(&bob, &room_id).await);
+
+    rotate(&alice, &room_id).await;
+    let e2 = extremities(&alice, &room_id).await;
+    assert_ne!(e2, e1);
+    // Bob reads the log before building, but his read raced alice's
+    // commit: he builds on epoch 1 and is logged behind her. Reading the
+    // log again finds his epoch moved, so he discards his commit, having
+    // applied hers.
+    arbiter.stale_reads.store(1, Ordering::Relaxed);
+    rotate(&bob, &room_id).await;
+    assert_eq!(extremities(&bob, &room_id).await, e2, "discarded, and on the tip");
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(2));
+    assert_eq!(deliver(&server, &queue, &alice).await, 0, "nothing sent");
+
+    // Alice's commit arrives, applied already; bob commits on the tip.
+    assert_eq!(deliver(&server, &queue, &bob).await, 1);
+    assert_eq!(extremities(&bob, &room_id).await, e2);
+    rotate(&bob, &room_id).await;
+    let e3 = extremities(&bob, &room_id).await;
+    assert_eq!(e3.len(), 1);
+    assert_ne!(e3, e2);
+    deliver(&server, &queue, &alice).await;
+    // Bob's commit is logged past his discarded one, which alice has not
+    // read: she reads the log up to it in the background.
+    for _ in 0..50 {
+        if extremities(&alice, &room_id).await == e3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(extremities(&alice, &room_id).await, e3);
+    for client in [&alice, &bob] {
+        let ruling = client.photon().ruling_for_testing(&room_id).await;
+        assert_eq!(
+            ruling.map(|(index, _)| index),
+            Some(3),
+            "add, alice's rotation, bob's discarded one, bob's rotation"
+        );
+    }
+}
+
+/// In a sequenced room a committer that cannot reach the arbiter does not
+/// commit (it would fork), keeps sending in its epoch, and commits when
+/// the arbiter is back.
+#[async_test]
+async fn test_a_vanilla_mls_committer_cut_off_from_the_arbiter_waits() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_in(&server, &queue, true).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+    let e1 = extremities(&alice, &room_id).await;
+
+    cut_off(&arbiter, &alice, rotate(&alice, &room_id)).await;
+    assert_eq!(extremities(&alice, &room_id).await, e1);
+    assert_eq!(group(&alice, &room_id).await.0, 1);
+    send(&alice, &room_id, "still here").await;
+    assert_eq!(deliver(&server, &queue, &bob).await, 1);
+    assert_eq!(timeline_bodies(&bob, &room_id).await.last().unwrap(), "still here");
+
+    rotate(&alice, &room_id).await;
+    assert_ne!(extremities(&alice, &room_id).await, e1);
+    deliver(&server, &queue, &bob).await;
+    assert_eq!(extremities(&bob, &room_id).await, extremities(&alice, &room_id).await);
+}
+
+/// A member that is behind in a sequenced room catches up from the
+/// arbiter's log. Entries that are not commits (which an abusive member can
+/// log, since the arbiter cannot tell them from commits) are skipped, the
+/// commits are applied, and the message that showed the member it was
+/// behind is then decrypted.
+#[async_test]
+async fn test_a_vanilla_mls_member_behind_reads_the_log_and_skips_garbage() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_in(&server, &queue, true).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+
+    let server_name = alice.user_id().unwrap().server_name().as_str();
+    arbiter.log_garbage(server_name, arbiter_room(&room_id).as_str());
+    rotate(&alice, &room_id).await;
+    arbiter.log_garbage(server_name, arbiter_room(&room_id).as_str());
+    // Alice's second commit is built on the entry before the garbage. The
+    // log holds that entry, so the commit is logged, after the garbage.
+    rotate(&alice, &room_id).await;
+    assert_eq!(group(&alice, &room_id).await.0, 3);
+    assert_eq!(lose(&queue, &bob), 2, "bob missed both commits");
+
+    send(&alice, &room_id, "you there?").await;
+    assert_eq!(deliver(&server, &queue, &bob).await, 1);
+    bob.photon().pull_log_for_testing(&room_id).await;
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(3));
+    assert_eq!(extremities(&bob, &room_id).await, extremities(&alice, &room_id).await);
+    // The parked message is retried on a task of its own as each commit
+    // lands; give it a moment.
+    for _ in 0..50 {
+        bob.photon().retry_future_for_testing(&room_id).await;
+        if timeline_bodies(&bob, &room_id).await.last().is_some_and(|b| b == "you there?") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(timeline_bodies(&bob, &room_id).await.last().unwrap(), "you there?");
+    let ruling = bob.photon().ruling_for_testing(&room_id).await;
+    assert_eq!(
+        ruling.map(|(index, _)| index),
+        Some(4),
+        "add, garbage, rotation, garbage, rotation"
+    );
+
+    // Bob is on the tip and commits.
+    rotate(&bob, &room_id).await;
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(4));
+    deliver(&server, &queue, &alice).await;
+    assert_eq!(group(&alice, &room_id).await.0, 4);
+}
+
+/// In a sequenced room a member that adds a leaf no device signed for
+/// does not split the group. The others apply the commit anyway, so that
+/// all members hold the same state whatever each can see of the device
+/// list, accept nothing from the planted leaf, and remove it at the next
+/// reconcile.
+#[async_test]
+async fn test_a_vanilla_mls_planted_leaf_is_followed_and_removed() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, _arbiter) = joined_pair_in(&server, &queue, true).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+    let mut both = vec![device(&alice), device(&bob)];
+    both.sort();
+
+    // Bob plants a leaf in alice's name under a key of his own.
+    let alices_device = bob
+        .encryption()
+        .get_device(alice.user_id().unwrap(), alice.device_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    bob.photon().commit_forged_add_for_testing(&room_id, &alices_device).await.unwrap();
+    assert_eq!(group(&bob, &room_id).await.0, 2);
+    let refusals = alice.photon().refusals_for_testing();
+    deliver(&server, &queue, &alice).await;
+    assert_eq!(alice.photon().refusals_for_testing(), refusals + 1);
+    // Followed: alice is at bob's epoch, with the planted leaf in the tree.
+    // (Unless the reconcile her refusal starts, on a task of its own, got
+    // there first: then it is gone already.)
+    let (epoch, members) = group(&alice, &room_id).await;
+    if epoch == 2 {
+        assert_eq!(members.len(), 3);
+    } else {
+        assert_eq!((epoch, members), (3, both.clone()));
+    }
+
+    // Her reconcile removes it; bob follows.
+    alice.photon().reconcile(&room_id).await.unwrap();
+    assert_eq!(group(&alice, &room_id).await, (3, both.clone()));
+    deliver(&server, &queue, &bob).await;
+    assert_eq!(group(&bob, &room_id).await, (3, both));
+    send(&alice, &room_id, "clean again").await;
+    deliver(&server, &queue, &bob).await;
+    assert_eq!(timeline_bodies(&bob, &room_id).await.last().unwrap(), "clean again");
+}
+
+/// In a sequenced room a member that commits on a stale base without
+/// reading the log, to displace the tip, displaces nothing. The arbiter
+/// logs the commit, everyone else skips it because it does not apply to
+/// their epoch, and the room carries on without that member, which is left
+/// on a branch of its own.
+#[async_test]
+async fn test_a_vanilla_mls_stale_commit_clobbers_nothing() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, carl, room_id, _arbiter) = joined_trio_in(&server, &queue, true).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+    let e2 = extremities(&alice, &room_id).await;
+
+    rotate(&alice, &room_id).await;
+    let e3 = extremities(&alice, &room_id).await;
+    assert_eq!(lose(&queue, &carl), 1, "carl does not see alice's commit");
+    // Carl commits on epoch 2 regardless.
+    carl.photon().set_ignore_log_for_testing(true);
+    rotate(&carl, &room_id).await;
+    assert_eq!(group(&carl, &room_id).await.0, 3, "merged his own, on a branch of his own");
+    assert_ne!(extremities(&carl, &room_id).await, e2);
+    assert_ne!(extremities(&carl, &room_id).await, e3);
+
+    // Bob hears both: alice's applies, carl's does not.
+    assert_eq!(deliver(&server, &queue, &bob).await, 2);
+    assert_eq!(extremities(&bob, &room_id).await, e3);
+    assert_eq!(group(&bob, &room_id).await.0, 3);
+    deliver(&server, &queue, &alice).await;
+    assert_eq!(extremities(&alice, &room_id).await, e3);
+    // Carl's entry reached them under an epoch they had left, so it waited
+    // for a read of the log, which skips it.
+    for client in [&alice, &bob] {
+        client.photon().pull_log_for_testing(&room_id).await;
+        let ruling = client.photon().ruling_for_testing(&room_id).await;
+        assert_eq!(ruling.map(|(index, _)| index), Some(3), "both entries noted");
+        assert_eq!(group(client, &room_id).await.0, 3);
+    }
+
+    // The room carries on; carl is left on a branch nobody else holds.
+    rotate(&alice, &room_id).await;
+    deliver(&server, &queue, &bob).await;
+    assert_eq!(extremities(&bob, &room_id).await, extremities(&alice, &room_id).await);
+    assert_eq!(group(&bob, &room_id).await.0, 4);
+    send(&alice, &room_id, "without carl").await;
+    deliver(&server, &queue, &bob).await;
+    assert_eq!(timeline_bodies(&bob, &room_id).await.last().unwrap(), "without carl");
+    deliver(&server, &queue, &carl).await;
+    assert_ne!(extremities(&carl, &room_id).await, extremities(&alice, &room_id).await);
+}
+
+/// A member of a sequenced room that lacks an event the logged commit
+/// is built on cannot apply that commit yet (it is parked until its
+/// parents arrive). It commits nothing meanwhile: its commit would be on
+/// the epoch the room has left, and the arbiter would log it all the same.
+#[async_test]
+async fn test_a_vanilla_mls_member_with_a_parked_log_entry_does_not_commit() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, _arbiter) = joined_pair_in(&server, &queue, true).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+    let e1 = extremities(&bob, &room_id).await;
+
+    send(&alice, &room_id, "bob never hears this").await;
+    rotate(&alice, &room_id).await;
+    assert_eq!(lose(&queue, &bob), 2, "the message and the commit after it");
+    let logged = alice.photon().ruling_for_testing(&room_id).await.map(|(index, _)| index);
+
+    // Bob reads alice's commit in the log, and cannot apply it.
+    rotate(&bob, &room_id).await;
+    assert_eq!(extremities(&bob, &room_id).await, e1, "no commit of his own");
+    assert_eq!(group(&bob, &room_id).await.0, 1);
+    alice.photon().pull_log_for_testing(&room_id).await;
+    let now = alice.photon().ruling_for_testing(&room_id).await.map(|(index, _)| index);
+    assert_eq!(now, logged, "and nothing logged");
+}
+
+/// A sequenced room refuses a kick while the arbiter is unreachable:
+/// nobody could commit the removal, so the kicked user's leaf would go on
+/// decrypting. Messages still flow, and once the arbiter is back the kick
+/// and its commit go through.
+#[async_test]
+async fn test_a_kick_without_the_arbiter_is_refused_rather_than_leak() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_in(&server, &queue, true).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob]).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+
+    let kicked =
+        cut_off(&arbiter, &alice, alice_room.kick_user(bob.user_id().unwrap(), None)).await;
+    assert!(kicked.is_err(), "membership is frozen");
+    assert_eq!(group(&alice, &room_id).await.1.len(), 2, "bob stays, in state and group");
+    send(&alice, &room_id, "still chatting").await;
+    assert_eq!(deliver(&server, &queue, &bob).await, 1);
+    assert_eq!(timeline_bodies(&bob, &room_id).await.last().unwrap(), "still chatting");
+
+    alice_room.kick_user(bob.user_id().unwrap(), None).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    assert_eq!(group(&alice, &room_id).await.0, 2);
+    send(&alice, &room_id, "secret").await;
+    deliver(&server, &queue, &bob).await;
+    assert!(!timeline_bodies(&bob, &room_id).await.iter().any(|b| b == "secret"));
+    assert_eq!(bobs_group(&bob, &room_id).await, None);
+}
+
+/// A member that has received a kick but not yet the commit removing the
+/// kicked user's leaf does not send in between, since it would encrypt to
+/// that leaf. It sends once the commit has arrived.
+#[async_test]
+async fn test_a_kick_received_before_its_commit_holds_sending_until_the_commit() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, carl, room_id, _arbiter) = joined_trio_in(&server, &queue, true).await;
+    let _traffic = capture_all(&server, &queue, &[&alice, &bob, &carl]).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+
+    alice_room.kick_user(&bob.user_id().unwrap().to_owned(), None).await.unwrap();
+    assert!(deliver(&server, &queue, &carl).await >= 1, "the kick");
+    let carl_room = carl.get_room(&room_id).unwrap();
+    let held = carl_room.send(RoomMessageEventContent::text_plain("to whom?")).await;
+    assert!(held.is_err(), "bob's leaf is still in carl's group");
+
+    alice.photon().reconcile(&room_id).await.unwrap();
+    deliver(&server, &queue, &carl).await;
+    send(&carl, &room_id, "to alice").await;
+    deliver(&server, &queue, &alice).await;
+    assert_eq!(timeline_bodies(&alice, &room_id).await.last().unwrap(), "to alice");
 }

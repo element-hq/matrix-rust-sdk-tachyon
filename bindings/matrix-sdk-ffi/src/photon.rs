@@ -33,10 +33,20 @@ impl Client {
     /// Create a photon room and return its id. Invite, join, send and kick
     /// then work through the ordinary room APIs.
     pub async fn photon_create_room(&self, name: Option<String>) -> Result<String, ClientError> {
+        self.photon_create_room_with(name, false).await
+    }
+
+    /// [`Self::photon_create_room`], sequenced for vanilla MLS if
+    /// `vanilla_mls` (no forks; membership frozen without the arbiter).
+    pub async fn photon_create_room_with(
+        &self,
+        name: Option<String>,
+        vanilla_mls: bool,
+    ) -> Result<String, ClientError> {
         let room_id = self
             .inner
             .photon()
-            .create_room(name.as_deref())
+            .create_room_with(name.as_deref(), vanilla_mls)
             .await
             .map_err(matrix_sdk::Error::from)?;
         Ok(room_id.to_string())
