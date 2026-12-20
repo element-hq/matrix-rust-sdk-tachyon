@@ -85,6 +85,10 @@ impl Photon {
         if let Err(error) = self.admit_verified().await {
             warn!(?error, "hadron: could not let our verified devices in");
         }
+        #[cfg(feature = "experimental-fermion")]
+        if let Err(error) = self.age_leaf_keys().await {
+            warn!(?error, "hadron: could not age our leaf's keys");
+        }
         Ok(())
     }
 

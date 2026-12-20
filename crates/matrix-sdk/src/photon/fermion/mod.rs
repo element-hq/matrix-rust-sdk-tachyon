@@ -231,6 +231,12 @@ pub(crate) struct Epochs {
     /// parent is (see [`Epochs::sealed_by`]).
     #[serde(default)]
     pub(crate) external: Vec<DmlsEpoch>,
+    /// Hadron, one leaf per user: the recent epochs whose commit moved its
+    /// author's leaf to another key, with the leaf's identity after. Where
+    /// branches differ in how lately a user's homeserver witnessed their
+    /// leaf's move, the fork goes to the later (see [`Epochs::winner`]).
+    #[serde(default)]
+    pub(crate) moved: Vec<(DmlsEpoch, Vec<u8>)>,
 }
 
 /// A verified ruling, as [`Epochs::rulings`] keeps it.
@@ -266,6 +272,7 @@ impl Epochs {
             vanilla: false,
             unaccepted: Vec::new(),
             external: Vec::new(),
+            moved: Vec::new(),
             current,
             siblings: Vec::new(),
             past: Vec::new(),
@@ -299,24 +306,60 @@ impl Epochs {
     /// arbiter heard of first, by the lowest ruling index of any commit on
     /// the branch since the fork point (so a late commit on an old epoch
     /// cannot unseat a branch ruled long before it); a branch without a
-    /// ruling loses to any with one. Between those, the lowest epoch id.
+    /// ruling loses to any with one. Between those, a branch on which some
+    /// user's leaf was moved with their homeserver's witness beats one
+    /// where it was not, or was witnessed earlier: the witnessed move is by
+    /// a device that was still logged in, and the other branch is where
+    /// one that was removed can still write. Then the lowest epoch id.
     pub(crate) fn winner(&self) -> &DmlsEpoch {
         let chains: Vec<Vec<&DmlsEpoch>> = std::iter::once(&self.current)
             .chain(&self.siblings)
             .map(|e| self.ancestry(e))
             .collect();
         let shared = |e: &DmlsEpoch| chains.iter().all(|c| c.contains(&e));
+        // Each branch's latest witness, by user, of the moves made on it
+        // since the fork.
+        let witnessed: Vec<BTreeMap<OwnedUserId, u64>> = match self.moved.is_empty() {
+            true => Vec::new(),
+            false => chains
+                .iter()
+                .map(|chain| {
+                    let mut latest = BTreeMap::new();
+                    for (epoch, identity) in &self.moved {
+                        if chain.contains(&epoch)
+                            && !shared(epoch)
+                            && let Some((user, index)) = witnessed(identity)
+                        {
+                            let held = latest.entry(user).or_insert(index);
+                            *held = (*held).max(index);
+                        }
+                    }
+                    latest
+                })
+                .collect(),
+        };
+        let outranked = |own: usize| {
+            witnessed.iter().enumerate().any(|(other, theirs)| {
+                other != own
+                    && theirs.iter().any(|(user, index)| witnessed[own].get(user) < Some(index))
+            })
+        };
         chains
             .iter()
-            .min_by_key(|chain| {
+            .enumerate()
+            .min_by_key(|(at, chain)| {
                 let first = chain
                     .iter()
                     .take_while(|e| !shared(e))
                     .filter_map(|e| self.ruling_index(e))
                     .min();
-                (first.unwrap_or(u64::MAX), chain[0].clone())
+                (
+                    first.unwrap_or(u64::MAX),
+                    !witnessed.is_empty() && outranked(*at),
+                    chain[0].clone(),
+                )
             })
-            .map(|chain| chain[0])
+            .map(|(_, chain)| chain[0])
             .expect("the current epoch is always an extremity")
     }
 
@@ -356,6 +399,20 @@ impl Epochs {
     /// of one of ours).
     pub(crate) fn knows(&self, epoch: &DmlsEpoch) -> bool {
         self.holds(epoch) || self.started.iter().any(|(e, _, _)| e == epoch)
+    }
+
+    /// The epoch the commit `event_id` started, if we remember it.
+    pub(crate) fn epoch_opened_by(&self, event_id: &EventId) -> Option<DmlsEpoch> {
+        self.opened.iter().find(|(_, id)| id == event_id).map(|(epoch, _)| epoch.clone())
+    }
+
+    /// Hadron: record that the commit that started `epoch` left its
+    /// author's shared leaf under another key, as `identity`.
+    pub(crate) fn note_moved(&mut self, epoch: DmlsEpoch, identity: Vec<u8>) {
+        if self.moved.len() >= APPLIED {
+            self.moved.remove(0);
+        }
+        self.moved.push((epoch, identity));
     }
 
     /// Hadron: record that an external commit started `epoch`.
@@ -584,6 +641,13 @@ impl Mls {
         moved
     }
 
+    /// Forget keys our leaf signed with (by their public halves): what
+    /// was sealed to their inbox keys is opened by nobody from here on.
+    pub(crate) fn drop_leaf_keys(&mut self, keys: &[Vec<u8>]) {
+        self.leaf_keys.retain(|(key, _)| !keys.iter().any(|gone| gone == key.public()));
+        self.leaf_keys_dirty = true;
+    }
+
     /// Our leaf's key changed, so a device that left may hold the private
     /// halves of every KeyPackage published so far: they go a grace period
     /// from now (a Welcome on its way still opens), not with their
@@ -619,7 +683,7 @@ impl Mls {
         let signature =
             self.signer.sign(signed.as_bytes()).map_err(|e| mls_err(format!("{e:?}")))?;
         let signature = ruma::serde::Base64::new(signature);
-        identity.chain.push(Link { key: key.clone(), signature, pin });
+        identity.chain.push(Link { key: key.clone(), signature, pin, witness: None });
         identity.key = key;
         Ok((signer, serde_json::to_vec(&identity)?))
     }
@@ -1108,6 +1172,8 @@ pub(crate) struct State {
     pub(crate) unvetted: std::sync::atomic::AtomicBool,
     /// The devices we let into our device group this session.
     pub(crate) admitted: std::sync::Mutex<BTreeSet<OwnedDeviceId>>,
+    /// Our leaf's key is being changed (`Photon::rekey_leaves`).
+    pub(crate) rekeying: std::sync::atomic::AtomicBool,
     /// The rooms whose leaf we asked our other devices for, and when.
     leaf_asked: Mutex<HashMap<OwnedRoomId, ruma::time::Instant>>,
     /// The signatures of the sealed messages taken in of late: one is
@@ -1158,6 +1224,14 @@ pub(crate) struct State {
     /// How long a fallback KeyPackage's bundle outlives its successor's
     /// upload.
     key_package_grace_ms: AtomicU64,
+    /// How long our leaf signs with one key before it is changed, and how
+    /// long a key it no longer signs with anywhere is kept
+    /// (`Photon::age_leaf_keys`).
+    pub(crate) leaf_key_life_ms: AtomicU64,
+    pub(crate) leaf_key_grace_ms: AtomicU64,
+    /// The homeservers whose keys we asked for this session, to judge
+    /// their witnesses by ([`WITNESS_KEYS`]).
+    pub(crate) witness_asked: std::sync::Mutex<BTreeSet<OwnedServerName>>,
     /// Rooms with a delayed reconcile pending: one at a time per room.
     delayed: Mutex<BTreeSet<OwnedRoomId>>,
     /// How many forks in a row we resolved in each room without seeing it
@@ -1188,6 +1262,7 @@ impl Default for State {
             shared_leaf: Default::default(),
             unvetted: Default::default(),
             admitted: Default::default(),
+            rekeying: Default::default(),
             leaf_asked: Default::default(),
             sealed_seen: Default::default(),
             reply_keys: Default::default(),
@@ -1209,6 +1284,9 @@ impl Default for State {
             commit_delay_ms: AtomicU64::new(10_000),
             retire_ms: AtomicU64::new(RETIRE_MS),
             key_package_grace_ms: AtomicU64::new(KEY_PACKAGE_GRACE_MS),
+            leaf_key_life_ms: AtomicU64::new(shared::LEAF_KEY_LIFE_MS),
+            leaf_key_grace_ms: AtomicU64::new(shared::LEAF_KEY_GRACE_MS),
+            witness_asked: Default::default(),
             delayed: Default::default(),
             restless: Default::default(),
             server_keys: Default::default(),
@@ -1326,7 +1404,42 @@ pub(crate) struct Link {
     /// key that was). Signed for by the key before, with the link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<crate::photon::identity::SuccessionKey>,
+    /// The user's homeserver's word that a session of theirs, logged in
+    /// then, moved the leaf to this key. Not signed for by the key before
+    /// (it is asked for after): see [`Identity::outranks`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<Witness>,
 }
+
+/// A homeserver's signed word (its federation key, as a [`Ruling`]) that a
+/// session of `user_id`'s, logged in at the time, said `statement`; the
+/// `index` counts what it has witnessed for that user, so a later one is
+/// by a session that was still logged in later. What a device that was
+/// logged out, and kept its keys, cannot get.
+///
+/// [`Ruling`]: arbiter::Ruling
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Witness {
+    /// The user whose session asked.
+    pub user_id: OwnedUserId,
+    /// What it said.
+    pub statement: String,
+    /// The server's count of what it witnessed for the user.
+    pub index: u64,
+    /// The signatures, by server and key id.
+    pub signatures: BTreeMap<OwnedServerName, BTreeMap<String, String>>,
+    /// The rest (`ts`), covered by the signatures.
+    #[serde(flatten)]
+    pub rest: BTreeMap<String, serde_json::Value>,
+}
+
+type ServerKeys = BTreeMap<OwnedServerName, Vec<vodozemac::Ed25519PublicKey>>;
+/// Homeservers' keys, for judging witnesses where nothing can be fetched
+/// (`Photon::note_witness_keys` adds to it, never takes away). Public,
+/// and every client's in the process.
+pub(crate) static WITNESS_KEYS: std::sync::LazyLock<std::sync::Mutex<ServerKeys>> =
+    std::sync::LazyLock::new(Default::default);
+
 impl Identity {
     /// The keys of a shared leaf's line, the self-signing key's first.
     fn lineage(&self) -> Vec<Vec<u8>> {
@@ -1343,6 +1456,53 @@ impl Identity {
     /// own keys named ([`Link::pin`]), else the one that vouched for it.
     pub(crate) fn pin(&self) -> Option<&crate::photon::identity::SuccessionKey> {
         self.chain.iter().rev().find_map(|link| link.pin.as_ref()).or(self.succession_key.as_ref())
+    }
+
+    /// What the user's homeserver signs for the link at `at` in the chain.
+    pub(crate) fn link_statement(&self, at: usize) -> Option<String> {
+        let link = self.chain.get(at)?;
+        let generation = u32::try_from(at + 1).ok()?;
+        let next = link.key.encode();
+        Some(crate::photon::identity::leaf_link(&self.user_id, self.recovery, generation, &next))
+    }
+
+    /// The latest witness the user's homeserver gave any link from `from`
+    /// on, by its count: only ones that verify, by keys we hold for it.
+    fn witnessed_from(&self, from: usize) -> Option<u64> {
+        let server = self.user_id.server_name();
+        let keys = WITNESS_KEYS.lock().unwrap().get(server).cloned().unwrap_or_default();
+        (from..self.chain.len())
+            .filter_map(|at| {
+                let witness = self.chain[at].witness.as_ref()?;
+                (witness.user_id == self.user_id
+                    && Some(&witness.statement) == self.link_statement(at).as_ref()
+                    && arbiter::signed_by(witness, server, &keys))
+                .then_some(witness.index)
+            })
+            .max()
+    }
+
+    /// Whether this line and `old` part ways at a key both come from, and
+    /// the user's homeserver witnessed this one later than `old` (or `old`
+    /// not at all) after that. Each side's first key after the parting was
+    /// signed for by the key they share, so both were the user's devices
+    /// once; the one still logged in later is the one that was not
+    /// removed.
+    // Shortcut: a homeserver that will witness for a removed device gives
+    // it the leaf: it is trusted for this, as for its device list.
+    fn outranks(&self, old: &Identity) -> bool {
+        let (ours, theirs) = (self.lineage(), old.lineage());
+        let shared = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+        if self.recovery != old.recovery
+            || shared == 0
+            || shared == ours.len()
+            || shared == theirs.len()
+        {
+            return false;
+        }
+        // (The lineage starts with the line's first key: link `shared - 1`
+        // is each side's first after the parting.)
+        self.witnessed_from(shared - 1) > old.witnessed_from(shared - 1)
     }
 
     /// Whether `self`, of a later recovery than `old`, may replace it: the
@@ -1382,6 +1542,15 @@ pub(crate) fn succeeds(old: &Credential, new: &Credential) -> bool {
     old.key == new.key
         || new.lineage().iter().any(|key| key == old.key.as_bytes())
         || new.recovers(&old)
+        || new.outranks(&old)
+}
+
+/// The user of the shared leaf `identity` (JSON) and the latest witness
+/// their homeserver gave its line, if any that verifies.
+fn witnessed(identity: &[u8]) -> Option<(OwnedUserId, u64)> {
+    let identity: Identity = serde_json::from_slice(identity).ok()?;
+    let index = identity.witnessed_from(0)?;
+    Some((identity.user_id, index))
 }
 
 /// Whether a member whose events a shared leaf of identity `old` (JSON)
@@ -2411,6 +2580,93 @@ mod tests {
         assert!(!succeeds(&recovered, &leaf(7, &[], 9, Some("ours"))), "an earlier recovery");
         assert!(!succeeds(&recovered, &leaf(7, &[], 11, Some("theirs"))), "another's key");
         assert!(!succeeds(&recovered, &leaf(1, &[2], 0, None)), "what it replaced");
+    }
+
+    /// Two lines from one key: the one the user's homeserver witnessed
+    /// later takes the leaf from the other ([`Identity::outranks`]).
+    #[test]
+    fn a_line_the_homeserver_witnessed_later_takes_the_leaf() {
+        use ruma::serde::Base64;
+        let server = ruma::server_name!("witness.test");
+        let user = user_id!("@bob:witness.test");
+        let signer = vodozemac::Ed25519SecretKey::new();
+        WITNESS_KEYS.lock().unwrap().insert(server.to_owned(), vec![signer.public_key()]);
+        let key = |n: u8| -> Base64 { Base64::new(vec![n; 32]) };
+        let witness = |by: &vodozemac::Ed25519SecretKey, statement: String, index: u64| {
+            let object =
+                serde_json::json!({"user_id": user, "statement": statement, "index": index});
+            let canonical = ruma::canonical_json::to_canonical_value(&object).unwrap().to_string();
+            let signature = by.sign(canonical.as_bytes()).to_base64();
+            serde_json::json!({
+                "user_id": user, "statement": statement, "index": index,
+                "signatures": {server.as_str(): {"ed25519:a": signature}},
+            })
+        };
+        // A line of keys from key 1, each link with the witness `said`
+        // gives it (by its place in the chain and its key).
+        let leaf = |moved: &[u8], said: &dyn Fn(u32, &Base64) -> Option<serde_json::Value>| {
+            let chain: Vec<_> = moved
+                .iter()
+                .zip(1u32..)
+                .map(|(n, generation)| {
+                    let mut link = serde_json::json!({"key": key(*n), "signature": ""});
+                    if let Some(witness) = said(generation, &key(*n)) {
+                        link["witness"] = witness;
+                    }
+                    link
+                })
+                .collect();
+            let identity = serde_json::json!({
+                "user_id": user,
+                "device_id": SHARED,
+                "key": key(*moved.last().unwrap()),
+                "cert": {"key": key(1).encode(), "self_signing_key": null, "signature": ""},
+                "generation": moved.len(),
+                "chain": chain,
+            });
+            Credential::from(BasicCredential::new(serde_json::to_vec(&identity).unwrap()))
+        };
+        let statement = |generation: u32, key: &Base64| {
+            crate::photon::identity::leaf_link(user, 0, generation, &key.encode())
+        };
+        let signer = &signer;
+        let at = |index: u64| {
+            move |generation: u32, key: &Base64| {
+                (generation == 2).then(|| witness(signer, statement(generation, key), index))
+            }
+        };
+        let none = |_: u32, _: &Base64| None;
+        // The devices that stayed moved the leaf from key 2 to key 3, and
+        // their homeserver saw it; the one that left moves it to key 4.
+        let stayed = leaf(&[2, 3], &at(8));
+        let left = leaf(&[2, 4], &none);
+        assert!(succeeds(&left, &stayed), "the witnessed line takes the leaf");
+        assert!(!succeeds(&stayed, &left), "and does not give it back");
+        // A witness the device that left got while it was logged in is an
+        // earlier one.
+        let stashed = leaf(&[2, 4], &at(7));
+        assert!(succeeds(&stashed, &stayed));
+        assert!(!succeeds(&stayed, &stashed));
+        // Neither witnessed: neither gives way.
+        let unseen = leaf(&[2, 3], &none);
+        assert!(!succeeds(&left, &unseen) && !succeeds(&unseen, &left));
+        // A witness counts only for the link it was given for, by the
+        // user's own homeserver.
+        let borrowed = leaf(&[2, 4], &|generation, _| {
+            (generation == 2).then(|| witness(signer, statement(2, &key(3)), 9))
+        });
+        assert!(!succeeds(&stayed, &borrowed), "a witness for another key");
+        let forged = leaf(&[2, 4], &|generation, key| {
+            let other = vodozemac::Ed25519SecretKey::new();
+            (generation == 2).then(|| witness(&other, statement(generation, key), 9))
+        });
+        assert!(!succeeds(&stayed, &forged), "another server's signature");
+        // Where the lines parted is what counts: a witness from before is
+        // both sides'.
+        let early = leaf(&[2, 4], &|generation, key| {
+            (generation == 1).then(|| witness(signer, statement(generation, key), 9))
+        });
+        assert!(!succeeds(&stayed, &early), "a witness from before they parted");
     }
 
     #[test]
