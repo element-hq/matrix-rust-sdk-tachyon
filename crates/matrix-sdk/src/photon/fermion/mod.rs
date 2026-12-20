@@ -1473,6 +1473,8 @@ pub mod hadron;
 pub mod inbox;
 pub mod keys;
 pub mod member;
+#[cfg(test)]
+mod membership_model;
 pub mod shared;
 pub mod transport;
 

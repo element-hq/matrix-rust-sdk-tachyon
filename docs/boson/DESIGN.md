@@ -605,7 +605,34 @@ Code, under `crates/matrix-sdk/src/photon/fermion/`:
 | `member.rs` | fermion, boson | Welcomes; applying commits in DAG order; validation at the merge point |
 | `arbiter.rs` | boson | Reconcile and commit; reports, rulings and their verification; the sequenced log |
 
-The seal is in `photon/dag.rs` (`docs/photon/DESIGN.md` §6).
+The seal is in `photon/dag.rs` (`docs/photon/DESIGN.md` §6). It is model
+checked against the implementation (`tests/photon_model.rs`): real DAGs
+are driven through every interleaving of small scenarios, and convergence
+and the seal's guarantee are checked in each state reached. It covers
+a handful of scenarios with three or four members, not the rule in
+general, and not the MLS group, signatures or the store. Fork resolution
+is checked the same way (`photon/fermion/epochs_model.rs`): three
+members' real epoch sets through every order of three commits and an
+honest arbiter's rulings, for agreement between members who know the
+same, one extremity after a resolution, and the winner being on the
+branch ruled first. Refused commits and a dishonest arbiter are not in
+that model. Whether a commit is refused is decided by one pure
+function of what was read from the group, the commit and the room's
+state (`member.rs`, `judge`), and what it guarantees of a commit it lets
+through (no device twice in the group, nothing unwanted added, nothing
+wanted removed) is checked over every commit on a group of up to three
+leaves (`photon/fermion/commit_model.rs`). An external commit that carries an add is refused
+there as well as by the MLS library. What a
+reconcile changes and what a commit resolves are pure functions too
+(`difference`, `Epochs::resolved_from`), and the same file model checks
+the three with real epoch sets: members who learn of an invite and a
+kick at different times, commit and judge on what they know. Once
+everyone knows everything and nobody has a reason to commit, the wanted
+members are on one epoch whose group is the wanted devices (1.5 million
+states, bounded at four commits). This model found the split that
+mending (§3.3) closes; the model has no soft-failure, and the two
+integration tests named `..._split_the_group` cover that with real
+clients.
 
 **The MLS library** is a fork of OpenMLS, `element-hq/openmls-dmls`. What
 it adds to RFC 9420 as OpenMLS implements it: one storage partition per
