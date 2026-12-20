@@ -145,6 +145,7 @@ matrix-sdk-test-utils = { path = "testing/matrix-sdk-test-utils", version = "0.2
 matrix-sdk-ui = { path = "crates/matrix-sdk-ui", version = "0.21.0", default-features = false }
 matrix-sdk-portable-atproto = { path = "crates/matrix-sdk-portable-atproto", version = "0.21.0" }
 matrix-sdk-portable-fs = { path = "crates/matrix-sdk-portable-fs", version = "0.21.0" }
+matrix-sdk-portable-iroh = { path = "crates/matrix-sdk-portable-iroh", version = "0.21.0" }
 matrix-sdk-portable-xmpp = { path = "crates/matrix-sdk-portable-xmpp", version = "0.21.0" }
 matrix-sdk-search = { path = "crates/matrix-sdk-search", version = "0.21.0" }
 
@@ -256,3 +257,7 @@ lto = false
 [patch.crates-io]
 async-compat = { git = "https://github.com/element-hq/async-compat", rev = "5a27c8b290f1f1dcfc0c4ec22c464e38528aa591" }
 const_panic = { git = "https://github.com/jplatte/const_panic", rev = "e0b317a9a7bde2d48a7d15b6a60d70e4a41d3b5f" }
+
+[workspace.metadata.xtask]
+swift_features = "sentry,experimental-iroh,experimental-hadron-pq"
+kotlin_features = "sentry,experimental-x509-identity-verification,experimental-iroh,experimental-hadron-pq"
