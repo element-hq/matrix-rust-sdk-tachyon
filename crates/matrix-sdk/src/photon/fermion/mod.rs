@@ -2886,7 +2886,7 @@ impl Photon {
     /// Whether the room is our device group
     /// (`docs/hadron/VIRTUAL_CLIENTS.md` §3.1): a room of our making, typed
     /// [`shared::DEVICES_TYPE`], whose group holds one leaf per device.
-    pub(crate) async fn is_device_group(&self, room_id: &RoomId) -> bool {
+    pub async fn is_device_group(&self, room_id: &RoomId) -> bool {
         if !self.shared_leaf() {
             return false;
         }
