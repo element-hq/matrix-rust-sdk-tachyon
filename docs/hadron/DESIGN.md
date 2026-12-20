@@ -177,6 +177,13 @@ Detail and threat model: `docs/boson/DESIGN.md`.
   identity, or a room we do not hold yet), or several members do, of
   whom the one it serves is taken (locators are self-asserted,
   `KNOWN_ISSUES.md`). **built**
+  self-signing key's certificate for it, as a shared leaf carries its
+  chain. Where cross-signing is required, the leaf is taken only if the
+  certificate chains to a master key the room names its user by: not on
+  the identity a homeserver serves for them, and not on trust where
+  their devices cannot be seen (G1). A member with no cross-signing
+  identity gets no leaf, and a device of our own that is not
+  cross-signed is neither asked for anything nor let into the device
 - Every event is signed by a *signing key* the sender's own member event
   delegates (the creator's is in the create event too). A relayed event
   is its sender's only by that signature. **built**
@@ -578,19 +585,17 @@ Nobody can tell that device which device group is the user's, so it
 joins none: it **starts a new device group**, saves it, and names it in
 secret storage for the next login. A device that
 comes back later finds its leaf replaced by a device it shares no device
-group with, and asks to be let back in (`Return`): it signs with the
-leaf keys it holds. The recovering device lets it in if one of them is
-the key a room's leaf was under when the recovery replaced it, and
-answers (`Returned`) with its device group and a signature by the leaf's
-new key. The returning device checks that key is on a line its own gives
-way to (§6.3, so the user's succession key vouched for it), trusts that
-device from then on, joins its device group and takes the leaf from it.
-No user action; a device that had left the account before the recovery
-holds no such key and stays out. **built**; **shortcut**: rooms move to
-a new leaf key one by one when a device leaves, so a device that left
-shortly before a recovery may hold a key some room was still under; and
-a server that rolls a room back (within what members still hold) can
-make an older key the one replaced (`INVARIANTS.md` S11, R8). The
+group with, and asks to be let back in (`Return`). The recovering device
+lets it in only once **the user has verified it from the recovering
+device**, and then answers (`Returned`) with its device group and a
+signature by the leaf's new key. The returning device checks that key is
+on a line its own gives way to (§6.3, so the user's succession key
+vouched for it), trusts that device from then on, joins its device group
+and takes the leaf from it. Until the user verifies it, the returning
+device holds no leaf and can neither read nor send. Holding a key the
+recovery replaced lets nobody in: a device removed before the recovery
+may hold one (rooms move to a new leaf key one by one, and a server can
+roll a saved room back, `INVARIANTS.md` S11, R8). **built**. The
 request is sent again at each resync until the leaf is held.
 
 Rooms are saved when one is joined or made as well as at each resync,

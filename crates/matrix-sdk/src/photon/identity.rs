@@ -295,6 +295,39 @@ pub(crate) fn leaf_cert(
     Some(certify(&label, user, &self_signing, self_signing_key, key.to_base64()))
 }
 
+/// The label under which the key of a device's own MLS leaf is certified.
+#[cfg(feature = "experimental-fermion")]
+const DEVICE_LEAF_LABEL: &str = "hadron.device_leaf";
+
+/// The certificate binding `key`, the key of the MLS leaf of `user`'s
+/// `device`, to their master key, as [`leaf_cert`] does a shared leaf's.
+/// With it a leaf is checked against the master key a room names its user
+/// by, whatever identity a homeserver serves for them.
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn device_leaf_cert(
+    user: &UserId,
+    device: &ruma::DeviceId,
+    seed: &str,
+    self_signing_key: Value,
+    key: &Ed25519PublicKey,
+) -> Option<Delegation> {
+    let self_signing = Ed25519SecretKey::from_base64(seed).ok()?;
+    let label = format!("{DEVICE_LEAF_LABEL}|{device}");
+    Some(certify(&label, user, &self_signing, self_signing_key, key.to_base64()))
+}
+
+/// The leaf key [`device_leaf_cert`] certifies for `user`'s `device`, if
+/// the chain from `master` verifies.
+#[cfg(feature = "experimental-fermion")]
+pub(crate) fn device_leaf_key_of(
+    user: &UserId,
+    device: &ruma::DeviceId,
+    master: &Ed25519PublicKey,
+    delegation: Delegation,
+) -> Option<Ed25519PublicKey> {
+    chained(&format!("{DEVICE_LEAF_LABEL}|{device}"), user, master, delegation)
+}
+
 #[cfg(feature = "experimental-fermion")]
 const SUCCESSION_LABEL: &str = "hadron.succession_key";
 
@@ -1099,7 +1132,23 @@ impl super::Photon {
         room_id: &ruma::RoomId,
         user: &UserId,
     ) -> Result<Option<Ed25519PublicKey>> {
-        let keys = self
+        let keys = self.masters_named(room_id, user).await?;
+        if let [key] = keys[..] {
+            return Ok(Some(key));
+        }
+        let served = self.master_key(user).await?;
+        Ok(served.filter(|key| keys.is_empty() || keys.contains(key)))
+    }
+
+    /// The master keys of the members whose locators include `user` in the
+    /// room's state: nothing of a homeserver's.
+    #[cfg(feature = "experimental-fermion")]
+    pub(crate) async fn masters_named(
+        &self,
+        room_id: &ruma::RoomId,
+        user: &UserId,
+    ) -> Result<Vec<Ed25519PublicKey>> {
+        Ok(self
             .with_dag(room_id, |dag| {
                 Ok(member_locators(dag)?
                     .iter()
@@ -1108,12 +1157,7 @@ impl super::Photon {
                     .collect::<Vec<_>>())
             })
             .await?
-            .unwrap_or_default();
-        if let [key] = keys[..] {
-            return Ok(Some(key));
-        }
-        let served = self.master_key(user).await?;
-        Ok(served.filter(|key| keys.is_empty() || keys.contains(key)))
+            .unwrap_or_default())
     }
 
     /// Our member id: that of our master key, or our mxid if we have no

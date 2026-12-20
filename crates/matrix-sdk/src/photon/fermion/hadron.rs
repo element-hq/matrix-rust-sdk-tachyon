@@ -385,15 +385,9 @@ impl Photon {
                 None => return Err(mls_err("could not make a leaf the room would take")),
             }
         };
-        let (commit, number, epoch, replaced) = built;
+        let (commit, number, epoch) = built;
         if !devices {
             self.require_pin().await?;
-        }
-        // We replaced a leaf of ours whose key we did not hold: remember
-        // that key, so the devices that held it can prove it and be let
-        // back in (`on_return`).
-        if let Some(key) = replaced.filter(|_| fresh) {
-            self.note_replaced(key).await?;
         }
         let names = (ticket.name.clone(), commit_name(&commit));
         let admit = admit.flatten();
@@ -403,9 +397,8 @@ impl Photon {
         .await
     }
 
-    /// Build the external commit: its bytes, its epoch number and id, and
-    /// the signature key of the leaf of ours it replaced, if any. `None`
-    /// if our leaf would replace one it does not succeed.
+    /// Build the external commit: its bytes and its epoch number and id.
+    /// `None` if our leaf would replace one it does not succeed.
     #[allow(clippy::too_many_arguments)]
     async fn external_commit_with(
         &self,
@@ -415,7 +408,7 @@ impl Photon {
         me: &UserId,
         base: &DmlsEpoch,
         admit: Option<&Option<super::shared::Admit>>,
-    ) -> Result<Option<(Vec<u8>, u64, DmlsEpoch, Option<Vec<u8>>)>> {
+    ) -> Result<Option<(Vec<u8>, u64, DmlsEpoch)>> {
         let devices = admit.is_some();
         let usurper = self.state().fermion.usurper.load(std::sync::atomic::Ordering::Relaxed);
         let unvetted = self.state().fermion.unvetted.load(std::sync::atomic::Ordering::Relaxed);
@@ -437,7 +430,6 @@ impl Photon {
                 super::device_of(&credential.credential).filter(|(_, d)| *d == super::SHARED);
             let own = credential.credential.clone();
             let there = std::cell::RefCell::new(BTreeSet::new());
-            let was = std::cell::RefCell::new(None);
             let (group, commit) = DmlsGroup::join_by_external_commit_as(
                 &mls.provider,
                 signer,
@@ -450,9 +442,6 @@ impl Photon {
                     let replaced = ours.is_some() && super::device_of(&member.credential) == ours;
                     if replaced && !super::succeeds(&member.credential, &own) {
                         usurps.set(true);
-                    }
-                    if replaced {
-                        *was.borrow_mut() = Some(member.signature_key.clone());
                     }
                     replaced
                 },
@@ -510,7 +499,7 @@ impl Photon {
             held.note_external(epoch.clone());
             held.parents.push((epoch.clone(), base.clone()));
             held.started.push((base.clone(), me.to_owned(), ticket.name.clone()));
-            Ok(Some((commit, number, epoch, was.into_inner())))
+            Ok(Some((commit, number, epoch)))
         })
         .await
     }

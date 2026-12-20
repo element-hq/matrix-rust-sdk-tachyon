@@ -1807,13 +1807,14 @@ pub(crate) fn identity(
     device_id: &DeviceId,
     key: &[u8],
     signatures: BTreeMap<OwnedUserId, BTreeMap<ruma::OwnedDeviceKeyId, String>>,
+    cert: Option<crate::photon::identity::Delegation>,
 ) -> Vec<u8> {
     serde_json::to_vec(&Identity {
         user_id: user_id.to_owned(),
         device_id: device_id.to_owned(),
         key: ruma::serde::Base64::new(key.to_vec()),
         signatures,
-        cert: None,
+        cert,
         slots: BTreeMap::new(),
         generation: 0,
         recovery: 0,
@@ -1933,6 +1934,43 @@ pub(crate) fn verify_identity(
     Some((identity.user_id, identity.device_id))
 }
 
+/// Whether a device's leaf carries the word of its user's self-signing
+/// key for it, chained to one of `masters`
+/// (`identity::device_leaf_cert`).
+pub(crate) fn certified(
+    credential: &Credential,
+    signature_key: &[u8],
+    masters: &[vodozemac::Ed25519PublicKey],
+) -> bool {
+    // As in `verify_identity`: cached, never evicted.
+    type Checked = (Vec<u8>, [u8; 32]);
+    static VERIFIED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Checked>>> =
+        std::sync::LazyLock::new(Default::default);
+    let Ok(basic) = BasicCredential::try_from(credential.clone()) else { return false };
+    let Ok(identity) = serde_json::from_slice::<Identity>(basic.identity()) else { return false };
+    if identity.device_id == SHARED || identity.key.as_bytes() != signature_key {
+        return false;
+    }
+    let Some(cert) = identity.cert else { return false };
+    masters.iter().any(|master| {
+        let checked = (basic.identity().to_vec(), *master.as_bytes());
+        if VERIFIED.lock().unwrap().contains(&checked) {
+            return true;
+        }
+        let key = crate::photon::identity::device_leaf_key_of(
+            &identity.user_id,
+            &identity.device_id,
+            master,
+            cert.clone(),
+        );
+        let holds = key.is_some_and(|key| key.as_bytes()[..] == *signature_key);
+        if holds {
+            VERIFIED.lock().unwrap().insert(checked);
+        }
+        holds
+    })
+}
+
 /// Whose leaf is wanted in a group, and whose KeyPackage adds it: a
 /// device's or, where a user's devices share a leaf, a user's (nobody's
 /// device list is looked at: the package is any device of theirs',
@@ -1981,6 +2019,13 @@ pub(crate) struct Wanted {
     /// the user, and a leaf is bound by its chain to the user's master
     /// key, here.
     pub(crate) masters: Option<BTreeMap<OwnedUserId, vodozemac::Ed25519PublicKey>>,
+    /// A leaf per device, cross-signing required: the master keys the
+    /// room's state names each user by. A leaf of theirs is one their
+    /// self-signing key certified under one of these ([`certified`]),
+    /// whatever identity a homeserver serves for them and whether or not
+    /// we can see their devices. Absent for a user the room names by no
+    /// key.
+    pub(crate) roots: BTreeMap<OwnedUserId, Vec<vodozemac::Ed25519PublicKey>>,
     /// Invited users whose invite names the leaf their inviter knew them
     /// by (its identity): no other leaf of theirs is wanted than one it
     /// may give way to.
@@ -2000,10 +2045,19 @@ impl Wanted {
         signature_key: &[u8],
     ) -> Option<(OwnedUserId, OwnedDeviceId)> {
         let Some(masters) = &self.masters else {
-            return bound_device(credential, signature_key, &self.devices);
+            return bound_device(credential, signature_key, &self.devices)
+                .filter(|_| self.rooted(credential, signature_key));
         };
         self.devices.get(&device_of(credential)?)?;
         self.chained(masters, credential, signature_key)
+    }
+
+    /// Whether a device's leaf is under a master key the room names its
+    /// user by, where it names one (`roots`).
+    fn rooted(&self, credential: &Credential, signature_key: &[u8]) -> bool {
+        device_of(credential)
+            .and_then(|(user, _)| self.roots.get(&user))
+            .is_none_or(|roots| certified(credential, signature_key, roots))
     }
 
     /// The shared leaf `credential` is, if it chains to the master key
@@ -2066,12 +2120,14 @@ impl Wanted {
     }
 
     /// Bound, or a leaf of a member whose devices we cannot see yet: a
-    /// joined member's on trust, and anyone's that chains to the master
+    /// joined member's (on trust where the room names them by no key,
+    /// else by their self-signing key's word for it), and anyone's that chains to the master
     /// key the room names them by (an invitee across a partition, whose
     /// leaf the inviter added; no device of theirs is needed to check it).
     pub(crate) fn accepts(&self, credential: &Credential, signature_key: &[u8]) -> bool {
         self.bound(credential, signature_key).is_some()
-            || device_of(credential).is_some_and(|(user, _)| self.unknown.contains(&user))
+            || (device_of(credential).is_some_and(|(user, _)| self.unknown.contains(&user))
+                && self.rooted(credential, signature_key))
             || self
                 .masters
                 .as_ref()
@@ -2588,7 +2644,15 @@ impl Photon {
                     signer
                 }
             };
-            let identity = match store.get_custom_value(IDENTITY_KEY).await? {
+            // One made before this device held the self-signing key has
+            // no certificate: made again once it does.
+            let uncertified = |identity: &Vec<u8>| {
+                serde_json::from_slice::<Identity>(identity).is_ok_and(|i| i.cert.is_none())
+            };
+            let stored = store.get_custom_value(IDENTITY_KEY).await?;
+            let stale = stored.as_ref().is_some_and(uncertified)
+                && self.self_signing().await.ok().flatten().is_some();
+            let identity = match stored.filter(|_| !stale) {
                 Some(identity) => identity,
                 None => {
                     let identity = self.signed_identity(signer.public()).await?;
@@ -2766,7 +2830,15 @@ impl Photon {
         let user_id = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
         let device_id = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
         let signatures = self.sign(&Identity::signable(user_id, device_id, key)).await?;
-        Ok(identity(user_id, device_id, key, signatures))
+        // And, if this device holds the self-signing key, that key's word
+        // for the leaf: what binds it to our master key ([`certified`]).
+        let public = <[u8; 32]>::try_from(key)
+            .ok()
+            .and_then(|key| vodozemac::Ed25519PublicKey::from_slice(&key).ok());
+        let cert = self.self_signing().await?.zip(public).and_then(|((seed, published), key)| {
+            crate::photon::identity::device_leaf_cert(user_id, device_id, &seed, published, &key)
+        });
+        Ok(identity(user_id, device_id, key, signatures, cert))
     }
 }
 
@@ -3038,6 +3110,62 @@ mod tests {
             .expect("group persisted");
     }
 
+    /// G1, a leaf per device: the leaf of a member whose devices we cannot
+    /// see is taken only by the word of their self-signing key, under the
+    /// master key the room names them by. Where the room names no key it
+    /// is taken on trust, as before.
+    #[test]
+    fn a_leaf_of_a_member_we_cannot_see_is_taken_by_the_rooms_key_for_them() {
+        use vodozemac::Ed25519SecretKey;
+        let user = user_id!("@bob:example.org");
+        let device = device_id!("PLANTED");
+        let mls_key = Ed25519SecretKey::from_slice(&[9; 32]).public_key();
+        let certificate = |seed: u8| {
+            let master = Ed25519SecretKey::from_slice(&[seed; 32]);
+            let self_signing = Ed25519SecretKey::from_slice(&[seed + 1; 32]);
+            let public = self_signing.public_key().to_base64();
+            let mut published = serde_json::json!({
+                "user_id": user,
+                "usage": ["self_signing"],
+                "keys": {format!("ed25519:{public}"): public},
+            });
+            let signed = ruma::canonical_json::to_canonical_value(&published).unwrap().to_string();
+            published["signatures"] = serde_json::json!({user: {"ed25519:m": master.sign(signed.as_bytes()).to_base64()}});
+            let cert = crate::photon::identity::device_leaf_cert(
+                user,
+                device,
+                &self_signing.to_base64(),
+                published,
+                &mls_key,
+            );
+            (master.public_key(), cert)
+        };
+        let leaf = |cert| -> Credential {
+            BasicCredential::new(identity(user, device, mls_key.as_bytes(), BTreeMap::new(), cert))
+                .into()
+        };
+        let (bobs, by_bob) = certificate(1);
+        let (_, by_another) = certificate(3);
+        let mut wanted = Wanted { unknown: [user.to_owned()].into(), ..Default::default() };
+        // No key named: on trust.
+        assert!(wanted.accepts(&leaf(None), mls_key.as_bytes()));
+        wanted.roots.insert(user.to_owned(), vec![bobs]);
+        assert!(wanted.accepts(&leaf(by_bob.clone()), mls_key.as_bytes()));
+        assert!(!wanted.accepts(&leaf(None), mls_key.as_bytes()));
+        assert!(!wanted.accepts(&leaf(by_another), mls_key.as_bytes()));
+        // The certificate is for this leaf key and this device.
+        assert!(!wanted.accepts(&leaf(by_bob.clone()), &[7; 32]));
+        let other: Credential = BasicCredential::new(identity(
+            user,
+            device_id!("OTHER"),
+            mls_key.as_bytes(),
+            BTreeMap::new(),
+            by_bob,
+        ))
+        .into();
+        assert!(!wanted.accepts(&other, mls_key.as_bytes()));
+    }
+
     #[test]
     fn test_identity_round_trips_and_verifies_only_under_the_devices_key() {
         let user = user_id!("@a|b:example.org");
@@ -3049,7 +3177,7 @@ mod tests {
         let signatures =
             BTreeMap::from([(user.to_owned(), BTreeMap::from([(key_id, signature.to_base64())]))]);
         let credential: Credential =
-            BasicCredential::new(identity(user, device, mls_key, signatures)).into();
+            BasicCredential::new(identity(user, device, mls_key, signatures, None)).into();
         let me = Some((user.to_owned(), device.to_owned()));
         assert_eq!(device_of(&credential), me);
         assert_eq!(verify_identity(&credential, mls_key, &keypair.public_key()), me);
@@ -3058,7 +3186,7 @@ mod tests {
         let other = vodozemac::Ed25519Keypair::new();
         assert_eq!(verify_identity(&credential, mls_key, &other.public_key()), None);
         let unsigned: Credential =
-            BasicCredential::new(identity(user, device, mls_key, BTreeMap::new())).into();
+            BasicCredential::new(identity(user, device, mls_key, BTreeMap::new(), None)).into();
         assert_eq!(device_of(&unsigned), me);
         assert_eq!(verify_identity(&unsigned, mls_key, &keypair.public_key()), None);
         let junk: Credential = BasicCredential::new(b"junk".to_vec()).into();

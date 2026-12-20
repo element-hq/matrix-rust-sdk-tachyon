@@ -201,15 +201,6 @@ pub(crate) fn admits(
     admitted(admit, &joiner.0, &joiner.1, &key, group, sibling)
 }
 
-/// What a device signs, with a leaf key it holds, to be let back in by the
-/// device that replaced that leaf ([`SyncBody::Return`]).
-fn return_signable(user: &UserId, device: &DeviceId, key: &Ed25519PublicKey) -> String {
-    format!("hadron.return|{user}|{device}|{}", key.to_base64())
-}
-
-/// State store key: the leaf keys our recoveries replaced (`Vec<Vec<u8>>`,
-/// MessagePack).
-const REPLACED_KEY: &[u8] = b"hadron/replaced_leaf_keys";
 /// State store key: the device group we were last admitted to by a device
 /// that proved it holds our leaf (`on_entered`, `on_returned`).
 const DEVICE_GROUP_KEY: &[u8] = b"hadron/device_group";
@@ -802,7 +793,7 @@ impl Photon {
         self.devices(std::slice::from_ref(&me)).await?;
         let devices =
             self.client.encryption().get_user_devices(&me).await.map_err(crate::Error::from)?;
-        for device in devices.devices().filter(|d| d.device_id() != own) {
+        for device in devices.devices().filter(|d| d.device_id() != own && self.ours(d)) {
             let body = SyncBody::Enter { signature: signature.clone() };
             self.send_sync(&Peer::Device(device), &entering.group, body).await?;
         }
@@ -1035,6 +1026,7 @@ impl Photon {
         for device in devices.devices() {
             let id = device.device_id().to_owned();
             if id == own
+                || !self.ours(&device)
                 || !device.is_locally_trusted()
                 || there.contains(&(me.clone(), id.clone()))
                 || !self.state().fermion.admitted.lock().unwrap().insert(id.clone())
@@ -1149,6 +1141,7 @@ impl Photon {
             .get_device(me, device)
             .await
             .map_err(crate::Error::from)?
+            .filter(|d| self.ours(d))
             .and_then(|d| d.ed25519_key())
             .ok_or_else(|| mls_err("no such device of ours"))?;
         let admit =
@@ -1197,52 +1190,26 @@ impl Photon {
         Ok(Some(Admit { signatures: BTreeMap::from([(me.to_owned(), verified)]) }))
     }
 
+    /// Whether a device in our own list is one we talk to: cross-signed
+    /// by our self-signing key, where that is required (MSC4153).
+    fn ours(&self, device: &crate::encryption::identities::Device) -> bool {
+        !self.require_cross_signed() || device.is_cross_signed_by_owner()
+    }
+
     /// This device's ed25519 key.
     async fn own_ed25519(&self) -> Option<Ed25519PublicKey> {
         let key = self.client.encryption().ed25519_key().await?;
         Ed25519PublicKey::from_base64(&key).ok()
     }
 
-    /// A recovery of ours replaced a leaf under `key`: remembered, so the
-    /// devices that held it can be let back in ([`Self::on_return`]).
-    pub(crate) async fn note_replaced(&self, key: Vec<u8>) -> Result<()> {
-        let mut replaced = self.replaced().await?;
-        if !replaced.contains(&key) {
-            replaced.push(key);
-            let blob = rmp_serde::to_vec(&replaced).map_err(mls_err)?;
-            self.client.state_store().set_custom_value_no_read(REPLACED_KEY, blob).await?;
-        }
-        Ok(())
-    }
-
-    /// The leaf keys our recoveries replaced ([`Self::note_replaced`]).
-    async fn replaced(&self) -> Result<Vec<Vec<u8>>> {
-        let stored = self.client.state_store().get_custom_value(REPLACED_KEY).await?;
-        Ok(stored.and_then(|blob| rmp_serde::from_slice(&blob).ok()).unwrap_or_default())
-    }
-
     /// Our leaf in `room_id` was replaced by a device of ours we share no
-    /// device group with (a recovery with nobody to ask): tell our devices
-    /// we held it, signing with every leaf key we hold, so the one that
-    /// replaced it lets us into its device group.
-    // Shortcut: once, to every device of ours (the others drop it); not
-    // sent again if it is lost.
+    /// device group with (a recovery with nobody to ask): ask our devices
+    /// to let us into theirs. The one that replaced the leaf does so once
+    /// the user has verified this device from it ([`Self::on_return`]).
+    // Shortcut: to every device of ours (the others drop it).
     pub(crate) async fn ask_back_in(&self, room_id: &RoomId) -> Result<()> {
         let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
         let own = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
-        let Some(key) = self.own_ed25519().await else { return Ok(()) };
-        let signed = return_signable(&me, &own, &key);
-        let proofs = self
-            .with_loaded(|mls| {
-                let keys = mls.leaf_keys.iter().map(|(key, _)| key).chain([&mls.signer]);
-                Ok(keys
-                    .filter_map(|key| {
-                        let signature = key.sign(signed.as_bytes()).ok()?;
-                        Some((Base64::new(key.public().to_vec()), Base64::new(signature)))
-                    })
-                    .collect::<Vec<_>>())
-            })
-            .await?;
         // The device that replaced our leaf logged in only recently:
         // fetch our device list again.
         self.forget_queried(&me).await;
@@ -1250,9 +1217,8 @@ impl Photon {
         let devices =
             self.client.encryption().get_user_devices(&me).await.map_err(crate::Error::from)?;
         debug!(%room_id, "hadron: asking our devices to let us back in");
-        for device in devices.devices().filter(|d| d.device_id() != own) {
-            let body = SyncBody::Return { proofs: proofs.clone() };
-            self.send_sync(&Peer::Device(device), room_id, body).await?;
+        for device in devices.devices().filter(|d| d.device_id() != own && self.ours(d)) {
+            self.send_sync(&Peer::Device(device), room_id, SyncBody::Return).await?;
         }
         Ok(())
     }
@@ -1260,9 +1226,9 @@ impl Photon {
     /// Ask again to be let back in, for every room whose leaf is ours and
     /// held by a device of ours that has not given it to us: the first
     /// asking may have gone before we knew of that device, or been lost.
-    // Shortcut: every resync, for as long as it lasts, and also by a
-    // device that is simply new (whose asking is dropped: it holds no key
-    // that was replaced).
+    // Shortcut: every resync, for as long as it lasts (until the user
+    // verifies us from that device), and also by a device that is simply
+    // new.
     pub(crate) async fn ask_back_in_again(&self) -> Result<()> {
         if !self.shared_leaf() {
             return Ok(());
@@ -1272,7 +1238,7 @@ impl Photon {
             let room_id = room.room_id();
             if self.shared_in(room_id).await && !self.in_group(room_id).await? {
                 self.ask_leaf(room_id).await?;
-                // The proof is the same for every room: send it once.
+                // It is the same for every room: send it once.
                 if !std::mem::replace(&mut asked, true) {
                     self.ask_back_in(room_id).await?;
                 }
@@ -1287,35 +1253,27 @@ impl Photon {
         self.ask_back_in(room_id).await.unwrap();
     }
 
-    /// A device of ours says it held a leaf we replaced
-    /// ([`SyncBody::Return`]). If one of the keys it signs with is a key
-    /// we replaced, it was a device of the user's at that time: admit it
-    /// to our device group and send it a ticket, signed with the leaf's
-    /// current key, by which it recognises us.
-    // Shortcut: a device that left before the recovery and kept a key the
-    // room was still under passes too (rooms are moved to a new key one by
-    // one), as does one the server rolled a room back for (R8).
-    pub(crate) async fn on_return(
-        &self,
-        sender: &UserId,
-        device: &Peer,
-        proofs: Vec<(Base64, Base64)>,
-    ) -> Result<Ingested> {
+    /// A device of ours asks to be let into our device group
+    /// ([`SyncBody::Return`]: we replaced the leaf it held, by a recovery
+    /// with nobody to ask). It is let in only if the user verified it from
+    /// this device: we admit it and send it a ticket, signed with the
+    /// leaf's current key, by which it recognises us. Holding a key we
+    /// replaced proves nothing: a device removed before the recovery may
+    /// hold one (rooms are moved to a new key one by one, and the server
+    /// can roll a saved room back, R8). See `docs/hadron/INVARIANTS.md`
+    /// S11.
+    // Shortcut: local trust is taken as "verified from here", as in
+    // `admit_verified`.
+    pub(crate) async fn on_return(&self, sender: &UserId, device: &Peer) -> Result<Ingested> {
         let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
         let Peer::Device(peer) = device else {
             return Ok(Ingested::Dropped("not from a device".into()));
         };
-        let (Some(key), true) = (peer.ed25519_key(), sender == me) else {
+        let (Some(key), true) = (peer.ed25519_key(), sender == me && self.shared_leaf()) else {
             return Ok(Ingested::Dropped("not from a device of ours".into()));
         };
-        let replaced = self.replaced().await?;
-        let signed = return_signable(&me, peer.device_id(), &key);
-        let held = proofs.iter().any(|(key, signature)| {
-            replaced.iter().any(|was| was == key.as_bytes())
-                && verifies_raw(key.as_bytes(), &signed, signature.as_bytes())
-        });
-        if !held {
-            return Ok(Ingested::Dropped("holds no leaf key we replaced".into()));
+        if !self.ours(peer) || !peer.is_locally_trusted() {
+            return Ok(Ingested::Dropped("not a device the user verified from here".into()));
         }
         let Some(group) = self.device_group().await else {
             return Ok(Ingested::Dropped("no device group to let it into".into()));
@@ -1444,8 +1402,8 @@ impl Photon {
     /// them. None is made while one is saved that we have not been
     /// admitted to, unless the succession key is unlocked: a recovery with
     /// no device to say which device group is ours starts one, and the
-    /// devices that held the leaf it replaces are admitted to it as they
-    /// come back ([`Self::on_return`]). Returns whether one was made.
+    /// devices that held the leaf it replaces are admitted to it as the
+    /// user verifies them ([`Self::on_return`]). Returns whether one was made.
     // Shortcut: a device that is only out of its device group for a while
     // (its branch lost) and has the succession key unlocked starts one too.
     pub(crate) async fn ensure_device_group(&self) -> Result<bool> {

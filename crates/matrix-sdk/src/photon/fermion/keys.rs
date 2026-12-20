@@ -553,6 +553,7 @@ mod tests {
                         bob.device_id().unwrap(),
                         signer.public(),
                         BTreeMap::new(),
+                        None,
                     ))
                     .into(),
                     signature_key: signer.public().into(),

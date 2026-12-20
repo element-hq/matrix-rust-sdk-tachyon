@@ -79,6 +79,9 @@ events must be signed and pass auth (E5's limit: a removed device can
 still write its user's events from before its removal), a ticket's and
 a Welcome's tree must follow the leaves our state names (G6), which
 for a room we first hear of is state the sender chose.
+Accepted, as first contact is (above): a receiver who has never held a
+room with the sender has no leaf to know them by, and remembering one
+outside any room's history is what first contact declines to do.
 
 **A tree taken whole is judged by the joiner's state now.** A leaf in
 a tree a device takes whole (a ticket's, a Welcome's, a sibling's)
@@ -181,9 +184,10 @@ The weekly change of key (S19) has the same single starter.
 **Handshakes between a user's devices.**
 - `Returned` is not gated on having asked; it is taken only on a line the
   receiver's succession key vouched for.
-- `Enter` and `Return` carry no date or nonce: a device that once came in
-  by the recovery key and was removed can ask again until the pin changes
-  (S14).
+- `Enter` carries no date or nonce: a device that once came in by the
+  recovery key and was removed can ask again until the pin changes
+  (S14). (`Return` proves nothing and needs none: the asker is let in
+  only if the user verified it, S11.)
 - An old copy of secret storage names an old device group, which a device
   since removed, and still listed by the server, can answer for (S14).
 - The `device` field of a sealed message chooses which sibling a sealed
@@ -196,6 +200,7 @@ The weekly change of key (S19) has the same single starter.
   signature is checked.
 - The check that a sender's key is not one its leaf moved on from passes
   where the receiver holds no group for the room and shares no other
+  room with the sender (see §1, "S4 asks nothing of a sender we share
   no room with").
 - The last 1,024 signatures are remembered, in memory only, to drop
   duplicates; a replay after a restart costs a re-send.

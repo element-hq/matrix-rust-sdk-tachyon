@@ -121,6 +121,11 @@ struct Eligible {
     /// client, which holds this cache, and the reference cycle would keep
     /// the client from ever being freed.
     devices: Vec<matrix_sdk_base::crypto::Device>,
+    /// Their devices whether cross-signed or not: where a room names their
+    /// master key, a leaf is checked against that, not against the
+    /// identity our homeserver serves for them.
+    #[cfg_attr(not(feature = "experimental-fermion"), allow(dead_code))]
+    listed: Vec<matrix_sdk_base::crypto::Device>,
     hash: String,
     /// Whether these needed cross-signing.
     required: bool,
@@ -129,6 +134,11 @@ struct Eligible {
 impl Eligible {
     fn devices<'a>(&'a self, client: &'a Client) -> impl Iterator<Item = Device> + 'a {
         self.devices.iter().map(|inner| Device { inner: inner.clone(), client: client.clone() })
+    }
+
+    #[cfg(feature = "experimental-fermion")]
+    fn listed<'a>(&'a self, client: &'a Client) -> impl Iterator<Item = Device> + 'a {
+        self.listed.iter().map(|inner| Device { inner: inner.clone(), client: client.clone() })
     }
 }
 
@@ -818,21 +828,24 @@ impl Photon {
             return Ok(eligible.clone());
         }
         let generation = self.state().eligible_gen.load(Ordering::SeqCst);
-        let devices: Vec<Device> = self
+        let listed: Vec<Device> = self
             .client
             .encryption()
             .get_user_devices(user)
             .await?
             .devices()
-            .filter(|d| !d.is_dehydrated() && (!require || d.is_cross_signed_by_owner()))
+            .filter(|d| !d.is_dehydrated())
             .collect();
+        let devices: Vec<Device> =
+            listed.iter().filter(|d| !require || d.is_cross_signed_by_owner()).cloned().collect();
+        let listed = listed.into_iter().map(|d| d.inner).collect();
         let keys: Vec<_> = devices
             .iter()
             .filter_map(|d| Some((d.device_id().to_owned(), d.ed25519_key()?.to_base64())))
             .collect();
         let hash = device_list_hash(keys.iter().map(|(id, key)| (id.as_str(), key.clone())));
         let devices = devices.into_iter().map(|d| d.inner).collect();
-        let eligible = Arc::new(Eligible { devices, hash, required: require });
+        let eligible = Arc::new(Eligible { devices, listed, hash, required: require });
         let mut cache = self.state().eligible.lock().await;
         if self.state().eligible_gen.load(Ordering::SeqCst) == generation {
             cache.insert(user.to_owned(), eligible.clone());

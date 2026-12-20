@@ -739,9 +739,10 @@ async fn test_a_second_device_takes_the_leaf_from_the_first() {
 /// A new device that no other device of the user is online to admit can
 /// replace the user's leaf by external commit, but only once the succession
 /// key is unlocked with the recovery key. The earlier device is given the
-/// new leaf when it returns.
+/// new leaf when it returns, but only once he has verified it from the new
+/// one.
 #[async_test]
-async fn test_a_device_nobody_answers_replaces_the_leaf_and_hands_it_back() {
+async fn test_a_device_nobody_answers_replaces_the_leaf_and_hands_it_back_once_verified() {
     let server = MatrixMockServer::new().await;
     let queue: Queue = Default::default();
     let (alice, bob) = shared_pair(&server, &queue).await;
@@ -808,13 +809,25 @@ async fn test_a_device_nobody_answers_replaces_the_leaf_and_hands_it_back() {
     assert_ne!(replaced, key);
 
     // The first device comes back online to find that bob's leaf is not
-    // the one it holds. It is given the new leaf by the second device, and
-    // can send again.
+    // the one it holds. It asks the second to let it in, and is not: that
+    // it held the leaf the second replaced proves nothing (a device he
+    // removed may hold such a key too).
     let all = [&alice, &bob, &bob2];
     settle(&server, &queue, &all).await;
+    bob.photon().ask_back_in_for_testing(&room_id).await;
+    settle(&server, &queue, &all).await;
+    assert_eq!(bob.photon().device_group_for_testing().await.unwrap(), devices);
+    assert_eq!(group(&bob2, &fresh).await.1.len(), 1);
+    assert!(!in_group(&bob, &room_id).await);
+    // He verifies the first device from the second: it is admitted to the
+    // second's device group when it next asks, is given the new leaf, and
+    // can send again.
+    let user = bob.user_id().unwrap();
+    let first = bob2.encryption().get_device(user, bob.device_id().unwrap()).await.unwrap();
+    first.unwrap().set_local_trust(matrix_sdk::encryption::LocalTrust::Verified).await.unwrap();
+    bob.photon().ask_back_in_for_testing(&room_id).await;
+    settle(&server, &queue, &all).await;
     assert_eq!(group(&bob, &room_id).await, (start + 1, both.clone()));
-    // (It proved to the second device that it held the leaf the second
-    // replaced, and was admitted to the second's device group.)
     assert_eq!(bob.photon().device_group_for_testing().await.unwrap(), fresh);
     assert_eq!(group(&bob, &fresh).await.1.len(), 2);
     assert_eq!(group(&bob2, &fresh).await, group(&bob, &fresh).await);
@@ -1230,9 +1243,8 @@ async fn test_a_stolen_master_key_cannot_replace_the_leaf() {
     thief.photon().unlock_succession_key(&theirs, None);
     thief.photon().usurp_leaf_for_testing(&alice, &room_id).await;
     settle(&server, &queue, &[&alice, &bob]).await;
-    // Nor is the thief admitted to bob's device group by claiming to
-    // have held his leaf: it holds no key that a recovery of bob's
-    // replaced.
+    // Nor is the thief admitted to bob's device group by asking to be
+    // let back in: bob has not verified it.
     let devices = bob.photon().device_group_for_testing().await.unwrap();
     thief.photon().ask_back_in_for_testing(&room_id).await;
     settle(&server, &queue, &[&alice, &bob, &thief]).await;
