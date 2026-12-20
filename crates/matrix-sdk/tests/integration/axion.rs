@@ -23,7 +23,7 @@ use wiremock::{Mock, Request, ResponseTemplate, matchers::path_regex};
 use crate::{
     fermion::{group, relay},
     hadron::{bodies, set_up, settle},
-    hadron_shared::{Queue, say, shared_pair},
+    hadron_shared::{Queue, say, second_device, shared_pair},
 };
 
 /// The primes of the mock server's RSA key for blind-signing tokens, in
@@ -341,6 +341,165 @@ async fn test_an_invitee_follows_what_the_room_does_while_invited() {
     say(&carl, &room_id, "from carl").await;
     settle(&server, &queue, &[&alice, &carl]).await;
     assert_eq!(bodies(&alice, &room_id).await, ["after bob", "from carl"]);
+}
+
+/// A user's second device reads the same mailbox as the first and creates
+/// none of its own, and restores the user's rooms from lockers.
+#[async_test]
+async fn test_a_second_device_reads_the_mailbox_the_first_made() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let his = bob.photon().mailbox_for_testing(&room_id).await.unwrap();
+    bob.photon().save_snapshots().await.unwrap();
+
+    // The mailbox's key is derived from the leaf's key, which bob's devices
+    // share, so the second device reads the same mailbox and creates none.
+    let bob2 = second_device(&server, &bob, vec![&alice]).await;
+    bob2.photon().stop_mailbox_loop_for_testing();
+    bob2.photon().restore_rooms().await.unwrap();
+    let all = [&alice, &bob, &bob2];
+    settle(&server, &queue, &all).await;
+    let made = rig.lock().unwrap().boxes.len();
+    say(&alice, &room_id, "to both").await;
+    assert_eq!(in_the_clear(&queue), 0);
+    settle(&server, &queue, &all).await;
+    assert_eq!(bodies(&bob, &room_id).await, ["to both"]);
+    assert_eq!(bodies(&bob2, &room_id).await, ["to both"]);
+    assert_eq!(bob2.photon().mailbox_for_testing(&room_id).await, Some(his));
+    assert_eq!(rig.lock().unwrap().boxes.len(), made);
+    // Bob's saved rooms, which the second device restored from, were in
+    // lockers, which are not tied to an account.
+    assert!(!rig.lock().unwrap().lockers.is_empty());
+}
+
+/// The lockers a user's rooms are saved in are derived from the leaf's
+/// key, and change when it does. A device that kept the old key (a removed
+/// device, say) can neither find nor overwrite what is saved afterwards,
+/// and nobody reads what it writes to the old lockers.
+#[async_test]
+async fn test_saved_rooms_move_with_the_leafs_key() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+    // (The other tests save rooms under a fixed test key.)
+    bob.photon().clear_snapshot_key_for_testing();
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.photon().save_snapshots().await.unwrap();
+    let old: BTreeSet<String> =
+        bob.photon().keyed_locker_ids_for_testing().await.into_iter().collect();
+    // At least the list of rooms and the room itself.
+    assert!(old.len() >= 2, "{old:?}");
+    assert!(old.iter().all(|id| rig.lock().unwrap().lockers.contains_key(id)));
+
+    let his = bob.photon().mailbox_for_testing(&room_id).await;
+    bob.photon().rekey_leaves_for_testing().await.unwrap();
+    // Wait until his mailbox has changed with the key. (A device that
+    // restored the room from a save made before that would learn of the
+    // new mailbox through repair.)
+    for _ in 0..50 {
+        settle(&server, &queue, &[&alice, &bob]).await;
+        // (A resync does this too: it sends his member event again.)
+        bob.photon().reconcile(&room_id).await.unwrap();
+        if bob.photon().mailbox_for_testing(&room_id).await != his {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_ne!(bob.photon().mailbox_for_testing(&room_id).await, his);
+    bob.photon().save_snapshots().await.unwrap();
+    let new: BTreeSet<String> =
+        bob.photon().keyed_locker_ids_for_testing().await.into_iter().collect();
+    // The list and the room again, in different lockers.
+    assert!(new.difference(&old).count() >= 2, "{old:?} {new:?}");
+    assert!(new.iter().all(|id| rig.lock().unwrap().lockers.contains_key(id)));
+
+    // A device that kept the old key overwrites every locker it can
+    // find.
+    for id in &old {
+        rig.lock()
+            .unwrap()
+            .lockers
+            .insert(id.clone(), r#"{"nonce":"AAAA","ciphertext":"AAAA"}"#.into());
+    }
+    // A device bob adds later restores the room all the same.
+    let bob2 = second_device(&server, &bob, vec![&alice]).await;
+    bob2.photon().stop_mailbox_loop_for_testing();
+    bob2.photon().clear_snapshot_key_for_testing();
+    // First it restores the device group, where it is given the leaf's
+    // key; then the other rooms.
+    bob2.photon().restore_rooms().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob, &bob2]).await;
+    bob2.photon().restore_rooms().await.unwrap();
+    assert!(bob2.get_room(&room_id).is_some());
+    crate::hadron_shared::agree(&server, &queue, &[&alice, &bob, &bob2], &room_id).await;
+    say(&alice, &room_id, "to both").await;
+    settle(&server, &queue, &[&alice, &bob, &bob2]).await;
+    assert_eq!(bodies(&bob2, &room_id).await, ["to both"]);
+    // The leases of the old lockers are not renewed any more.
+    bob.photon().renew_leases_for_testing().await.unwrap();
+    let kept: BTreeSet<String> =
+        bob.photon().keyed_locker_ids_for_testing().await.into_iter().collect();
+    assert!(kept.is_disjoint(&old));
+}
+
+/// Leases on mailboxes and lockers are renewed one request each, without an
+/// access token. When the server has dropped a member's mailbox, the member
+/// creates another and is written to there.
+#[async_test]
+async fn test_leases_are_renewed_and_a_lapsed_mailbox_is_replaced() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let rig = mount(&server, &queue).await;
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().stop_mailbox_loop_for_testing();
+    }
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.photon().save_snapshots().await.unwrap();
+    let his = bob.photon().mailbox_for_testing(&room_id).await.unwrap();
+
+    // Each lease is renewed by a request of its own, paid for with a
+    // token and carrying no access token.
+    let count = |what: &str| rig.lock().unwrap().asked.iter().filter(|a| *a == what).count();
+    let held = bob.photon().renew_leases_for_testing().await.unwrap();
+    assert!(count("mailboxes_renew") >= 1 && count("lockers_renew") >= 1);
+    assert_eq!(count("mailboxes_renew") + count("lockers_renew"), held);
+    assert!(!rig.lock().unwrap().named.iter().any(|a| a.ends_with("_renew")));
+
+    // The server drops his mailbox. He creates a new one, names it in his
+    // member event, and is written to there.
+    rig.lock().unwrap().boxes.remove(&his.id);
+    bob.photon().fetch_mailboxes_for_testing().await.unwrap();
+    bob.photon().reconcile_now_for_testing(&room_id).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let new = bob.photon().mailbox_for_testing(&room_id).await.unwrap();
+    assert_ne!(new.id, his.id);
+    say(&alice, &room_id, "to the new one").await;
+    assert_eq!(in_the_clear(&queue), 0);
+    settle(&server, &queue, &[&alice, &bob]).await;
+    assert_eq!(bodies(&bob, &room_id).await, ["to the new one"]);
 }
 
 /// When a user's leaf moves to a new key, their member event names a new

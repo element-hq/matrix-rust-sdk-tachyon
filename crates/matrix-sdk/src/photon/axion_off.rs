@@ -5,7 +5,11 @@
 
 use std::collections::BTreeSet;
 
-use ruma::{RoomId, serde::Raw};
+use ruma::{
+    RoomId,
+    events::{AnyGlobalAccountDataEventContent, GlobalAccountDataEventType},
+    serde::Raw,
+};
 use serde_json::Value;
 
 use crate::photon::{Photon, Result, transport::Recipient};
@@ -45,5 +49,40 @@ impl Photon {
         _wake: bool,
     ) -> Result<BTreeSet<Recipient>> {
         Ok(recipients)
+    }
+
+    // What hadron saves is kept in account data.
+
+    pub(crate) async fn saved_get(
+        &self,
+        name: GlobalAccountDataEventType,
+    ) -> Result<Option<Raw<AnyGlobalAccountDataEventContent>>> {
+        Ok(self.client.account().fetch_account_data(name).await?)
+    }
+
+    pub(crate) async fn saved_get_under(
+        &self,
+        name: GlobalAccountDataEventType,
+        _under: Option<&[u8]>,
+    ) -> Result<Option<Raw<AnyGlobalAccountDataEventContent>>> {
+        self.saved_get(name).await
+    }
+
+    pub(crate) async fn saved_put_under(
+        &self,
+        name: GlobalAccountDataEventType,
+        _under: Option<&[u8]>,
+        content: Raw<AnyGlobalAccountDataEventContent>,
+    ) -> Result<()> {
+        self.saved_put(name, content).await
+    }
+
+    pub(crate) async fn saved_put(
+        &self,
+        name: GlobalAccountDataEventType,
+        content: Raw<AnyGlobalAccountDataEventContent>,
+    ) -> Result<()> {
+        self.client.account().set_account_data_raw(name, content).await?;
+        Ok(())
     }
 }
