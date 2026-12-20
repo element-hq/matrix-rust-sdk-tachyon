@@ -602,3 +602,74 @@ pub(crate) mod tests {
         assert!(delegated_key(&alice, r#"{"membership":"join"}"#).is_none());
     }
 }
+
+impl super::Photon {
+    /// The base64 of our cross-signing master key, if we have an identity.
+    pub(crate) async fn account_key(&self) -> Result<Option<String>> {
+        let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
+        let identity =
+            self.client.encryption().get_user_identity(me).await.map_err(crate::Error::from)?;
+        Ok(identity.and_then(|i| i.master_key().get_first_key().map(|k| k.to_base64())))
+    }
+
+    /// The signer for `sender`'s events. Returns `None` if `sender` is an
+    /// mxid, whose events are not signed. Fails if this device does not
+    /// hold the self-signing key.
+    pub(crate) async fn signer(&self, sender: &UserId) -> Result<Option<Signer>> {
+        if !is_member_key(sender) {
+            return Ok(None);
+        }
+        self.self_signing()
+            .await?
+            .and_then(|(seed, published)| Signer::new(sender, &seed, published))
+            .map(Some)
+            .ok_or_else(|| {
+                super::Error::NotAuthorized(
+                    "this device does not hold the self-signing key: verify or recover it".into(),
+                )
+            })
+    }
+
+    /// Our self-signing key, if this device holds it: its seed (base64)
+    /// and its published form.
+    pub(crate) async fn self_signing(&self) -> Result<Option<(String, Value)>> {
+        let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(crate::Error::AuthenticationRequired)?;
+        let seed = olm
+            .export_cross_signing_keys()
+            .await
+            .map_err(crate::Error::from)?
+            .and_then(|keys| keys.self_signing_key.clone());
+        let published = olm
+            .get_identity(me, None)
+            .await
+            .map_err(crate::Error::from)?
+            .and_then(|i| i.own())
+            .map(|own| serde_json::to_value(own.self_signing_key().as_ref()))
+            .transpose()?;
+        Ok(seed.zip(published))
+    }
+
+    /// Our member id: that of our master key, or our mxid if we have no
+    /// cross-signing identity.
+    pub async fn member_id(&self) -> Result<OwnedUserId> {
+        let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
+        Ok(match self.account_key().await? {
+            Some(key) => member_id_for_key(&key),
+            None => me.to_owned(),
+        })
+    }
+
+    /// Where we can be reached: our mxid, since to-device messages are the
+    /// only transport this crate implements.
+    pub(crate) fn my_locators(&self) -> Vec<Locator> {
+        self.client.user_id().map(Locator::matrix).into_iter().collect()
+    }
+
+    /// Our own member content for `membership`.
+    pub(crate) async fn my_member_content(&self, membership: MembershipState) -> Result<Value> {
+        let key = self.account_key().await?;
+        Ok(member_content(membership, key.as_deref(), &self.my_locators()))
+    }
+}

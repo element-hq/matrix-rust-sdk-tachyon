@@ -672,6 +672,19 @@ impl EventCacheInner {
         }
     }
 
+    /// Whether the room is a photon room. Its timeline events are injected
+    /// already decrypted and its room keys only ever encrypt to-device
+    /// traffic, so there is nothing to redecrypt, and searching for
+    /// candidates would load every event of the room.
+    fn is_photon(&self, room_id: &RoomId) -> bool {
+        #[cfg(feature = "experimental-photon")]
+        if let Ok(client) = self.client() {
+            return client.get_room(room_id).is_some_and(|room| room.is_photon());
+        }
+        let _ = room_id;
+        false
+    }
+
     /// Attempt to redecrypt events after a room key with the given session ID
     /// has been received.
     #[instrument(skip_all, fields(room_id, session_id))]
@@ -680,6 +693,9 @@ impl EventCacheInner {
         room_id: &RoomId,
         session_id: SessionId<'_>,
     ) -> Result<(), EventCacheError> {
+        if self.is_photon(room_id) {
+            return Ok(());
+        }
         // Get all the relevant UTDs.
         let events = self.all_encrypted_events(room_id, session_id).await?;
         self.retry_decryption_for_events(room_id, events).await
@@ -818,6 +834,9 @@ impl EventCacheInner {
         let Some(room) = client.get_room(room_id) else {
             return Ok(());
         };
+        if self.is_photon(room_id) {
+            return Ok(());
+        }
 
         // Get all the relevant events.
         let events = self.all_decrypted_events(room_id, session_id).await?;

@@ -20,6 +20,18 @@ use ruma::{OwnedUserId, RoomId};
 
 use crate::{EncryptionState, Result, RoomMemberships, StateStore, store::BaseStateStore};
 
+/// The users whose device keys a server can be asked for. A photon member
+/// key (`@<key>:key.invalid`) is not one: no server knows it, so it would
+/// stay outdated and be queried again on every sync, with every other
+/// member key of every room. `.invalid` is reserved (RFC 2606), so no real
+/// user is left out.
+fn trackable(users: &BTreeSet<OwnedUserId>) -> impl Iterator<Item = &ruma::UserId> {
+    users
+        .iter()
+        .filter(|user| !user.server_name().as_str().ends_with(".invalid"))
+        .map(AsRef::as_ref)
+}
+
 /// Update tracked users, if the room is encrypted.
 pub async fn update(
     olm_machine: Option<&OlmMachine>,
@@ -30,7 +42,7 @@ pub async fn update(
         && let Some(olm) = olm_machine
         && !user_ids_to_track.is_empty()
     {
-        olm.update_tracked_users(user_ids_to_track.iter().map(AsRef::as_ref)).await?
+        olm.update_tracked_users(trackable(user_ids_to_track)).await?
     }
 
     Ok(())
@@ -54,12 +66,16 @@ pub async fn update_or_set_if_room_is_newly_encrypted(
         if !previous_room_encryption_state.is_encrypted() {
             // The room turned on encryption in this sync, we need to also get
             // all the existing users and mark them for tracking.
-            let user_ids = state_store.get_user_ids(room_id, RoomMemberships::ACTIVE).await?;
-            olm.update_tracked_users(user_ids.iter().map(AsRef::as_ref)).await?
+            let user_ids: BTreeSet<_> = state_store
+                .get_user_ids(room_id, RoomMemberships::ACTIVE)
+                .await?
+                .into_iter()
+                .collect();
+            olm.update_tracked_users(trackable(&user_ids)).await?
         }
 
         if !user_ids_to_track.is_empty() {
-            olm.update_tracked_users(user_ids_to_track.iter().map(AsRef::as_ref)).await?;
+            olm.update_tracked_users(trackable(user_ids_to_track)).await?;
         }
     }
 

@@ -1290,6 +1290,12 @@ impl Room {
     /// quick succession, in that case the return value will be `None`. This
     /// method does nothing if the members are already synced.
     pub async fn sync_members(&self) -> Result<()> {
+        #[cfg(feature = "experimental-photon")]
+        if self.is_photon() {
+            // All members are in the injected state; there is no server room.
+            return Ok(());
+        }
+
         if !self.are_events_visible() {
             return Ok(());
         }
@@ -3933,8 +3939,15 @@ impl Room {
 
         let room_id = self.room_id();
 
-        let request = forget_room::v3::Request::new(room_id.to_owned());
-        let _response = self.client.send(request).await?;
+        #[cfg(feature = "experimental-photon")]
+        let is_photon = self.is_photon();
+        #[cfg(not(feature = "experimental-photon"))]
+        let is_photon = false;
+
+        if !is_photon {
+            let request = forget_room::v3::Request::new(room_id.to_owned());
+            let _response = self.client.send(request).await?;
+        }
 
         // If it was a DM, remove the room from the `m.direct` global account
         // data.
@@ -4079,6 +4092,11 @@ impl Room {
     pub async fn set_unread_flag(&self, unread: bool) -> Result<()> {
         if self.is_marked_unread() == unread {
             // The request is not necessary.
+            return Ok(());
+        }
+
+        #[cfg(feature = "experimental-photon")]
+        if self.is_photon() {
             return Ok(());
         }
 

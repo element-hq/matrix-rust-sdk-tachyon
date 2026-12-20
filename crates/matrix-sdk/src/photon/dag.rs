@@ -29,6 +29,7 @@ use std::{
 
 use matrix_sdk_base::event_cache::store::photon::{PhotonChanges, PhotonEvent, PhotonStateRow};
 use ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, RoomId, UserId};
+use serde::{Deserialize, Serialize};
 
 use super::{
     event::{Pdu, PduError, PduWire},
@@ -47,6 +48,15 @@ use super::{
 pub type StateMap = neutrino::StateMap<OwnedEventId>;
 
 type Slot = (String, String);
+
+/// Events kept loaded before the working set is dropped and reloaded on
+/// demand.
+// Shortcut: all-or-nothing eviction; LRU if reloading shows up in profiles.
+// Small under test, so tests run through eviction.
+const CACHE_CAP: usize = if cfg!(test) { 40 } else { 4096 };
+
+/// Times kept when the time index is cut back.
+const KEEP_TIMES: usize = if cfg!(test) { 10 } else { 1024 };
 
 /// What happened to an event offered to [`RoomDag::accept`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +116,17 @@ pub enum DagError {
     /// be accepted when it arrives.
     #[error("event {0} is not signed by its sender")]
     Unsigned(OwnedEventId),
+}
+
+/// What the store keeps per room besides its events and state rows.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RoomValue {
+    create_id: OwnedEventId,
+    event_extremities: BTreeSet<OwnedEventId>,
+    state_extremities: BTreeSet<OwnedEventId>,
+    last_time: Option<String>,
+    #[serde(default)]
+    strict: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -294,6 +315,17 @@ impl RoomDag {
             fresh: Vec::new(),
             strict: false,
         }
+    }
+
+    /// A stored room, from its serialised [`RoomValue`]. Everything else is
+    /// loaded on demand.
+    pub(crate) fn load(room_id: OwnedRoomId, value: &[u8]) -> serde_json::Result<Self> {
+        let value: RoomValue = serde_json::from_slice(value)?;
+        let mut dag = Self::empty(room_id, value.create_id, value.last_time);
+        dag.event_extremities = value.event_extremities;
+        dag.state_extremities = value.state_extremities;
+        dag.strict = value.strict;
+        Ok(dag)
     }
 
     /// Build a DAG from events in any order (a peer's state bundle). Returns
@@ -920,6 +952,130 @@ impl RoomDag {
     #[cfg(test)]
     pub fn state_after_of(&self, id: &EventId) -> Option<Arc<StateMap>> {
         self.state_after.get(id).cloned()
+    }
+
+    /// Start a round of work: [`Self::fresh_live`] counts from here.
+    pub(crate) fn begin(&mut self) {
+        self.fresh.clear();
+    }
+
+    /// The events accepted (and not soft-failed) in the current round of
+    /// work (since `Self::begin`), in canonical order.
+    pub fn fresh_live(&self) -> Vec<Pdu> {
+        let mut live: Vec<&Node> = self
+            .fresh
+            .iter()
+            .filter_map(|id| self.nodes.get(id))
+            .filter(|n| !n.pdu.rejected && !n.pdu.soft_failed)
+            .collect();
+        live.sort_by(|a, b| a.time.cmp(&b.time));
+        live.into_iter().map(|n| (*n.pdu).clone()).collect()
+    }
+
+    /// The unsaved changes, with the room value, and the events whose
+    /// contents to save alongside.
+    pub(crate) fn take_changes(&mut self) -> Option<(PhotonChanges, Vec<Arc<Pdu>>)> {
+        if self.changes.is_empty() {
+            return None;
+        }
+        let mut changes = std::mem::take(&mut self.changes);
+        let pdus = changes.events.iter().map(|e| self.nodes[&e.event_id].pdu.clone()).collect();
+        let value = RoomValue {
+            create_id: self.create_id.clone(),
+            event_extremities: self.event_extremities.clone(),
+            state_extremities: self.state_extremities.clone(),
+            last_time: self.last_time(),
+            strict: self.strict,
+        };
+        changes.room = Some(serde_json::to_vec(&value).expect("room value serializes"));
+        Some((changes, pdus))
+    }
+
+    /// The latest time in the room.
+    pub(crate) fn last_time(&self) -> Option<String> {
+        self.by_time.keys().next_back().cloned().max(self.complete_after.clone())
+    }
+
+    /// Add the events loaded for a [`Need::Events`] or [`Need::AuthChain`],
+    /// with their times. Any of `requested` not among `found` is recorded
+    /// as one the store does not have.
+    pub(crate) fn loaded_events(&mut self, requested: &[OwnedEventId], found: Vec<(Pdu, String)>) {
+        for (pdu, time) in found {
+            self.nodes.insert(pdu.event_id.clone(), Node { pdu: Arc::new(pdu), time });
+        }
+        for id in requested {
+            if !self.nodes.contains_key(id) {
+                self.absent.insert(id.clone());
+            }
+        }
+    }
+
+    /// The `auth_events` of a loaded event.
+    pub(crate) fn loaded_auth_events(&self, id: &EventId) -> Option<&[OwnedEventId]> {
+        self.nodes.get(id).map(|n| &*n.pdu.auth_events)
+    }
+
+    /// Add the state after `id`, loaded for a [`Need::StateAfter`] as the
+    /// rows live at its time.
+    pub(crate) fn loaded_state_after(&mut self, id: OwnedEventId, rows: Vec<PhotonStateRow>) {
+        let state = rows.into_iter().map(|r| ((r.event_type, r.state_key), r.event_id)).collect();
+        self.state_after.insert(id, Arc::new(state));
+    }
+
+    /// Add the times of every event after `after` (all events if `None`),
+    /// loaded for a [`Need::After`].
+    pub(crate) fn loaded_times(&mut self, after: Option<String>, events: Vec<PhotonEvent>) {
+        for event in events {
+            let accepted_state = event.is_accepted_state();
+            self.by_time.insert(
+                event.time,
+                Placed { key: (event.origin_server_ts, event.event_id), accepted_state },
+            );
+        }
+        self.complete_after = after.min(self.complete_after.take());
+    }
+
+    /// Set the rows live at `time`, loaded for a [`Need::RowsAt`].
+    pub(crate) fn loaded_rows_at(&mut self, time: String, rows: Vec<PhotonStateRow>) {
+        self.rows_at = Some((time, rows));
+    }
+
+    /// Set the open rows, loaded for a [`Need::Open`].
+    pub(crate) fn loaded_open(&mut self, rows: Vec<PhotonStateRow>) {
+        self.open = Some(
+            rows.into_iter().map(|r| ((r.event_type.clone(), r.state_key.clone()), r)).collect(),
+        );
+    }
+
+    /// The time of a loaded event.
+    pub(crate) fn loaded_time(&self, id: &EventId) -> Option<&str> {
+        self.nodes.get(id).map(|n| n.time.as_str())
+    }
+
+    /// Drop cached state, and the loaded events and times if they have
+    /// grown past [`CACHE_CAP`].
+    pub(crate) fn trim(&mut self) {
+        // Keep the state after the current heads only. The state after any
+        // other event is needed only for an event that cites old heads,
+        // and is then read back from the store's rows. Each entry is a map
+        // of the whole room's state, so keeping one per loaded event costs
+        // memory in proportion to events times members.
+        let heads = &self.state_extremities;
+        self.state_after.retain(|id, _| heads.contains(id));
+        if self.nodes.len() > CACHE_CAP {
+            let create = self.nodes.remove(&self.create_id);
+            self.nodes.clear();
+            self.nodes.extend(create.map(|node| (self.create_id.clone(), node)));
+            self.state_after.clear();
+            self.absent.clear();
+            self.whole = false;
+            self.all_rows = None;
+        }
+        if self.by_time.len() > CACHE_CAP {
+            let cut = self.by_time.keys().nth_back(KEEP_TIMES).cloned().expect("over the cap");
+            self.by_time = self.by_time.split_off(&cut);
+            self.complete_after = self.complete_after.take().max(Some(cut));
+        }
     }
 }
 

@@ -186,6 +186,18 @@ impl Client {
         &self,
         response: &BaseSyncResponse,
     ) -> Result<()> {
+        self.call_sync_response_handlers_inner(response, true).await
+    }
+
+    /// Same as [`Self::call_sync_response_handlers`], except that the
+    /// room-updates broadcast (which feeds the event cache's listener task)
+    /// is skipped unless `broadcast_room_updates` is set. For callers that
+    /// have already updated the event cache themselves.
+    pub(crate) async fn call_sync_response_handlers_inner(
+        &self,
+        response: &BaseSyncResponse,
+        broadcast_room_updates: bool,
+    ) -> Result<()> {
         let _timer = timer!(Level::TRACE, "_method");
 
         let BaseSyncResponse { rooms, presence, account_data, to_device, notifications } = response;
@@ -203,7 +215,7 @@ impl Client {
         // Well, the same thing as if this condition didn't exist: if the
         // receiver would be created right after `send` is called, it would have
         // missed the update. That's okay.
-        if self.inner.room_updates_sender.receiver_count() > 0 {
+        if broadcast_room_updates && self.inner.room_updates_sender.receiver_count() > 0 {
             // Ignore errors when there are no receivers.
             let _ = self.inner.room_updates_sender.send(rooms.clone());
         }
