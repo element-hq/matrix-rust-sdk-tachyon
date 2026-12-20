@@ -25,6 +25,8 @@ use matrix_sdk_common::{
 };
 use ruma::{EventId, OwnedEventId, RoomId, events::relation::RelationType};
 
+#[cfg(feature = "experimental-photon")]
+use super::photon::{PhotonChanges, PhotonEvent, PhotonEventRange, PhotonStateRow};
 use super::{
     super::{Event, Gap, thread::ThreadInfo},
     EventCacheStoreError,
@@ -229,6 +231,77 @@ pub trait EventCacheStore: AsyncTraitDeps {
     /// without causing an error.
     async fn save_event(&self, room_id: &RoomId, event: Event) -> Result<(), Self::Error>;
 
+    /// Photon: the DAG records we hold of these events of a room.
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_events(
+        &self,
+        room_id: &RoomId,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<PhotonEvent>, EventCacheStoreError> {
+        let _ = (room_id, event_ids);
+        Err(EventCacheStoreError::PhotonUnsupported)
+    }
+
+    /// Photon: a room's events in time order.
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_event_range(
+        &self,
+        room_id: &RoomId,
+        range: PhotonEventRange,
+    ) -> Result<Vec<PhotonEvent>, EventCacheStoreError> {
+        let _ = (room_id, range);
+        Err(EventCacheStoreError::PhotonUnsupported)
+    }
+
+    /// Photon: the temporal state rows of a room live at `time`.
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_state_at(
+        &self,
+        room_id: &RoomId,
+        time: &str,
+    ) -> Result<Vec<PhotonStateRow>, EventCacheStoreError> {
+        let _ = (room_id, time);
+        Err(EventCacheStoreError::PhotonUnsupported)
+    }
+
+    /// Photon: the per-room value last saved with [`Self::photon_save`].
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_room(&self, room_id: &RoomId) -> Result<Option<Vec<u8>>, EventCacheStoreError> {
+        let _ = room_id;
+        Err(EventCacheStoreError::PhotonUnsupported)
+    }
+
+    /// Photon: the events of a room among `event_ids` (as
+    /// [`Self::find_event`] finds them, linked or not), in one read. Unknown
+    /// ids are skipped; the order is unspecified.
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_find_events(
+        &self,
+        room_id: &RoomId,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<Event>, EventCacheStoreError> {
+        let _ = (room_id, event_ids);
+        Err(EventCacheStoreError::PhotonUnsupported)
+    }
+
+    /// Photon: apply changes to a room's tables atomically.
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_save(
+        &self,
+        room_id: &RoomId,
+        changes: PhotonChanges,
+    ) -> Result<(), EventCacheStoreError> {
+        let _ = (room_id, changes);
+        Err(EventCacheStoreError::PhotonUnsupported)
+    }
+
+    /// Photon: forget everything about a room.
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_remove_room(&self, room_id: &RoomId) -> Result<(), EventCacheStoreError> {
+        let _ = room_id;
+        Err(EventCacheStoreError::PhotonUnsupported)
+    }
+
     /// Close the store, releasing all held resources (database connections,
     /// file descriptors, file locks).
     ///
@@ -397,6 +470,61 @@ impl<T: EventCacheStore> EventCacheStore for EraseEventCacheStoreError<T> {
 
     async fn save_event(&self, room_id: &RoomId, event: Event) -> Result<(), Self::Error> {
         self.0.save_event(room_id, event).await.map_err(Into::into)
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_events(
+        &self,
+        room_id: &RoomId,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<PhotonEvent>, EventCacheStoreError> {
+        self.0.photon_events(room_id, event_ids).await
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_event_range(
+        &self,
+        room_id: &RoomId,
+        range: PhotonEventRange,
+    ) -> Result<Vec<PhotonEvent>, EventCacheStoreError> {
+        self.0.photon_event_range(room_id, range).await
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_state_at(
+        &self,
+        room_id: &RoomId,
+        time: &str,
+    ) -> Result<Vec<PhotonStateRow>, EventCacheStoreError> {
+        self.0.photon_state_at(room_id, time).await
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_room(&self, room_id: &RoomId) -> Result<Option<Vec<u8>>, EventCacheStoreError> {
+        self.0.photon_room(room_id).await
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_find_events(
+        &self,
+        room_id: &RoomId,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<Event>, EventCacheStoreError> {
+        self.0.photon_find_events(room_id, event_ids).await
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_save(
+        &self,
+        room_id: &RoomId,
+        changes: PhotonChanges,
+    ) -> Result<(), EventCacheStoreError> {
+        self.0.photon_save(room_id, changes).await
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_remove_room(&self, room_id: &RoomId) -> Result<(), EventCacheStoreError> {
+        self.0.photon_remove_room(room_id).await
     }
 
     async fn close(&self) -> Result<(), Self::Error> {

@@ -17,10 +17,10 @@
 // complete, we can remove this line and clean up any dead code.
 #![allow(dead_code)]
 
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use indexed_db_futures::{
-    Build, BuildSerde, cursor::CursorDirection, internals::SystemRepr, query_source::QuerySource,
-    transaction as inner,
+    Build, BuildSerde, KeyRange, cursor::CursorDirection, internals::SystemRepr,
+    query_source::QuerySource, transaction as inner,
 };
 use serde::{
     Serialize,
@@ -182,6 +182,50 @@ impl<'a> Transaction<'a> {
     {
         let range: IndexedKeyRange<K> = range.into().encoded(self.serializer.inner());
         self.get_items_by_key::<T, K>(range).await
+    }
+
+    /// Query IndexedDB for at most `limit` items in the given key range, read
+    /// lazily with a cursor in the given [`direction`](CursorDirection).
+    ///
+    /// Unlike [`Self::get_items_by_key`], the range's bounds may be open.
+    pub async fn get_items_by_key_range_with_limit<T, K>(
+        &self,
+        range: KeyRange<K>,
+        direction: CursorDirection,
+        limit: usize,
+    ) -> Result<Vec<T>, TransactionError>
+    where
+        T: Indexed,
+        T::IndexedType: DeserializeOwned,
+        T::Error: AsyncErrorDeps,
+        K: IndexedKey<T> + Serialize,
+    {
+        let object_store = self.transaction.object_store(T::OBJECT_STORE)?;
+        let values: Vec<T::IndexedType> = if let Some(index) = K::INDEX {
+            let index = object_store.index(index)?;
+            match index.open_cursor().with_query(range).with_direction(direction).serde()?.await? {
+                Some(cursor) => cursor.stream_ser().take(limit).try_collect().await?,
+                None => Vec::new(),
+            }
+        } else {
+            match object_store
+                .open_cursor()
+                .with_query(range)
+                .with_direction(direction)
+                .serde()?
+                .await?
+            {
+                Some(cursor) => cursor.stream_ser().take(limit).try_collect().await?,
+                None => Vec::new(),
+            }
+        };
+        values
+            .into_iter()
+            .map(|value| {
+                T::from_indexed(value, self.serializer.inner())
+                    .map_err(|e| TransactionError::Serialization(Box::new(e)))
+            })
+            .collect()
     }
 
     /// Query IndexedDB for items that match the given key component range and

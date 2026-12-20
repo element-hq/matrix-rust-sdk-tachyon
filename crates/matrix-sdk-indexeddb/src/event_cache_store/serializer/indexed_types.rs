@@ -916,3 +916,316 @@ impl IndexedPrefixKeyBounds<Thread, &RoomId> for IndexedThreadIdKey {
         Self(room_id, (*INDEXED_KEY_UPPER_STRING).clone())
     }
 }
+
+#[cfg(feature = "experimental-photon")]
+pub use photon::*;
+
+#[cfg(feature = "experimental-photon")]
+mod photon {
+    use super::*;
+    use crate::event_cache_store::types::{PhotonEvent, PhotonRoom, PhotonStateRow};
+
+    /// A photon time, which sorts in its room's canonical order. Times are
+    /// never hashed, so that keys containing them sort by time.
+    pub type IndexedPhotonTime = String;
+
+    /// Represents the [`PHOTON_EVENTS`][1] object store.
+    ///
+    /// [1]: crate::event_cache_store::migrations::v12::create_photon_object_stores
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct IndexedPhotonEvent {
+        /// The primary key of the object store.
+        pub id: IndexedPhotonEventIdKey,
+        /// An indexed key on the object store, which represents the time of
+        /// the event in its room.
+        pub time: IndexedPhotonEventTimeKey,
+        /// An indexed key on the object store, which represents the time of
+        /// the event in its room if it's an accepted state event.
+        pub accepted_state: Option<IndexedPhotonEventAcceptedStateKey>,
+        /// The (possibly) encrypted content of the event.
+        pub content: MaybeEncrypted,
+    }
+
+    impl Indexed for PhotonEvent {
+        const OBJECT_STORE: &'static str = keys::PHOTON_EVENTS;
+
+        type IndexedType = IndexedPhotonEvent;
+        type Error = CryptoStoreError;
+
+        fn to_indexed(
+            &self,
+            serializer: &SafeEncodeSerializer,
+        ) -> Result<Self::IndexedType, Self::Error> {
+            let time = (&*self.room_id, self.event.time.as_str());
+            Ok(IndexedPhotonEvent {
+                id: IndexedPhotonEventIdKey::encode(
+                    (&self.room_id, &self.event.event_id),
+                    serializer,
+                ),
+                time: IndexedPhotonEventTimeKey::encode(time, serializer),
+                accepted_state: self
+                    .event
+                    .is_accepted_state()
+                    .then(|| IndexedPhotonEventAcceptedStateKey::encode(time, serializer)),
+                content: serializer.maybe_encrypt_value(self)?,
+            })
+        }
+
+        fn from_indexed(
+            indexed: Self::IndexedType,
+            serializer: &SafeEncodeSerializer,
+        ) -> Result<Self, Self::Error> {
+            serializer.maybe_decrypt_value(indexed.content)
+        }
+    }
+
+    /// The value associated with the [primary key](IndexedPhotonEvent::id) of
+    /// the [`PHOTON_EVENTS`][1] object store, which is constructed from:
+    ///
+    /// - The (possibly) hashed Room ID
+    /// - The (possibly) hashed Event ID.
+    ///
+    /// [1]: crate::event_cache_store::migrations::v12::create_photon_object_stores
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct IndexedPhotonEventIdKey(IndexedRoomId, IndexedEventId);
+
+    impl IndexedKey<PhotonEvent> for IndexedPhotonEventIdKey {
+        type KeyComponents<'a> = (&'a RoomId, &'a EventId);
+
+        fn encode(
+            (room_id, event_id): Self::KeyComponents<'_>,
+            serializer: &SafeEncodeSerializer,
+        ) -> Self {
+            let room_id = serializer.encode_key_as_string(keys::ROOMS, room_id.as_str());
+            let event_id = serializer.encode_key_as_string(keys::PHOTON_EVENTS, event_id);
+            Self(room_id, event_id)
+        }
+    }
+
+    impl IndexedPrefixKeyBounds<PhotonEvent, &RoomId> for IndexedPhotonEventIdKey {
+        fn lower_key_with_prefix(room_id: &RoomId, serializer: &SafeEncodeSerializer) -> Self {
+            let room_id = serializer.encode_key_as_string(keys::ROOMS, room_id.as_str());
+            Self(room_id, (*INDEXED_KEY_LOWER_STRING).clone())
+        }
+
+        fn upper_key_with_prefix(room_id: &RoomId, serializer: &SafeEncodeSerializer) -> Self {
+            let room_id = serializer.encode_key_as_string(keys::ROOMS, room_id.as_str());
+            Self(room_id, (*INDEXED_KEY_UPPER_STRING).clone())
+        }
+    }
+
+    /// The value associated with the [`time`](IndexedPhotonEvent::time) index
+    /// of the [`PHOTON_EVENTS`][1] object store, which is constructed from:
+    ///
+    /// - The (possibly) hashed Room ID
+    /// - The time of the event.
+    ///
+    /// [1]: crate::event_cache_store::migrations::v12::create_photon_object_stores
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct IndexedPhotonEventTimeKey(IndexedRoomId, IndexedPhotonTime);
+
+    impl IndexedKey<PhotonEvent> for IndexedPhotonEventTimeKey {
+        const INDEX: Option<&'static str> = Some(keys::PHOTON_EVENTS_TIME);
+
+        type KeyComponents<'a> = (&'a RoomId, &'a str);
+
+        fn encode(
+            (room_id, time): Self::KeyComponents<'_>,
+            serializer: &SafeEncodeSerializer,
+        ) -> Self {
+            Self(serializer.encode_key_as_string(keys::ROOMS, room_id.as_str()), time.to_owned())
+        }
+    }
+
+    /// The value associated with the
+    /// [`accepted_state`](IndexedPhotonEvent::accepted_state) index of the
+    /// [`PHOTON_EVENTS`][1] object store, which is constructed from:
+    ///
+    /// - The (possibly) hashed Room ID
+    /// - The time of the event.
+    ///
+    /// Only accepted state events have one, so the index holds only them.
+    ///
+    /// [1]: crate::event_cache_store::migrations::v12::create_photon_object_stores
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct IndexedPhotonEventAcceptedStateKey(IndexedRoomId, IndexedPhotonTime);
+
+    impl IndexedKey<PhotonEvent> for IndexedPhotonEventAcceptedStateKey {
+        const INDEX: Option<&'static str> = Some(keys::PHOTON_EVENTS_ACCEPTED_STATE);
+
+        type KeyComponents<'a> = (&'a RoomId, &'a str);
+
+        fn encode(
+            (room_id, time): Self::KeyComponents<'_>,
+            serializer: &SafeEncodeSerializer,
+        ) -> Self {
+            Self(serializer.encode_key_as_string(keys::ROOMS, room_id.as_str()), time.to_owned())
+        }
+    }
+
+    /// Represents the [`PHOTON_STATE`][1] object store.
+    ///
+    /// [1]: crate::event_cache_store::migrations::v12::create_photon_object_stores
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct IndexedPhotonStateRow {
+        /// The primary key of the object store.
+        pub id: IndexedPhotonStateRowIdKey,
+        /// An indexed key on the object store, which represents the end of
+        /// the row.
+        pub end: IndexedPhotonStateRowEndKey,
+        /// The (possibly) encrypted content of the row.
+        pub content: MaybeEncrypted,
+    }
+
+    impl Indexed for PhotonStateRow {
+        const OBJECT_STORE: &'static str = keys::PHOTON_STATE;
+
+        type IndexedType = IndexedPhotonStateRow;
+        type Error = CryptoStoreError;
+
+        fn to_indexed(
+            &self,
+            serializer: &SafeEncodeSerializer,
+        ) -> Result<Self::IndexedType, Self::Error> {
+            let row = &self.row;
+            Ok(IndexedPhotonStateRow {
+                id: IndexedPhotonStateRowIdKey::encode(
+                    (&self.room_id, &row.event_type, &row.state_key, &row.start),
+                    serializer,
+                ),
+                end: IndexedPhotonStateRowEndKey::encode(
+                    (&self.room_id, row.end.as_deref()),
+                    serializer,
+                ),
+                content: serializer.maybe_encrypt_value(self)?,
+            })
+        }
+
+        fn from_indexed(
+            indexed: Self::IndexedType,
+            serializer: &SafeEncodeSerializer,
+        ) -> Result<Self, Self::Error> {
+            serializer.maybe_decrypt_value(indexed.content)
+        }
+    }
+
+    /// The value associated with the [primary key](IndexedPhotonStateRow::id)
+    /// of the [`PHOTON_STATE`][1] object store, which is constructed from:
+    ///
+    /// - The (possibly) hashed Room ID
+    /// - The (possibly) hashed event type
+    /// - The (possibly) hashed state key
+    /// - The start of the row.
+    ///
+    /// [1]: crate::event_cache_store::migrations::v12::create_photon_object_stores
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct IndexedPhotonStateRowIdKey(IndexedRoomId, String, String, IndexedPhotonTime);
+
+    impl IndexedKey<PhotonStateRow> for IndexedPhotonStateRowIdKey {
+        type KeyComponents<'a> = (&'a RoomId, &'a str, &'a str, &'a str);
+
+        fn encode(
+            (room_id, event_type, state_key, start): Self::KeyComponents<'_>,
+            serializer: &SafeEncodeSerializer,
+        ) -> Self {
+            Self(
+                serializer.encode_key_as_string(keys::ROOMS, room_id.as_str()),
+                serializer.encode_key_as_string(keys::PHOTON_STATE, event_type),
+                serializer.encode_key_as_string(keys::PHOTON_STATE, state_key),
+                start.to_owned(),
+            )
+        }
+    }
+
+    impl IndexedPrefixKeyBounds<PhotonStateRow, &RoomId> for IndexedPhotonStateRowIdKey {
+        fn lower_key_with_prefix(room_id: &RoomId, serializer: &SafeEncodeSerializer) -> Self {
+            let room_id = serializer.encode_key_as_string(keys::ROOMS, room_id.as_str());
+            let lower = &*INDEXED_KEY_LOWER_STRING;
+            Self(room_id, lower.clone(), lower.clone(), lower.clone())
+        }
+
+        fn upper_key_with_prefix(room_id: &RoomId, serializer: &SafeEncodeSerializer) -> Self {
+            let room_id = serializer.encode_key_as_string(keys::ROOMS, room_id.as_str());
+            let upper = &*INDEXED_KEY_UPPER_STRING;
+            Self(room_id, upper.clone(), upper.clone(), upper.clone())
+        }
+    }
+
+    /// The value associated with the [`end`](IndexedPhotonStateRow::end) index
+    /// of the [`PHOTON_STATE`][1] object store, which is constructed from:
+    ///
+    /// - The (possibly) hashed Room ID
+    /// - The end of the row, or [`INDEXED_KEY_UPPER_STRING`] while it's open,
+    ///   which sorts after every time.
+    ///
+    /// [1]: crate::event_cache_store::migrations::v12::create_photon_object_stores
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct IndexedPhotonStateRowEndKey(IndexedRoomId, IndexedPhotonTime);
+
+    impl IndexedKey<PhotonStateRow> for IndexedPhotonStateRowEndKey {
+        const INDEX: Option<&'static str> = Some(keys::PHOTON_STATE_END);
+
+        type KeyComponents<'a> = (&'a RoomId, Option<&'a str>);
+
+        fn encode(
+            (room_id, end): Self::KeyComponents<'_>,
+            serializer: &SafeEncodeSerializer,
+        ) -> Self {
+            let room_id = serializer.encode_key_as_string(keys::ROOMS, room_id.as_str());
+            Self(room_id, end.unwrap_or(&INDEXED_KEY_UPPER_STRING).to_owned())
+        }
+    }
+
+    /// Represents the [`PHOTON_ROOMS`][1] object store.
+    ///
+    /// [1]: crate::event_cache_store::migrations::v12::create_photon_object_stores
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct IndexedPhotonRoom {
+        /// The primary key of the object store.
+        pub id: IndexedPhotonRoomIdKey,
+        /// The (possibly) encrypted content of the room.
+        pub content: MaybeEncrypted,
+    }
+
+    impl Indexed for PhotonRoom {
+        const OBJECT_STORE: &'static str = keys::PHOTON_ROOMS;
+
+        type IndexedType = IndexedPhotonRoom;
+        type Error = CryptoStoreError;
+
+        fn to_indexed(
+            &self,
+            serializer: &SafeEncodeSerializer,
+        ) -> Result<Self::IndexedType, Self::Error> {
+            Ok(IndexedPhotonRoom {
+                id: <IndexedPhotonRoomIdKey as IndexedKey<PhotonRoom>>::encode(
+                    &self.room_id,
+                    serializer,
+                ),
+                content: serializer.maybe_encrypt_value(self)?,
+            })
+        }
+
+        fn from_indexed(
+            indexed: Self::IndexedType,
+            serializer: &SafeEncodeSerializer,
+        ) -> Result<Self, Self::Error> {
+            serializer.maybe_decrypt_value(indexed.content)
+        }
+    }
+
+    /// The value associated with the [primary key](IndexedPhotonRoom::id) of
+    /// the [`PHOTON_ROOMS`][1] object store, which is the (possibly) hashed
+    /// Room ID.
+    ///
+    /// [1]: crate::event_cache_store::migrations::v12::create_photon_object_stores
+    pub type IndexedPhotonRoomIdKey = IndexedRoomId;
+
+    impl IndexedKey<PhotonRoom> for IndexedPhotonRoomIdKey {
+        type KeyComponents<'a> = &'a RoomId;
+
+        fn encode(room_id: Self::KeyComponents<'_>, serializer: &SafeEncodeSerializer) -> Self {
+            serializer.encode_key_as_string(keys::ROOMS, room_id.as_str())
+        }
+    }
+}

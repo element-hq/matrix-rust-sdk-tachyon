@@ -25,6 +25,8 @@ safe-encode-traits = []
 safe-encode-serializer = ["dep:matrix-sdk-crypto", "safe-encode-traits"]
 indexed-type-serializer = ["safe-encode-serializer"]
 testing = ["matrix-sdk-crypto?/testing"]
+# Photon rooms' DAG tables in the event cache store.
+experimental-photon = ["matrix-sdk-base?/experimental-photon"]
 experimental-encrypted-state-events = [
     "matrix-sdk-crypto?/experimental-encrypted-state-events"
 ]

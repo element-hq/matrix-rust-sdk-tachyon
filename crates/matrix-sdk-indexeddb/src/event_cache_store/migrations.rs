@@ -21,10 +21,10 @@ use thiserror::Error;
 
 /// The current version and keys used in the database.
 pub mod current {
-    use super::{Version, v11};
+    use super::{Version, v12};
 
-    pub const VERSION: Version = Version::V11;
-    pub use v11::keys;
+    pub const VERSION: Version = Version::V12;
+    pub use v12::keys;
 }
 
 /// Opens a connection to the IndexedDB database and takes care of upgrading it
@@ -74,6 +74,8 @@ pub enum Version {
     V10 = 10,
     /// Version 11 of the database, for details see [`v11`].
     V11 = 11,
+    /// Version 12 of the database, for details see [`v12`].
+    V12 = 12,
 }
 
 impl Version {
@@ -91,7 +93,8 @@ impl Version {
             Self::V8 => v8::upgrade(transaction).map(Some),
             Self::V9 => v9::upgrade(transaction).map(Some),
             Self::V10 => v10::upgrade(transaction).map(Some),
-            Self::V11 => Ok(None),
+            Self::V11 => v11::upgrade(transaction).map(Some),
+            Self::V12 => Ok(None),
         }
     }
 }
@@ -117,6 +120,7 @@ impl TryFrom<u32> for Version {
             9 => Ok(Version::V9),
             10 => Ok(Version::V10),
             11 => Ok(Version::V11),
+            12 => Ok(Version::V12),
             v => Err(UnknownVersionError(v)),
         }
     }
@@ -695,6 +699,76 @@ pub mod v11 {
         let threads = transaction.object_store(keys::THREADS)?;
         threads.clear()?;
 
+        Ok(())
+    }
+
+    /// Upgrade database from `v11` to `v12`.
+    pub fn upgrade(transaction: &Transaction<'_>) -> Result<Version, Error> {
+        v12::create_photon_object_stores(transaction.db())?;
+        Ok(Version::V12)
+    }
+}
+
+pub mod v12 {
+    use indexed_db_futures::Build;
+
+    use super::*;
+
+    pub mod keys {
+        // Re-use all the same keys from `v11`.
+        pub use super::super::v11::keys::*;
+
+        pub const PHOTON_EVENTS: &str = "photon_events";
+        pub const PHOTON_EVENTS_KEY_PATH: &str = "id";
+        pub const PHOTON_EVENTS_TIME: &str = "photon_events_time";
+        pub const PHOTON_EVENTS_TIME_KEY_PATH: &str = "time";
+        pub const PHOTON_EVENTS_ACCEPTED_STATE: &str = "photon_events_accepted_state";
+        pub const PHOTON_EVENTS_ACCEPTED_STATE_KEY_PATH: &str = "accepted_state";
+        pub const PHOTON_STATE: &str = "photon_state";
+        pub const PHOTON_STATE_KEY_PATH: &str = "id";
+        pub const PHOTON_STATE_END: &str = "photon_state_end";
+        pub const PHOTON_STATE_END_KEY_PATH: &str = "end";
+        pub const PHOTON_ROOMS: &str = "photon_rooms";
+        pub const PHOTON_ROOMS_KEY_PATH: &str = "id";
+    }
+
+    /// Create the object stores holding photon rooms' DAG tables.
+    ///
+    /// - `photon_events`
+    ///   - Primary Key - `id` - the room and event id
+    ///   - Index - `time` - the room and the event's time
+    ///   - Index - `accepted_state` - the room and the event's time, only for
+    ///     accepted state events
+    /// - `photon_state`
+    ///   - Primary Key - `id` - the room, type, state key and start
+    ///   - Index - `end` - the room and the row's end, which sorts after every
+    ///     time while the row is open
+    /// - `photon_rooms`
+    ///   - Primary Key - `id` - the room
+    pub fn create_photon_object_stores(db: &Database) -> Result<(), Error> {
+        let events = db
+            .create_object_store(keys::PHOTON_EVENTS)
+            .with_key_path(keys::PHOTON_EVENTS_KEY_PATH.into())
+            .build()?;
+        let _ = events
+            .create_index(keys::PHOTON_EVENTS_TIME, keys::PHOTON_EVENTS_TIME_KEY_PATH.into())
+            .build()?;
+        let _ = events
+            .create_index(
+                keys::PHOTON_EVENTS_ACCEPTED_STATE,
+                keys::PHOTON_EVENTS_ACCEPTED_STATE_KEY_PATH.into(),
+            )
+            .build()?;
+        let _ = db
+            .create_object_store(keys::PHOTON_STATE)
+            .with_key_path(keys::PHOTON_STATE_KEY_PATH.into())
+            .build()?
+            .create_index(keys::PHOTON_STATE_END, keys::PHOTON_STATE_END_KEY_PATH.into())
+            .build()?;
+        let _ = db
+            .create_object_store(keys::PHOTON_ROOMS)
+            .with_key_path(keys::PHOTON_ROOMS_KEY_PATH.into())
+            .build()?;
         Ok(())
     }
 }

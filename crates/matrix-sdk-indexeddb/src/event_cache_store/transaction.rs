@@ -15,6 +15,10 @@
 use std::{collections::HashSet, ops::Deref};
 
 use indexed_db_futures::transaction as inner;
+#[cfg(feature = "experimental-photon")]
+use indexed_db_futures::{KeyRange, cursor::CursorDirection};
+#[cfg(feature = "experimental-photon")]
+use matrix_sdk_base::event_cache::store::photon::PhotonEventRange;
 use matrix_sdk_base::{
     event_cache::{Event as RawEvent, Gap as RawGap},
     linked_chunk::{ChunkContent, ChunkIdentifier, LinkedChunkId, RawChunk},
@@ -33,7 +37,7 @@ use crate::{
             IndexedLease, IndexedLeaseIdKey, IndexedLinkedChunkId, IndexedNextChunkIdKey,
             IndexedThread, IndexedThreadIdKey,
         },
-        types::{Chunk, ChunkType, Event, Gap, Lease, Position, Thread},
+        types::{Chunk, ChunkType, Event, Gap, Lease, OutOfBandEvent, Position, Thread},
     },
     serializer::indexed_type::{
         IndexedTypeSerializer,
@@ -41,6 +45,17 @@ use crate::{
         traits::{Indexed, IndexedKey, IndexedPrefixKeyBounds, IndexedPrefixKeyComponentBounds},
     },
     transaction::{Transaction, TransactionError},
+};
+#[cfg(feature = "experimental-photon")]
+use crate::{
+    event_cache_store::{
+        serializer::indexed_types::{
+            IndexedPhotonEventAcceptedStateKey, IndexedPhotonEventIdKey, IndexedPhotonEventTimeKey,
+            IndexedPhotonRoomIdKey, IndexedPhotonStateRowEndKey, IndexedPhotonStateRowIdKey,
+        },
+        types::{PhotonEvent, PhotonRoom, PhotonStateRow},
+    },
+    serializer::indexed_type::constants::{INDEXED_KEY_LOWER_STRING, INDEXED_KEY_UPPER_STRING},
 };
 
 /// Represents an IndexedDB transaction, but provides a convenient interface for
@@ -556,6 +571,40 @@ impl<'a> IndexeddbEventCacheStoreTransaction<'a> {
         Ok(indexed)
     }
 
+    /// Saves the content of an event in the given room, as
+    /// [`EventCacheStore::save_event`] does: every existing instance of the
+    /// event in the room keeps its position and takes the new content, and an
+    /// event not yet in the room is saved out-of-band, i.e. not linked to a
+    /// chunk. An event with no id is ignored.
+    ///
+    /// [`EventCacheStore::save_event`]: matrix_sdk_base::event_cache::store::EventCacheStore::save_event
+    pub async fn save_event_content(
+        &self,
+        room_id: &RoomId,
+        event: RawEvent,
+    ) -> Result<(), TransactionError> {
+        let Some(event_id) = event.event_id() else {
+            return Ok(());
+        };
+        let mut events = self
+            .get_events_by_room(room_id, event_id)
+            .await?
+            .into_iter()
+            .map(|e| e.with_content(event.clone()))
+            .collect::<Vec<Event>>();
+        if events.is_empty() {
+            events.push(Event::OutOfBand(OutOfBandEvent {
+                linked_chunk_id: LinkedChunkId::Room(room_id).to_owned(),
+                content: event,
+                position: (),
+            }));
+        }
+        for event in events {
+            self.put_event(&event).await?;
+        }
+        Ok(())
+    }
+
     /// Update all events in the store matching the given event ID by reading
     /// them, applying the function `F`, and then writing them back to
     /// IndexedDB.
@@ -747,5 +796,121 @@ impl<'a> IndexeddbEventCacheStoreTransaction<'a> {
             self.serializer().inner(),
         ))
         .await
+    }
+}
+
+#[cfg(feature = "experimental-photon")]
+impl IndexeddbEventCacheStoreTransaction<'_> {
+    /// Query IndexedDB for the photon event with the given id in the given
+    /// room.
+    pub async fn get_photon_event(
+        &self,
+        room_id: &RoomId,
+        event_id: &EventId,
+    ) -> Result<Option<PhotonEvent>, TransactionError> {
+        self.get_item_by_key_components::<PhotonEvent, IndexedPhotonEventIdKey>((room_id, event_id))
+            .await
+    }
+
+    /// Query IndexedDB for the photon events of the given room in the given
+    /// range, using the `accepted_state` index when only accepted state
+    /// events are wanted and the `time` index otherwise.
+    pub async fn get_photon_events_in_range(
+        &self,
+        room_id: &RoomId,
+        range: &PhotonEventRange,
+    ) -> Result<Vec<PhotonEvent>, TransactionError> {
+        if let (Some(after), Some(before)) = (&range.after, &range.before)
+            && after >= before
+        {
+            // An empty range, which IndexedDB would reject.
+            return Ok(Vec::new());
+        }
+        let direction =
+            if range.descending { CursorDirection::Prev } else { CursorDirection::Next };
+        if range.accepted_state_only {
+            let key_range =
+                self.photon_time_range::<IndexedPhotonEventAcceptedStateKey>(room_id, range);
+            self.get_items_by_key_range_with_limit::<PhotonEvent, _>(
+                key_range,
+                direction,
+                range.limit,
+            )
+            .await
+        } else {
+            let key_range = self.photon_time_range::<IndexedPhotonEventTimeKey>(room_id, range);
+            self.get_items_by_key_range_with_limit::<PhotonEvent, _>(
+                key_range,
+                direction,
+                range.limit,
+            )
+            .await
+        }
+    }
+
+    /// The key range of a room's photon events in the given range, by a key
+    /// made of the room and the event's time.
+    fn photon_time_range<K>(&self, room_id: &RoomId, range: &PhotonEventRange) -> KeyRange<K>
+    where
+        K: for<'b> IndexedKey<PhotonEvent, KeyComponents<'b> = (&'b RoomId, &'b str)>,
+    {
+        let serializer = self.serializer().inner();
+        let (after, before) = (range.after.as_deref(), range.before.as_deref());
+        KeyRange::Bound(
+            K::encode((room_id, after.unwrap_or(&INDEXED_KEY_LOWER_STRING)), serializer),
+            after.is_some(),
+            K::encode((room_id, before.unwrap_or(&INDEXED_KEY_UPPER_STRING)), serializer),
+            before.is_some(),
+        )
+    }
+
+    /// Query IndexedDB for the temporal state rows of the given room which are
+    /// live at the given time.
+    pub async fn get_photon_state_at(
+        &self,
+        room_id: &RoomId,
+        time: &str,
+    ) -> Result<Vec<PhotonStateRow>, TransactionError> {
+        // Read the rows ending after `time` (open rows sort last), then drop
+        // those starting after it.
+        //
+        // Shortcut: this reads every row that ended after `time`, so it's
+        // cheapest near the present, where most queries are; an index on start
+        // would serve queries deep in history better.
+        let range = IndexedKeyRange::Bound((room_id, Some(time)), (room_id, None));
+        let rows = self
+            .get_items_by_key_components::<PhotonStateRow, IndexedPhotonStateRowEndKey>(range)
+            .await?;
+        Ok(rows.into_iter().filter(|row| row.row.covers(time)).collect())
+    }
+
+    /// Query IndexedDB for the per-room photon value of the given room.
+    pub async fn get_photon_room(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<Option<PhotonRoom>, TransactionError> {
+        self.get_item_by_key_components::<PhotonRoom, IndexedPhotonRoomIdKey>(room_id).await
+    }
+
+    /// Delete all photon events, temporal state rows and the per-room value of
+    /// the given room.
+    pub async fn delete_photon_room(&self, room_id: &RoomId) -> Result<(), TransactionError> {
+        let serializer = self.serializer().inner();
+        self.delete_items_by_key::<PhotonEvent, IndexedPhotonEventIdKey>(
+            IndexedKeyRange::all_with_prefix(room_id, serializer),
+        )
+        .await?;
+        self.delete_items_by_key::<PhotonStateRow, IndexedPhotonStateRowIdKey>(
+            IndexedKeyRange::all_with_prefix(room_id, serializer),
+        )
+        .await?;
+        self.delete_item_by_key::<PhotonRoom, IndexedPhotonRoomIdKey>(room_id).await
+    }
+
+    /// Delete all photon rows of every room.
+    pub fn clear_photon(&self) -> Result<(), TransactionError> {
+        self.clear::<PhotonEvent>()?;
+        self.clear::<PhotonStateRow>()?;
+        self.clear::<PhotonRoom>()
     }
 }

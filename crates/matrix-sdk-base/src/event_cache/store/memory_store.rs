@@ -31,6 +31,8 @@ use matrix_sdk_common::{
 use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, events::relation::RelationType};
 use tracing::error;
 
+#[cfg(feature = "experimental-photon")]
+use super::photon::{PhotonChanges, PhotonEvent, PhotonEventRange, PhotonStateRow};
 use super::{
     super::{Event, Gap, thread::ThreadInfo},
     EventCacheStore, EventCacheStoreError, Result, extract_event_relation,
@@ -59,6 +61,21 @@ struct MemoryStoreInner {
 
     /// List of all threads.
     threads: HashMap<(OwnedRoomId, OwnedEventId), ThreadInfo>,
+
+    /// Photon rooms' DAG tables.
+    #[cfg(feature = "experimental-photon")]
+    photon: HashMap<OwnedRoomId, PhotonRoom>,
+}
+
+/// One photon room's tables.
+#[cfg(feature = "experimental-photon")]
+#[derive(Debug, Default)]
+struct PhotonRoom {
+    events: HashMap<OwnedEventId, PhotonEvent>,
+    by_time: std::collections::BTreeMap<String, OwnedEventId>,
+    /// By `(event_type, state_key, start)`.
+    state: HashMap<(String, String, String), PhotonStateRow>,
+    value: Option<Vec<u8>>,
 }
 
 impl Default for MemoryStore {
@@ -68,6 +85,8 @@ impl Default for MemoryStore {
                 leases: Default::default(),
                 events: RelationalLinkedChunk::new(),
                 threads: HashMap::new(),
+                #[cfg(feature = "experimental-photon")]
+                photon: HashMap::new(),
             })),
         }
     }
@@ -236,10 +255,16 @@ impl EventCacheStore for MemoryStore {
     async fn clear_all_events(&self, room_id: Option<&RoomId>) -> Result<(), Self::Error> {
         match room_id {
             Some(room_id) => {
-                self.inner.write().unwrap().events.clear_room(room_id);
+                let mut inner = self.inner.write().unwrap();
+                inner.events.clear_room(room_id);
+                #[cfg(feature = "experimental-photon")]
+                inner.photon.remove(room_id);
             }
             None => {
-                self.inner.write().unwrap().events.clear();
+                let mut inner = self.inner.write().unwrap();
+                inner.events.clear();
+                #[cfg(feature = "experimental-photon")]
+                inner.photon.clear();
             }
         }
 
@@ -431,6 +456,107 @@ impl EventCacheStore for MemoryStore {
             return Ok(());
         }
         self.inner.write().unwrap().events.save_item(room_id.to_owned(), event);
+        Ok(())
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_events(
+        &self,
+        room_id: &RoomId,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<PhotonEvent>, EventCacheStoreError> {
+        let inner = self.inner.read().unwrap();
+        let Some(room) = inner.photon.get(room_id) else { return Ok(Vec::new()) };
+        Ok(event_ids.iter().filter_map(|id| room.events.get(id).cloned()).collect())
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_event_range(
+        &self,
+        room_id: &RoomId,
+        range: PhotonEventRange,
+    ) -> Result<Vec<PhotonEvent>, EventCacheStoreError> {
+        let inner = self.inner.read().unwrap();
+        let Some(room) = inner.photon.get(room_id) else { return Ok(Vec::new()) };
+        let ids: Box<dyn Iterator<Item = &OwnedEventId>> = if range.descending {
+            Box::new(room.by_time.values().rev())
+        } else {
+            Box::new(room.by_time.values())
+        };
+        Ok(ids
+            .map(|id| &room.events[id])
+            .filter(|event| range.matches(event))
+            .take(range.limit)
+            .cloned()
+            .collect())
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_state_at(
+        &self,
+        room_id: &RoomId,
+        time: &str,
+    ) -> Result<Vec<PhotonStateRow>, EventCacheStoreError> {
+        let inner = self.inner.read().unwrap();
+        let Some(room) = inner.photon.get(room_id) else { return Ok(Vec::new()) };
+        Ok(room.state.values().filter(|row| row.covers(time)).cloned().collect())
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_room(&self, room_id: &RoomId) -> Result<Option<Vec<u8>>, EventCacheStoreError> {
+        let inner = self.inner.read().unwrap();
+        Ok(inner.photon.get(room_id).and_then(|room| room.value.clone()))
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_save(
+        &self,
+        room_id: &RoomId,
+        changes: PhotonChanges,
+    ) -> Result<(), EventCacheStoreError> {
+        let mut inner = self.inner.write().unwrap();
+        for event in changes.contents {
+            if event.event_id().is_some() {
+                inner.events.save_item(room_id.to_owned(), event);
+            }
+        }
+        let room = inner.photon.entry(room_id.to_owned()).or_default();
+        for event in changes.events {
+            if let Some(old) = room.events.get(&event.event_id) {
+                room.by_time.remove(&old.time);
+            }
+            room.by_time.insert(event.time.clone(), event.event_id.clone());
+            room.events.insert(event.event_id.clone(), event);
+        }
+        for row in changes.state_rows {
+            room.state
+                .insert((row.event_type.clone(), row.state_key.clone(), row.start.clone()), row);
+        }
+        if let Some(value) = changes.room {
+            room.value = Some(value);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_find_events(
+        &self,
+        room_id: &RoomId,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<Event>, EventCacheStoreError> {
+        let wanted: HashSet<&EventId> = event_ids.iter().map(|id| &**id).collect();
+        let inner = self.inner.read().unwrap();
+        Ok(inner
+            .events
+            .items(room_id)
+            .filter(|(_, (event, _))| event.event_id().is_some_and(|id| wanted.contains(id)))
+            .map(|(_, (event, _))| event.clone())
+            .collect())
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    async fn photon_remove_room(&self, room_id: &RoomId) -> Result<(), EventCacheStoreError> {
+        self.inner.write().unwrap().photon.remove(room_id);
         Ok(())
     }
 

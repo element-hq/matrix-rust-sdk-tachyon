@@ -23,6 +23,11 @@ use std::{
 use indexed_db_futures::{Build, database::Database};
 #[cfg(target_family = "wasm")]
 use itertools::Itertools;
+#[cfg(all(target_family = "wasm", feature = "experimental-photon"))]
+use matrix_sdk_base::event_cache::store::{
+    EventCacheStoreError,
+    photon::{PhotonChanges, PhotonEvent, PhotonEventRange, PhotonStateRow},
+};
 #[cfg(target_family = "wasm")]
 use matrix_sdk_base::{
     cross_process_lock::{CrossProcessLockGeneration, FIRST_CROSS_PROCESS_LOCK_GENERATION},
@@ -46,7 +51,7 @@ use crate::{
     event_cache_store::{
         migrations::current::keys,
         transaction::IndexeddbEventCacheStoreTransaction,
-        types::{ChunkType, InBandEvent, Lease, OutOfBandEvent, Thread},
+        types::{ChunkType, InBandEvent, Lease, Thread},
     },
     serializer::indexed_type::{IndexedTypeSerializer, traits::Indexed},
     transaction::TransactionError,
@@ -503,8 +508,17 @@ impl EventCacheStore for IndexeddbEventCacheStore {
     ) -> Result<(), IndexeddbEventCacheStoreError> {
         let _timer = timer!("method");
 
+        // The photon stores exist whether or not the feature is on.
         let transaction = self.transaction(
-            &[keys::LINKED_CHUNKS, keys::EVENTS, keys::GAPS, keys::THREADS],
+            &[
+                keys::LINKED_CHUNKS,
+                keys::EVENTS,
+                keys::GAPS,
+                keys::THREADS,
+                keys::PHOTON_EVENTS,
+                keys::PHOTON_STATE,
+                keys::PHOTON_ROOMS,
+            ],
             IdbTransactionMode::Readwrite,
         )?;
 
@@ -514,6 +528,8 @@ impl EventCacheStore for IndexeddbEventCacheStore {
                 transaction.clear::<types::Chunk>()?;
                 transaction.clear::<types::Event>()?;
                 transaction.clear::<types::Gap>()?;
+                #[cfg(feature = "experimental-photon")]
+                transaction.clear_photon()?;
                 transaction.commit().await?;
             }
 
@@ -544,6 +560,9 @@ impl EventCacheStore for IndexeddbEventCacheStore {
                         transaction.delete_events_by_linked_chunk_id(linked_chunk_id).await?;
                     }
                 }
+
+                #[cfg(feature = "experimental-photon")]
+                transaction.delete_photon_room(room_id).await?;
 
                 // Is everything alright? Good. We can commit the transaction.
                 transaction.commit().await?;
@@ -755,28 +774,129 @@ impl EventCacheStore for IndexeddbEventCacheStore {
     ) -> Result<(), IndexeddbEventCacheStoreError> {
         let _timer = timer!("method");
 
-        let Some(event_id) = event.event_id() else {
+        if event.event_id().is_none() {
             error!(%room_id, "Trying to save an event with no ID");
             return Ok(());
-        };
+        }
         let transaction = self.transaction(&[keys::EVENTS], IdbTransactionMode::Readwrite)?;
+        transaction.save_event_content(room_id, event).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
 
-        let mut events = transaction
-            .get_events_by_room(room_id, event_id)
-            .await?
-            .into_iter()
-            .map(|e| e.with_content(event.clone()))
-            .collect::<Vec<types::Event>>();
-        if events.is_empty() {
-            events.push(types::Event::OutOfBand(OutOfBandEvent {
-                linked_chunk_id: LinkedChunkId::Room(room_id).to_owned(),
-                content: event,
-                position: (),
-            }));
+    #[cfg(feature = "experimental-photon")]
+    #[instrument(skip(self, event_ids))]
+    async fn photon_events(
+        &self,
+        room_id: &RoomId,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<PhotonEvent>, EventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let transaction = self.transaction(&[keys::PHOTON_EVENTS], IdbTransactionMode::Readonly)?;
+        let events = futures_util::future::try_join_all(
+            event_ids.iter().map(|event_id| transaction.get_photon_event(room_id, event_id)),
+        )
+        .await?;
+        Ok(events.into_iter().flatten().map(|event| event.event).collect())
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    #[instrument(skip(self, event_ids))]
+    async fn photon_find_events(
+        &self,
+        room_id: &RoomId,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<Event>, EventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let transaction = self.transaction(&[keys::EVENTS], IdbTransactionMode::Readonly)?;
+        let events = futures_util::future::try_join_all(
+            event_ids.iter().map(|event_id| transaction.get_events_by_room(room_id, event_id)),
+        )
+        .await?;
+        // As `find_event`: the last instance of each event.
+        Ok(events.into_iter().filter_map(|mut events| events.pop().map(Into::into)).collect())
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    #[instrument(skip(self))]
+    async fn photon_event_range(
+        &self,
+        room_id: &RoomId,
+        range: PhotonEventRange,
+    ) -> Result<Vec<PhotonEvent>, EventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let transaction = self.transaction(&[keys::PHOTON_EVENTS], IdbTransactionMode::Readonly)?;
+        let events = transaction.get_photon_events_in_range(room_id, &range).await?;
+        Ok(events.into_iter().map(|event| event.event).collect())
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    #[instrument(skip(self))]
+    async fn photon_state_at(
+        &self,
+        room_id: &RoomId,
+        time: &str,
+    ) -> Result<Vec<PhotonStateRow>, EventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let transaction = self.transaction(&[keys::PHOTON_STATE], IdbTransactionMode::Readonly)?;
+        let rows = transaction.get_photon_state_at(room_id, time).await?;
+        Ok(rows.into_iter().map(|row| row.row).collect())
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    #[instrument(skip(self))]
+    async fn photon_room(&self, room_id: &RoomId) -> Result<Option<Vec<u8>>, EventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let transaction = self.transaction(&[keys::PHOTON_ROOMS], IdbTransactionMode::Readonly)?;
+        Ok(transaction.get_photon_room(room_id).await?.map(|room| room.value))
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    #[instrument(skip(self, changes))]
+    async fn photon_save(
+        &self,
+        room_id: &RoomId,
+        changes: PhotonChanges,
+    ) -> Result<(), EventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let transaction = self.transaction(
+            &[keys::EVENTS, keys::PHOTON_EVENTS, keys::PHOTON_STATE, keys::PHOTON_ROOMS],
+            IdbTransactionMode::Readwrite,
+        )?;
+        for event in changes.contents {
+            transaction.save_event_content(room_id, event).await?;
         }
-        for event in events {
-            transaction.put_event(&event).await?;
+        // Puts replace whole records, so an event whose time changed moves in
+        // the indices.
+        for event in changes.events {
+            transaction.put_item(&types::PhotonEvent { room_id: room_id.to_owned(), event })?;
         }
+        for row in changes.state_rows {
+            transaction.put_item(&types::PhotonStateRow { room_id: room_id.to_owned(), row })?;
+        }
+        if let Some(value) = changes.room {
+            transaction.put_item(&types::PhotonRoom { room_id: room_id.to_owned(), value })?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "experimental-photon")]
+    #[instrument(skip(self))]
+    async fn photon_remove_room(&self, room_id: &RoomId) -> Result<(), EventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let transaction = self.transaction(
+            &[keys::PHOTON_EVENTS, keys::PHOTON_STATE, keys::PHOTON_ROOMS],
+            IdbTransactionMode::Readwrite,
+        )?;
+        transaction.delete_photon_room(room_id).await?;
         transaction.commit().await?;
         Ok(())
     }
