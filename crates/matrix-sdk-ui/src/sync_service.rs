@@ -209,7 +209,17 @@ impl SyncTaskSupervisor {
                 // Still, as a precaution, we're going to sleep here for a while
                 // in the Error case.
                 match client.fetch_server_versions(Some(request_config)).await {
-                    Ok(_) => break,
+                    Ok(_) => break None,
+                    // A rejected token is not a connectivity problem: waiting
+                    // never fixes it, so report it instead of spinning.
+                    Err(err)
+                        if matches!(
+                            err.client_api_error_kind(),
+                            Some(ruma::api::error::ErrorKind::UnknownToken { .. })
+                        ) =>
+                    {
+                        break Some(err);
+                    }
                     Err(_) => sleep(OFFLINE_MODE_SLEEP_TIME).await,
                 }
             }
@@ -222,7 +232,11 @@ impl SyncTaskSupervisor {
 
         let report = match maybe_termination_report {
             Either::Left((termination_report, _)) => Some(termination_report),
-            Either::Right((_, _)) => None,
+            Either::Right((None, _)) => None,
+            Either::Right((Some(err), _)) => Some(TerminationReport {
+                origin: TerminationOrigin::Supervisor,
+                error: Some(Error::RejectedToken(err)),
+            }),
         };
 
         info!("Exiting offline mode: {report:?}");
@@ -933,4 +947,8 @@ pub enum Error {
     /// An error had occurred in the sync task supervisor, likely due to a bug.
     #[error("the supervisor channel has run into an unexpected error")]
     Supervisor,
+
+    /// The homeserver rejected the access token while in offline mode.
+    #[error("the homeserver rejected the access token")]
+    RejectedToken(#[source] matrix_sdk::HttpError),
 }
