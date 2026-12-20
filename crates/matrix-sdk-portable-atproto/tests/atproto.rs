@@ -208,9 +208,71 @@ async fn test_an_atproto_user_and_two_matrix_users_share_rooms() {
     let (alice, ..) = first_device(&pds).await;
     let bob = matrix_user("bob").await;
     let charlie = matrix_user("charlie").await;
-    let all = [&alice, &bob, &charlie];
+    share_rooms([&alice, &bob, &charlie], &[&alice, &bob]).await;
+    alice.photon().disconnect_portable();
+}
 
-    for (n, host) in [&alice, &bob].into_iter().enumerate() {
+/// A new account on server b of the Mastodon rig (the mastodon checkout's
+/// `portable/up.sh`), whose bridge is the account `PORTABLE_AP_BRIDGE`.
+async fn activitypub_user() -> Client {
+    use matrix_sdk_portable_activitypub::{ActivityPubConfig, connect, user_of_acct};
+    let script = std::env::var("PORTABLE_AP_NEW_ACCOUNT").unwrap();
+    let made = std::process::Command::new(script).arg("b").output().unwrap();
+    let account: Value = serde_json::from_slice(&made.stdout).expect("an account from the rig");
+    let acct = account["acct"].as_str().unwrap().to_owned();
+    let client = Client::builder()
+        .homeserver_url("http://127.0.0.1:9")
+        .request_config(RequestConfig::new().disable_retry())
+        .build()
+        .await
+        .unwrap();
+    let session = MatrixSession {
+        meta: SessionMeta { user_id: user_of_acct(&acct).unwrap(), device_id: DeviceId::new() },
+        tokens: SessionTokens { access_token: "activitypub".to_owned(), refresh_token: None },
+    };
+    client.matrix_auth().restore_session(session, RoomLoadSettings::default()).await.unwrap();
+    client.photon().set_commit_delay_ms(0);
+    let config = ActivityPubConfig {
+        server: account["server"].as_str().unwrap().to_owned(),
+        acct,
+        token: account["token"].as_str().unwrap().to_owned(),
+        bridge: std::env::var("PORTABLE_AP_BRIDGE").ok(),
+    };
+    connect(&client, config).await.unwrap();
+    client.encryption().bootstrap_cross_signing(None).await.unwrap();
+    let store = client.encryption().secret_storage().create_secret_store().await.unwrap();
+    client.photon().store_succession_key(&store).await;
+    client.photon().top_up_key_packages().await.unwrap();
+    client
+}
+
+/// Alice is on atproto, bob on ActivityPub (a Mastodon server other than
+/// the bridge's) and charlie on a Matrix homeserver. The bridge is an
+/// account to each of the first two and a homeserver to the third. A room
+/// made from each network, all three in it. Needs what the test above
+/// needs, and `PORTABLE_AP_NEW_ACCOUNT` and `PORTABLE_AP_BRIDGE` (the
+/// bridge's handle).
+#[async_test]
+async fn test_atproto_activitypub_and_matrix_users_share_rooms() {
+    let Ok(pds) = std::env::var("PORTABLE_ATPROTO_PDS") else { return };
+    let needed =
+        ["PORTABLE_MATRIX_HS", "PORTABLE_ATPROTO_BRIDGE", "PORTABLE_AP_NEW_ACCOUNT", "PORTABLE_AP_BRIDGE"];
+    if needed.iter().any(|v| std::env::var(v).is_err()) {
+        eprintln!("one of {needed:?} unset: skipping");
+        return;
+    }
+    let (alice, ..) = first_device(&pds).await;
+    let bob = activitypub_user().await;
+    let charlie = matrix_user("charlie").await;
+    share_rooms([&alice, &bob, &charlie], &[&alice, &bob, &charlie]).await;
+    alice.photon().disconnect_portable();
+    bob.photon().disconnect_portable();
+}
+
+/// Each of `hosts` makes a room and invites the rest of `all` (alice, bob
+/// and charlie) one at a time; then each says a line there and all read it.
+async fn share_rooms(all: [&Client; 3], hosts: &[&Client]) {
+    for (n, host) in hosts.iter().enumerate() {
         let room_id = host.photon().create_room(Some("bridged")).await.unwrap();
         let mut said = Vec::new();
         for guest in all.into_iter().filter(|c| c.user_id() != host.user_id()) {
@@ -241,5 +303,4 @@ async fn test_an_atproto_user_and_two_matrix_users_share_rooms() {
     }
     // (Refusals are not counted: an invite straight after a join races the
     // joiner's first commit, and the losing branch is refused and mended.)
-    alice.photon().disconnect_portable();
 }

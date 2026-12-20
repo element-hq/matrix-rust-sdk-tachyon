@@ -603,9 +603,10 @@ impl AtprotoTransport {
     /// What the bridge publishes of a user of another network, asking it to
     /// if it has not yet.
     async fn foreign_record(&self, bridge: &str, user: &UserId) -> Result<DeviceRecord, TransportError> {
-        // ponytail: a user id with characters a record key cannot hold
-        // (`=`, `/`, `+`) needs escaping here and in the bridge.
-        let rkey = &user.as_str()[1..];
+        // A record key cannot hold `=`, `/` or `+`, which a user id can
+        // (an ActivityPub user's has `=`); `~` is in no user id.
+        let rkey = user.as_str()[1..].replace('=', "~e").replace('/', "~s").replace('+', "~p");
+        let rkey = rkey.as_str();
         if let Some(record) = self.bridge_record(bridge, FOREIGN, rkey).await {
             return Ok(record);
         }

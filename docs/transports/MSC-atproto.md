@@ -68,7 +68,7 @@ because the atproto data model has no floats and gives `$type` and
 | `io.element.portable.device` | the user's ordinary (public) repo | device id | `{directory, keys}`, below | the device, `com.atproto.repo.putRecord` | anyone, unauthenticated |
 | `io.element.portable.letter` | the *sender's* repo of the *recipient's* inbox space | chosen by the PDS (none is sent) | a letter, below | the sender, `com.atproto.space.createRecord` | the space's owner |
 | `io.element.portable.accountData` | the user's repo of their account space | the event type | the event's content | the user, `com.atproto.space.putRecord` | the user |
-| `io.element.portable.foreign` | a bridge's ordinary repo (§10) | a user id less its `@` | as a device record | the bridge | anyone |
+| `io.element.portable.foreign` | a bridge's ordinary repo (§10) | a user id less its `@`, with `=`, `/` and `+` written `~e`, `~s` and `~p` | as a device record | the bridge | anyone |
 | `io.element.portable.claim` | a bridge's ordinary repo (§10) | the request's nonce | `{<key id>: <key>}` | the bridge | anyone |
 
 The body of a device record:

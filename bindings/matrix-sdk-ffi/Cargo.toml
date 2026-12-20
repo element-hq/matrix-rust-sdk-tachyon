@@ -58,6 +58,7 @@ experimental-hadron = ["experimental-fermion", "matrix-sdk/experimental-hadron"]
 experimental-portable = [
     "experimental-hadron",
     "matrix-sdk/experimental-portable",
+    "dep:matrix-sdk-portable-activitypub",
     "dep:matrix-sdk-portable-atproto",
     "dep:matrix-sdk-portable-fs",
     "dep:matrix-sdk-portable-xmpp",
@@ -95,6 +96,7 @@ matrix-sdk = { workspace = true, features = [
 ] }
 matrix-sdk-base.workspace = true
 matrix-sdk-common.workspace = true
+matrix-sdk-portable-activitypub = { workspace = true, optional = true }
 matrix-sdk-portable-atproto = { workspace = true, optional = true }
 matrix-sdk-portable-fs = { workspace = true, optional = true }
 matrix-sdk-portable-xmpp = { workspace = true, optional = true }
