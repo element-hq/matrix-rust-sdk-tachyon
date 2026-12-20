@@ -4557,6 +4557,7 @@ dependencies = [
  "matrix-sdk-contentscanner",
  "matrix-sdk-crypto",
  "matrix-sdk-ffi-macros",
+ "matrix-sdk-portable-atproto",
  "matrix-sdk-portable-fs",
  "matrix-sdk-portable-xmpp",
  "matrix-sdk-sqlite",
@@ -4674,6 +4675,27 @@ dependencies = [
  "tokio",
  "tracing",
  "wiremock",
+]
+
+[[package]]
+name = "matrix-sdk-portable-atproto"
+version = "0.21.0"
+dependencies = [
+ "async-trait",
+ "bs58",
+ "matrix-sdk",
+ "matrix-sdk-common",
+ "matrix-sdk-portable-fs",
+ "matrix-sdk-test",
+ "p256",
+ "rand 0.10.4",
+ "reqwest",
+ "ruma",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]

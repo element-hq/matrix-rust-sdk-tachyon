@@ -143,6 +143,7 @@ matrix-sdk-store-encryption = { path = "crates/matrix-sdk-store-encryption", ver
 matrix-sdk-test = { path = "testing/matrix-sdk-test", version = "0.21.0" }
 matrix-sdk-test-utils = { path = "testing/matrix-sdk-test-utils", version = "0.21.0" }
 matrix-sdk-ui = { path = "crates/matrix-sdk-ui", version = "0.21.0", default-features = false }
+matrix-sdk-portable-atproto = { path = "crates/matrix-sdk-portable-atproto", version = "0.21.0" }
 matrix-sdk-portable-fs = { path = "crates/matrix-sdk-portable-fs", version = "0.21.0" }
 matrix-sdk-portable-xmpp = { path = "crates/matrix-sdk-portable-xmpp", version = "0.21.0" }
 matrix-sdk-search = { path = "crates/matrix-sdk-search", version = "0.21.0" }
