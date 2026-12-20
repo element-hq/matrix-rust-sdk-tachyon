@@ -142,6 +142,10 @@ The fork of OpenMLS (`DESIGN.md` §7).
 - **Not wire compatible with RFC 9420**: key-schedule labels differ, and
   the key-schedule known-answer tests are disabled.
 - **It is behind upstream OpenMLS.**
+- **An external commit's init secret is not puncturable** (accepted,
+  inherent to MLS external joins): anyone holding the base epoch's
+  partition can derive the joined epoch. Boson makes no external commits;
+  hadron does (`docs/hadron/KNOWN_ISSUES.md`).
 - **The library deletes nothing by itself** (accepted): forward secrecy
   rests on the SDK retiring partitions and sweeping keys.
 - **Commits on any held old epoch are accepted** (accepted): policy is the

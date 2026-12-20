@@ -1,0 +1,184 @@
+# Hadron: known issues
+
+What is open or deliberately accepted in hadron (`DESIGN.md`): external
+commits, saved rooms, member keys and the shared leaf. Each entry says
+what the issue is, what it costs and why it stands. The layers below have
+their own lists (`docs/boson/KNOWN_ISSUES.md`, `docs/photon/DESIGN.md`
+§12). The entries come from reading the code;
+none has been exercised with a proof of concept unless it says so.
+
+Ids such as S13 or R8 are rows of `INVARIANTS.md`.
+
+## 1. Accepted
+
+**An external commit's init secret is not puncturable.** It comes from an
+HPKE output opened with a key derived from the base epoch, so anyone
+holding the base epoch's partition can derive the epoch the joiner
+started. That partition is kept until an hour after the epoch leaves the
+extremity set, indefinitely for an offline member. Inherent to MLS
+external joins, and hadron makes them the common way in for rooms of a
+leaf per device. With a shared leaf they are only the fallback for a
+recovery with nobody to ask. A follow-up path update by a member would
+narrow it; none is made.
+
+**Saved rooms can be rolled back (R8).** A server can serve an old copy,
+and a new device then starts from old membership until it hears from a
+peer. The server is already trusted not to drop traffic, and an old copy
+amounts to that.
+
+**A device not yet removed can pin the leaf to a succession key of its
+own (S13).** After that the user's recovery key replaces nothing. This is
+the price of a lost recovery key not being the end of recovery. The only
+remedy that holds is a new identity (a cross-signing reset), room by
+room; kick and re-invite is weak and untested (`THREAT_MODEL.md` §3.6).
+
+**First contact (G6, E7).** An inviter who shares no room with the user
+names no leaf, and the room then takes any pinned line the user's master
+key chains to. A stolen master key, with the server's help, can accept
+such an invite as the user. A member with the power to invite can also
+choose to name nothing.
+
+**The user's homeserver is trusted to witness leaf moves only for
+sessions it has not logged out (S15).** One that witnesses for a removed
+device gives it the leaf.
+
+**The recovery key is the user (`THREAT_MODEL.md` §3.7).** Changing it
+with the old one carries the succession key over, so a thief's copy still
+works; only a reset without it retires the old succession key.
+
+**No deniability**: events are signed. **Member events cannot be
+redacted**: they carry the delegation and the locators. **A relay can
+strip an event's content** to its redacted form, and the first copy held
+wins (a stripped member event is refused).
+
+**A removed device's messages from before its removal (E5).** A message on
+an epoch a receiver still holds, signed under the old delegation and
+positioned before the rotation, is taken as the user's. Refusing it would
+be refusing a partitioned member's honest traffic (`INVARIANTS.md` §1).
+It is bounded by how long receivers hold the old epoch, which the removed
+device could read and write while it was a member. Retiring the epochs
+from before a sibling's removal sooner would narrow it; not built.
+
+## 2. Open: rooms of a leaf per device
+
+Hadron without the shared leaf. A deployment that cares about a dumped
+device should use the shared leaf, which exists to close these.
+
+- **A device dumped once can come back at any time** by external commit
+  as itself: its MLS signer and its identity are static, and an external
+  commit is authorised by the leaf's signature alone. Only logging the
+  device out closes it. (Reasoned from the protocol; no test.)
+- **Every verified device holds the self-signing seed**, from which the
+  event signing key and the key of the saved rooms derive. A dumped
+  device forges the user's events and reads the saved rooms (all room
+  state history, no message content) until cross-signing is reset.
+
+## 3. Open: the shared leaf
+
+**Locators are self-asserted.** A member who lists another user's mxid
+among its own locators writes events "for" them, makes them count as
+joined (which turns off the invite check of G6 for them), and gets a leaf
+for them wanted with no member event of theirs. Where two members claim
+an address, only the key the homeserver serves tells them apart.
+
+**Rotation after a removal starts from one device, on the server's
+word.** Only the remaining device of the lowest id starts the change of
+leaf key; if it is idle nothing rotates until it returns. (A second
+device starting one too would make two lines at one generation, which
+only a witness orders.) A device counts as removed when the server's
+device list says so: a server that keeps listing it prevents the removal.
+The weekly change of key (S19) has the same single starter.
+
+**A commit replayed late is judged by who the room wants now.** The set of
+wanted leaves is read from the receiver's current room state (G2), so a
+member that catches up after a user was removed refuses the old commit
+that added them, where members who saw it in time accepted it. This is
+against `INVARIANTS.md` §1 and can leave a late joiner on an epoch of its
+own until it joins again.
+
+**Handshakes between a user's devices.**
+- `Returned` is not gated on having asked; it is taken only on a line the
+  receiver's succession key vouched for.
+- `Enter` and `Return` carry no date or nonce: a device that once came in
+  by the recovery key and was removed can ask again until the pin changes
+  (S14).
+- An old copy of secret storage names an old device group, which a device
+  since removed, and still listed by the server, can answer for (S14).
+- The `device` field of a sealed message chooses which sibling a sealed
+  `Return` or `Enter` is handled as coming from; replies go to the real
+  sibling.
+- The refusals added for these two handshakes have no tests of their own.
+
+**Sealed traffic.**
+- A sealed message is inflated (to at most 64 MiB) and parsed before its
+  signature is checked.
+- The check that a sender's key is not one its leaf moved on from passes
+  where the receiver holds no group for the room, or no leaf of the
+  sender's. A removed device can therefore probably still invite as its
+  user to a room nobody holds (not traced to the end).
+- The last 1,024 signatures are remembered, in memory only, to drop
+  duplicates; a replay after a restart costs a re-send.
+- Two members cut off from each other for more than 30 days, whose leaves
+  both moved, cannot repair between them alone (T7).
+
+**KeyPackages of a shared leaf.**
+- A sibling device told of a package keeps its private half for the
+  package's whole lifetime (a year for the last-resort one). A later
+  compromise of any sibling, with a captured invite bundle or Welcome,
+  opens it; anyone who claims all the one-time packages forces the use of
+  the last-resort one.
+- After a device leaves, the remaining devices replace the packages, but
+  the server can go on serving old ones. A committer that shares a room
+  with the user refuses them (G6); one that does not takes what it is
+  served, and the Welcome is then one only the removed device can open
+  once the day's grace is up. The invitee then adds itself (`DESIGN.md`
+  §5).
+- A device left on an old key but still signed in still has packages on
+  the server; an inviter handed one claims again, up to eleven times.
+
+**Recovery.**
+- The succession key stays in memory if a reset fails after it was
+  unlocked, and nothing is zeroised.
+- The wait for a sibling's answer (10 s) is wall clock against a
+  monotonic timer.
+- The recovery number is the recovering device's clock: one made far in
+  the future blocks the next.
+- A first link's succession key counts as the pin without the master
+  key's signature over it being checked there.
+- A device that stops between pinning and re-sending its member event
+  leaves a recovery under the new key refused in the rooms it did not
+  reach, until a device of the user's speaks there.
+- Snapshots under a key that was left behind are not erased.
+
+**Smaller.**
+- A Welcome to a member who already holds the group is checked for
+  wanted leaves, but not against the user's leaf as held.
+- In a sequenced room a refused path leaf is followed without being
+  marked unaccepted (not traced with shared leaves).
+- `|`-joined signed strings are not escaped (no exploit found).
+- 16 slots per user, never freed; a sibling that misses the message
+  carrying a commit's leaf key waits on that commit.
+- Two first devices starting at once make two device groups (the lowest
+  room id is used); the device group shows in the room list; a device
+  left on a losing branch of it has to join again.
+- Past epochs are stored whole, about 5KB per member per epoch per
+  device.
+- A commit carries a ciphertext per member who has never committed
+  (`DESIGN.md` §9).
+
+## 4. Not tested against a real homeserver
+
+Checked against the mock server only: a second device let in by
+verification rather than the recovery key, a change of recovery key, a
+recovery-key login with no device online, the `Recovery` flows end to end
+(the mock server has no key backup; the calls those flows make are
+tested), what a removed device can still do (`THREAT_MODEL.md` §3.6), and
+kick and re-invite as a remedy for a captured leaf.
+
+## 5. Boson tests not ported
+
+With `experimental-hadron` enabled, 25 of the 57 tests in
+`tests/integration/fermion.rs` and `fermion_fork.rs` are ignored. They were
+written for joins by Welcome and assert its traffic; under hadron devices
+join by external commit, and the tests have not been ported or checked one
+by one. They run and pass with `experimental-fermion` alone.

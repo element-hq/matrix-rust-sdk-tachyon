@@ -165,7 +165,8 @@ a commit enters local state, a receiver checks that:
   sender;
 - every Add is a wanted device of a joined or invited user;
 - every Remove is of a device that is not;
-- it carries no proposal other than Add and Remove.
+- it carries no proposal other than Add and Remove (and the ExternalInit
+  of an external commit, which only `docs/hadron/DESIGN.md` §5 uses).
 
 Room state here is the receiver's own resolution of the membership events
 it holds. A commit that fails is *refused*: it is merged all the same,
