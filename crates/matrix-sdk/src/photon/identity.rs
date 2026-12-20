@@ -955,7 +955,9 @@ pub(crate) mod tests {
         // Alone at its address, a member who left keeps it.
         assert_eq!(aliases.get("@b:key.invalid").map(String::as_str), Some("@b:x"));
         let aliases = super::one_per_address(claims(Some(Invite), Some(Leave)));
-        assert!(aliases.contains_key("@old:key.invalid") && !aliases.contains_key("@new:key.invalid"));
+        assert!(
+            aliases.contains_key("@old:key.invalid") && !aliases.contains_key("@new:key.invalid")
+        );
     }
 
     #[test]
@@ -1136,11 +1138,16 @@ impl super::Photon {
         }
         // Where our devices share a leaf, the leaf's key delegates the
         // signing key.
+        // (A room its transport carries has no leaf.)
+        let carried = match room_id {
+            Some(room_id) => self.carried(room_id).await,
+            None => false,
+        };
         #[cfg(feature = "experimental-fermion")]
-        if let Some(signer) = self.leaf_signer(room_id, sender).await? {
+        if !carried && let Some(signer) = self.leaf_signer(room_id, sender).await? {
             return Ok(Some(signer));
         }
-        let _ = room_id;
+        let _ = (room_id, carried);
         self.self_signing_signer(sender).await
     }
 

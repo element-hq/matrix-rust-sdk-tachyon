@@ -1,9 +1,28 @@
 # matrix-sdk-portable-pigeonhole
 
-Hadron rooms over the Katzenpost mixnet's Pigeonhole storage: a katzenqt1
-group in which each device writes a stream of its own and reads every
-other. The design and what a device posts are in
-`docs/hadron/TRANSPORTS.md` §2.4 and the crate's module documentation.
+Matrix rooms over the Katzenpost mixnet's Pigeonhole storage, in
+katzenqt1 groups, where each device writes a stream of its own and reads
+every other. Two ways, chosen by `Config::rooms`:
+
+- **Rooms the transport carries** (`rooms: true`, 2026-12-20): no MLS.
+  The mixnet hides who talks to whom and a katzenqt1 group is encrypted
+  to its members, so a room is the signed event graph posted as it is to
+  a group. Two users meet in a group of the two of them, by a voucher
+  one hands the other out of band (`contact_voucher`, `contact_add`);
+  keys and invites pass there, and so does a room of two. A room of
+  more is a group of its own, named by a `place` state event; it moves
+  to a new group when a third user is invited, or when someone leaves or
+  is removed (nobody can be taken out of a katzenqt1 group), and the
+  members follow by vouchers sealed to whoever made the new group. A
+  user's second device is told its contacts and rooms by the first and
+  asks into each group. Not built yet: typing and receipts, interactive
+  verification, history for a newcomer.
+- **Hadron tunnelled** (`rooms: false`): hadron as on a homeserver, MLS
+  and all, with one group standing in for the homeserver for everyone
+  in it.
+
+The design and what a device posts are in `docs/hadron/TRANSPORTS.md`
+§2.4 and the crate's module documentation.
 
 This crate links `pigeonhole_protocols`, which is AGPL-3.0-only.
 
@@ -22,7 +41,59 @@ PORTABLE_KP_DAEMON=127.0.0.1:33000 PORTABLE_WAIT_SECS=3600 \
 its size in bytes and boxes. `--nocapture` prints how long each step
 waited.
 
-## What it costs (2026-12-19)
+## What it costs: rooms the transport carries (2026-12-20)
+
+Alice and Bob make a contact of each other, publish their keys there,
+Alice makes a room and invites Bob, Bob joins, and each reads a message
+from the other (`test_two_users_chat_in_a_room_the_transport_carries`).
+The same steps tunnelled, with MLS, are
+`test_two_users_chat_over_pigeonhole`.
+
+**Boxes** (1549 bytes each), every one written, counted in memory:
+
+| | No MLS | Tunnelled hadron |
+|---|---|---|
+| Getting the second user into a group (katzenqt1's own) | 5 | 11 |
+| Keys | 2 | 7 |
+| Invite | 2 | 4 |
+| Welcome, and the joiner's commit for a slot to send from | 0 | 10 |
+| Join | 1 | 2 |
+| A message each way | 2 | 2 |
+| All | 12 | 36 |
+
+A further room with the same contact costs the invite and the join, 3
+boxes. With a group for the room as well as the contact's (as first
+built, and as a room of more than two will be) the test wrote 18.
+
+**Time**, on the local mixnet as Katzenpost ships
+(`CTIDH1024-X25519`), back to back with nothing else on the mixnet. The
+machine was busy with other builds, and the tunnelled test took 219 s
+where it took 104 s the day before, so read these against each other and
+not against the tables below. The test with no MLS has one message more
+(Alice speaks before Bob joins); it ran three times, 59 to 65 s.
+
+| Step | No MLS | Tunnelled hadron |
+|---|---|---|
+| In a group together, each with the other's keys | 20 s | 60 s |
+| Bob has the invite | 16 s | (below) |
+| Bob reads what Alice said before he joined | 4 s | not in the test |
+| Room, invite, join, and Alice reads Bob | 14 s | 40 s |
+| Bob reads Alice | 6 s | 8 s |
+| The whole test | 64 s | 219 s |
+
+(The tunnelled test's steps come to half its time: the rest is each
+user's first device publishing KeyPackages and its saved secrets before
+the first step, which a room with no MLS has none of.)
+
+As first measured the test with no MLS took 276 to 319 s: answering a
+voucher from a group made that moment left the joiner waiting three and
+a half minutes (it looks for the answer again after 5 s, then 10, 20,
+40, 80...). `contact_add` now waits until the new group has nothing
+left to write before it answers. Not run on namenlos.
+
+## What it costs: hadron tunnelled (2026-12-19)
+
+Kept for reference: nothing below has been run again since.
 
 Measured on two mixnets. A box is 1549 bytes. Hadron's default
 ciphersuite (X25519), not X-Wing. Both users' devices share one client
