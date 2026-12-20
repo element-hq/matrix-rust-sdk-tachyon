@@ -719,6 +719,7 @@ impl Photon {
         // A commit refused for want of state (an invite or a device list we
         // lacked) gets another look whenever the room moves.
         self.catch_up(room_id).await?;
+        self.watch_devices_leave(room_id).await?;
         let own_device = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
         let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
         let Some(wanted) = self.wanted_devices(room_id).await? else { return Ok(()) };
@@ -1289,7 +1290,7 @@ impl Photon {
             true => Some(self.with_loaded(|mls| mls.current_leaf_key()).await?),
             false => None,
         };
-        let Some((epoch, commit, welcome, listening)) = self
+        let Some((epoch, commit, welcome, listening, rekeyed)) = self
             .with_group_at(room_id, &base, |group, provider, signer| {
                 let listening = group.configuration().sibling_slot() == Some(dmls::LISTEN);
                 let newer = newer
@@ -1311,6 +1312,7 @@ impl Photon {
                 let new_signer = newer.zip(credential).map(|((signer, _), credential_with_key)| {
                     NewSignerBundle { signer, credential_with_key }
                 });
+                let rekeyed = new_signer.is_some();
                 let bundle = group
                     .commit_changing_signer(
                         provider,
@@ -1328,7 +1330,7 @@ impl Photon {
                     .transpose()
                     .map_err(mls_err)?;
                 let commit = bundle.dmls_message.to_bytes().map_err(mls_err)?;
-                Ok((group.epoch().as_u64() + 1, commit, welcome, listening))
+                Ok((group.epoch().as_u64() + 1, commit, welcome, listening, rekeyed))
             })
             .await?
         else {
@@ -1473,16 +1475,31 @@ impl Photon {
                 (pdu, sent)
             }
         };
-        self.with_group_at_resolving(
-            room_id,
-            &base,
-            &resolves,
-            &me,
-            &names.1,
-            &pdu.event_id,
-            |group, provider, _| group.merge_pending_commit(provider).map_err(mls_err),
-        )
-        .await?;
+        let leaf_key = self
+            .with_group_at_resolving(
+                room_id,
+                &base,
+                &resolves,
+                &me,
+                &names.1,
+                &pdu.event_id,
+                |group, provider, _| {
+                    group.merge_pending_commit(provider).map_err(mls_err)?;
+                    Ok(shared.then(|| group.export_leaf_key(provider).ok()).flatten())
+                },
+            )
+            .await?
+            .flatten();
+        // Our other devices follow the commit with the leaf's new key.
+        let signer = match (rekeyed, &newer) {
+            (true, Some(newer)) => Some(rmp_serde::to_vec(newer).map_err(mls_err)?),
+            _ => None,
+        };
+        if let Some(key) = leaf_key
+            && let Err(error) = self.share_leaf_key(room_id, key, signer).await
+        {
+            warn!(%room_id, ?error, "hadron: could not tell our devices our leaf's new key");
+        }
         self.reseal(room_id).await?;
         sent?;
         drop(sending);

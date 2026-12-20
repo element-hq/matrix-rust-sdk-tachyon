@@ -32,16 +32,72 @@ use openmls::{
     group::dmls::{LISTEN, SLOTS, dmls_group::DmlsGroup},
     prelude::{BasicCredential, Credential},
 };
-use ruma::{DeviceId, OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId, UserId};
+use openmls_traits::{
+    OpenMlsProvider as _,
+    dmls_traits::{DmlsEpoch, DmlsStorageProvider as _},
+};
+use ruma::{
+    DeviceId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
+    serde::{Base64, Raw},
+    time::Instant,
+};
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use vodozemac::Ed25519PublicKey;
 
-use super::{Identity, Provider, mls_err};
-use crate::photon::{Photon, Result};
+use super::{Identity, Provider, blob::Blob, group_id, mls_err};
+use crate::photon::{Ingested, Photon, Result};
 
 /// The room type of a user's device group.
 pub(crate) const DEVICES_TYPE: &str = "io.element.hadron.devices";
+
+/// State store key: the devices seen in our device group since our leaf's
+/// key was last changed, with that key's generation.
+const DEVICES_SEEN_KEY: &[u8] = b"hadron/devices_seen";
+
+/// The message type of [`LeafContent`].
+pub(crate) const LEAF_TYPE: &str = "io.element.hadron.leaf";
+
+/// What a user's devices say to each other, in their device group, about
+/// the leaf they share in a room's group.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LeafContent {
+    /// The room whose group the leaf is in.
+    pub room_id: OwnedRoomId,
+    /// What is said.
+    #[serde(flatten)]
+    pub body: LeafBody,
+}
+
+/// See [`LeafContent`].
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LeafBody {
+    /// "Send me our leaf's state in the room's group."
+    Get,
+    /// The answer: the answerer's winning epoch, as its leaf holds it.
+    State {
+        /// The state.
+        leaf: LeafState,
+    },
+    /// "I committed; this is our leaf's new private key."
+    Key {
+        /// The TLS-serialised HPKE key pair.
+        key: Base64,
+        /// The key the leaf signs with from that commit on and its
+        /// identity (MessagePack), if the commit changed it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signer: Option<Base64>,
+    },
+    /// "I published these KeyPackages for our leaf; these are their private
+    /// halves." Whichever device a Welcome reaches can then open it.
+    /// `room_id` is set to the device group's own id and means nothing.
+    Packages {
+        /// MessagePack of the bundles, each with its lifetime in seconds,
+        /// and of the key their leaves sign with and its identity; packed.
+        packages: Blob,
+    },
+}
 
 /// The account data event type under which a device's [`Admit`] is left
 /// for it: this prefix, then its device id. Not sealed: it is a signature
@@ -118,6 +174,25 @@ pub(crate) fn admits(
 /// that proved it holds our leaf (`on_entered`, `on_returned`).
 const DEVICE_GROUP_KEY: &[u8] = b"hadron/device_group";
 
+/// A shared leaf's state in a room's group at one epoch, from one of its
+/// user's devices to another.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LeafState {
+    /// The DMLS epoch id.
+    pub epoch: Base64,
+    /// The epoch's name to the arbiter.
+    pub name: String,
+    /// Who committed it.
+    pub author: OwnedUserId,
+    /// The commit event whose state heads are the room's seal at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_by: Option<OwnedEventId>,
+    /// The epoch's storage rows, the arbiter's rulings the giver holds (so
+    /// the taker knows which ruled commits are behind it and which are on
+    /// their way) and the key the leaf signs with, as MessagePack, packed.
+    pub rows: Blob,
+}
+
 /// The [`Identity`] a leaf's credential carries.
 pub(super) fn identity_of(credential: &Credential) -> Option<Identity> {
     let basic = BasicCredential::try_from(credential.clone()).ok()?;
@@ -178,6 +253,14 @@ pub(super) fn is_behind(group: &DmlsGroup, identity: &[u8]) -> bool {
     group.own_leaf_node().and_then(|leaf| identity_of(leaf.credential())).is_some_and(|own| {
         own.device_id == super::SHARED && (own.recovery, own.generation) < super::rank_of(identity)
     })
+}
+
+/// A shared leaf's identity as this device would make a new leaf with it:
+/// `device` its only sender.
+fn own_identity(identity: &[u8], device: &DeviceId) -> Option<Vec<u8>> {
+    let mut identity: Identity = serde_json::from_slice(identity).ok()?;
+    identity.slots = [(device.to_owned(), 0)].into();
+    serde_json::to_vec(&identity).ok()
 }
 
 impl Photon {
@@ -308,6 +391,44 @@ impl Photon {
         Ok(secret)
     }
 
+    /// Admit to our device group the devices of ours that the user
+    /// verified from this one, each at most once a session.
+    // Shortcut: local trust is taken as "verified from here"; an app that
+    // sets it for another reason lets that device in.
+    pub(crate) async fn admit_verified(&self) -> Result<()> {
+        if !cfg!(feature = "experimental-hadron") || !self.shared_leaf() {
+            return Ok(());
+        }
+        let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
+        let own = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
+        let Some(group) = self.device_group().await else { return Ok(()) };
+        let Some(there) = self
+            .with_group(&group, |g, _, _| {
+                Ok(g.is_active().then(|| {
+                    g.members().filter_map(|m| super::device_of(&m.credential)).collect::<Vec<_>>()
+                }))
+            })
+            .await?
+            .flatten()
+        else {
+            return Ok(());
+        };
+        let devices =
+            self.client.encryption().get_user_devices(&me).await.map_err(crate::Error::from)?;
+        for device in devices.devices() {
+            let id = device.device_id().to_owned();
+            if id == own
+                || !device.is_locally_trusted()
+                || there.contains(&(me.clone(), id.clone()))
+                || !self.state().fermion.admitted.lock().unwrap().insert(id.clone())
+            {
+                continue;
+            }
+            self.admit_device(&id).await?;
+        }
+        Ok(())
+    }
+
     /// Hold the succession key (the secret under
     /// [`Self::SUCCESSION_SECRET`]) so this device can replace a leaf of
     /// ours it was not given the key of. In memory only: call
@@ -321,6 +442,94 @@ impl Photon {
     /// Forget the succession key.
     pub fn lock_succession_key(&self) {
         *self.state().fermion.succession.lock().unwrap() = None;
+    }
+
+    /// If `room_id` is our device group: notice a device gone from it
+    /// since our leaf's key was last changed, whoever removed it, and if
+    /// this is the device of the lowest id still in it, change the key
+    /// ([`Self::rekey_leaves`], on a task of its own). The devices seen
+    /// are stored with the key's generation, so a device that left while
+    /// we were offline is noticed too. Also sends a device new to the
+    /// group the KeyPackages published for our leaf.
+    pub(crate) async fn watch_devices_leave(&self, room_id: &RoomId) -> Result<()> {
+        if !self.is_device_group(room_id).await {
+            return Ok(());
+        }
+        let own = self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?;
+        let Some(Some(now)) = self
+            .with_group(room_id, |group, _, _| {
+                Ok(group.is_active().then(|| {
+                    group
+                        .members()
+                        .filter_map(|m| super::device_of(&m.credential))
+                        .map(|(_, device)| device)
+                        .collect::<std::collections::BTreeSet<_>>()
+                }))
+            })
+            .await?
+        else {
+            return Ok(());
+        };
+        let generation = self.with_loaded(|mls| Ok(super::generation_of(&mls.identity))).await?;
+        let store = self.client.state_store();
+        type Seen = (u32, std::collections::BTreeSet<OwnedDeviceId>);
+        let stored: Option<Seen> = match store.get_custom_value(DEVICES_SEEN_KEY).await? {
+            Some(blob) => rmp_serde::from_slice(&blob).ok(),
+            None => None,
+        };
+        let mut seen = stored.clone().filter(|(at, _)| *at == generation).unwrap_or_default().1;
+        // A device new to the group has seen nothing said in it earlier,
+        // so the device of the lowest id among those already there sends
+        // it the KeyPackages published for our leaf, with the key they
+        // sign with. (On our first look, we count ourselves as already
+        // there.)
+        if stored.is_none() {
+            seen.insert(own.to_owned());
+        }
+        let joined = now.iter().any(|device| !seen.contains(device));
+        let greets = now.iter().find(|device| seen.contains(*device)).map(|d| &**d) == Some(own);
+        seen.extend(now.iter().cloned());
+        if stored != Some((generation, seen.clone())) {
+            let blob = rmp_serde::to_vec(&(generation, seen)).map_err(mls_err)?;
+            store.set_custom_value_no_read(DEVICES_SEEN_KEY, blob).await?;
+        }
+        if joined && greets {
+            let packed = self.with_loaded(|mls| mls.held_key_packages()).await?;
+            if let Err(error) = self.share_key_packages(&packed).await {
+                warn!(?error, "hadron: could not give a new device of ours our key packages");
+            }
+        }
+        Ok(())
+    }
+
+    /// Admit another device of ours to our device group, where it is given
+    /// our leaf in every room: sign for it and leave the signature where
+    /// it will look ([`Admit`]). For the app to call when the user has
+    /// verified `device` from this one, and only then.
+    // Shortcut: the new device picks it up on its next `restore_rooms`;
+    // send it to the device directly if that is too slow.
+    pub async fn admit_device(&self, device: &DeviceId) -> Result<()> {
+        let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
+        if Some(device) == self.client.device_id() {
+            return Err(mls_err("a device does not let itself in"));
+        }
+        self.ensure_device_group().await?;
+        let group = self.device_group().await.ok_or_else(|| mls_err("no device group"))?;
+        let key = self
+            .client
+            .encryption()
+            .get_device(me, device)
+            .await
+            .map_err(crate::Error::from)?
+            .and_then(|d| d.ed25519_key())
+            .ok_or_else(|| mls_err("no such device of ours"))?;
+        let admit =
+            Admit { signatures: self.sign(&admit_signable(me, device, &key, &group)).await? };
+        let content = Raw::new(&admit).map_err(crate::Error::from)?.cast_unchecked();
+        let event_type = format!("{ADMIT_TYPE_PREFIX}{device}");
+        self.client.account().set_account_data_raw(event_type.into(), content).await?;
+        info!(%device, "hadron: admitted a device of ours");
+        Ok(())
     }
 
     /// The [`Admit`] that lets this device into the device group `group`,
@@ -390,6 +599,12 @@ impl Photon {
         found.map(|(.., room_id)| room_id)
     }
 
+    /// Test access: [`Self::device_group`].
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn device_group_for_testing(&self) -> Option<OwnedRoomId> {
+        self.device_group().await
+    }
+
     /// Make our device group if this device knows of none. Called once the
     /// account's saved rooms have been looked through, and before saving
     /// them. None is made while one is saved that we have not been
@@ -414,6 +629,361 @@ impl Photon {
             info!(%room_id, "hadron: made our device group");
         }
         Ok(make)
+    }
+
+    /// Send `body` about `room_id`'s leaf to our other devices, in our
+    /// device group. Returns whether there are any to hear it.
+    async fn tell_devices(&self, room_id: &RoomId, body: LeafBody) -> Result<bool> {
+        let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
+        let Some(group) = self.device_group().await else { return Ok(false) };
+        // Every leaf of the epoch can read this, so every one must be a
+        // device we accept (a commit we refused still leaves an epoch
+        // behind).
+        let Some(wanted) = self.wanted_devices(&group).await? else { return Ok(false) };
+        let others = self
+            .with_group(&group, |g, _, _| {
+                Ok(g.is_active()
+                    && g.members().count() > 1
+                    && g.members().all(|m| wanted.bound(&m.credential, &m.signature_key).is_some()))
+            })
+            .await?
+            .unwrap_or(false);
+        if !others {
+            return Ok(false);
+        }
+        let content = LeafContent { room_id: room_id.to_owned(), body };
+        let plaintext = Raw::new(&content).map_err(crate::Error::from)?.cast_unchecked();
+        self.fan_out_payload(&[me], &group, LEAF_TYPE, plaintext).await?;
+        Ok(true)
+    }
+
+    /// A message in our device group. MLS has authenticated which leaf
+    /// sent it; we act on it only if that leaf is a device of ours that
+    /// our self-signing key signed (`wanted_devices`).
+    pub(crate) async fn on_devices(
+        &self,
+        group: &RoomId,
+        sender: &UserId,
+        device: &DeviceId,
+        content: LeafContent,
+    ) -> Result<Ingested> {
+        // Only the device group we use: one we were in before a recovery
+        // may still hold a device that left.
+        if Some(sender) != self.client.user_id()
+            || self.device_group().await.as_deref() != Some(group)
+        {
+            return Ok(Ingested::Dropped("not from our device group".into()));
+        }
+        // A commit we refused leaves an epoch its leaves can still speak in.
+        let vetted = self
+            .wanted_devices(group)
+            .await?
+            .is_some_and(|w| w.devices.contains_key(&(sender.to_owned(), device.to_owned())));
+        if !vetted {
+            return Ok(Ingested::Dropped("not a device of ours we take".into()));
+        }
+        let room_id = &*content.room_id;
+        if let LeafBody::Packages { packages } = content.body {
+            return self.on_key_packages(packages).await;
+        }
+        if !self.shared_in(room_id).await {
+            return Ok(Ingested::Dropped("not a room with a leaf to share".into()));
+        }
+        match content.body {
+            LeafBody::Get => self.on_get_leaf(room_id, device).await,
+            LeafBody::State { leaf } => self.on_leaf(room_id, device, leaf).await,
+            LeafBody::Key { key, signer } => self.on_leaf_key(room_id, &key, signer).await,
+            LeafBody::Packages { .. } => unreachable!("handled above"),
+        }
+    }
+
+    /// Ask our other devices for our leaf's state in the room's group.
+    /// Whether there was anyone to ask.
+    pub(crate) async fn ask_leaf(&self, room_id: &RoomId) -> Result<bool> {
+        if !self.shared_in(room_id).await {
+            return Ok(false);
+        }
+        self.state().fermion.leaf_asked.lock().await.insert(room_id.to_owned(), Instant::now());
+        let asked = self.tell_devices(room_id, LeafBody::Get).await?;
+        if asked {
+            debug!(%room_id, "hadron: asked our devices for our leaf");
+        } else {
+            self.state().fermion.leaf_asked.lock().await.remove(room_id);
+        }
+        Ok(asked)
+    }
+
+    /// When we last asked our devices for the room's leaf, if we are still
+    /// waiting.
+    pub(crate) async fn leaf_asked(&self, room_id: &RoomId) -> Option<Instant> {
+        self.state().fermion.leaf_asked.lock().await.get(room_id).copied()
+    }
+
+    /// A device of ours asked for our leaf's state: send the winning
+    /// epoch's storage rows.
+    // Shortcut: answered to the whole device group (16 devices at most);
+    // the ones that did not ask drop it.
+    async fn on_get_leaf(&self, room_id: &RoomId, device: &DeviceId) -> Result<Ingested> {
+        let Some(held) = self.epochs(room_id).await? else {
+            return Ok(Ingested::Dropped("no group to give".into()));
+        };
+        let epoch = held.winner().clone();
+        let active = self.with_group_at(room_id, &epoch, |g, _, _| Ok(g.is_active())).await?;
+        let (Some(true), Some(name), Some(author)) =
+            (active, held.name_of(&epoch), held.author_of(&epoch))
+        else {
+            return Ok(Ingested::Dropped("no group to give".into()));
+        };
+        let Some(signer) = self
+            .with_loaded(|mls| {
+                let group = mls.groups.get(room_id);
+                Ok(group.and_then(|group| mls.leaf_key_of(group)).map(rmp_serde::to_vec))
+            })
+            .await?
+        else {
+            return Ok(Ingested::Dropped("no key of our leaf's to give".into()));
+        };
+        let signer = signer.map_err(mls_err)?;
+        let rows = self.with_loaded(|mls| Ok(mls.provider.storage.export_epoch(&epoch))).await?;
+        let rows = rmp_serde::to_vec(&(rows, &held.rulings, signer)).map_err(mls_err)?;
+        let leaf = LeafState {
+            epoch: Base64::new(epoch.0.clone()),
+            name: name.to_owned(),
+            author,
+            sealed_by: held.sealed_by(&epoch).cloned(),
+            rows: self.pack(&rows).await?,
+        };
+        info!(%room_id, to = %device, bytes = rows.len(), "hadron: handing our leaf to a device of ours");
+        self.tell_devices(room_id, LeafBody::State { leaf }).await?;
+        Ok(Ingested::Accepted)
+    }
+
+    /// Our leaf's state, from a device of ours we asked: take the room's
+    /// group up from it. The tree is checked like a Welcome's, and our
+    /// leaf in it must be our user's and signed by the key we were given.
+    async fn on_leaf(
+        &self,
+        room_id: &RoomId,
+        device: &DeviceId,
+        leaf: LeafState,
+    ) -> Result<Ingested> {
+        if self.leaf_asked(room_id).await.is_none() {
+            return Ok(Ingested::Ignored("a leaf we did not ask for".into()));
+        }
+        // We went in by an external commit meanwhile: ours is the newer.
+        if self.in_group(room_id).await? {
+            self.state().fermion.leaf_asked.lock().await.remove(room_id);
+            return Ok(Ingested::Ignored("we hold the room's group by now".into()));
+        }
+        let epoch = DmlsEpoch(leaf.epoch.into_inner());
+        if self.epochs(room_id).await?.is_some_and(|held| held.holds(&epoch)) {
+            return Ok(Ingested::Ignored("we hold that epoch by now".into()));
+        }
+        let Some(wanted) = self.wanted_devices(room_id).await? else {
+            return Ok(Ingested::Dropped("no room".into()));
+        };
+        let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
+        let device_id =
+            self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
+        type Given = (Vec<(Vec<u8>, Vec<u8>)>, Vec<super::Ruled>, Vec<u8>);
+        let (rows, rulings, signer): Given =
+            rmp_serde::from_slice(&self.unpack(leaf.rows).await?).map_err(mls_err)?;
+        let signer: openmls_basic_credential::SignatureKeyPair =
+            rmp_serde::from_slice(&signer).map_err(mls_err)?;
+        let taken = self
+            .with_loaded(|mls| {
+                mls.drop_group(room_id);
+                mls.provider.storage.import_epoch(&epoch, rows);
+                let storage = mls.provider.storage.storage_provider_for_epoch(epoch.clone());
+                let group = DmlsGroup::load_for_epoch(&storage, epoch.clone(), &group_id(room_id))
+                    .filter(|group| {
+                        group.derive_epoch_id(mls.provider.crypto()).ok().as_ref() == Some(&epoch)
+                            && group.own_leaf_node().is_some_and(|leaf| {
+                                leaf.signature_key().as_slice() == signer.public()
+                                    && super::device_of(leaf.credential())
+                                        .is_some_and(|(user, _)| user == me)
+                            })
+                            && group
+                                .members()
+                                .all(|m| wanted.accepts(&m.credential, &m.signature_key))
+                    });
+                let Some(group) = group else {
+                    let _ = storage.delete_epoch_data();
+                    return Ok(false);
+                };
+                let identity = group
+                    .own_leaf_node()
+                    .and_then(|leaf| BasicCredential::try_from(leaf.credential().clone()).ok())
+                    .and_then(|basic| own_identity(basic.identity(), &device_id))
+                    .unwrap_or_default();
+                mls.adopt_leaf_key(signer, identity);
+                mls.track(room_id, group, &leaf.author, &leaf.name, leaf.sealed_by.as_deref())?;
+                // Shortcut: the rulings are taken unverified, from a device
+                // that proved it is ours; they only say which commits not
+                // to wait for.
+                mls.epochs.get_mut(room_id).expect("just tracked").rulings = rulings;
+                Ok(true)
+            })
+            .await?;
+        if !taken {
+            return Ok(Ingested::Dropped("not our leaf in the room's group".into()));
+        }
+        self.state().fermion.leaf_asked.lock().await.remove(room_id);
+        info!(%room_id, from = %device, "hadron: took up our leaf from a device of ours");
+        self.catch_up(room_id).await?;
+        self.retry_future_later(room_id);
+        Ok(Ingested::Accepted)
+    }
+
+    /// A device of ours committed: our leaf's new private key, with which
+    /// its commit can be followed.
+    async fn on_leaf_key(
+        &self,
+        room_id: &RoomId,
+        key: &Base64,
+        signer: Option<Base64>,
+    ) -> Result<Ingested> {
+        let device_id =
+            self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
+        let grace_ms = self.key_package_grace_ms();
+        let moved = self
+            .with_loaded(|mls| {
+                let mut moved = false;
+                if let Some(signer) = signer {
+                    type Signer = (openmls_basic_credential::SignatureKeyPair, Vec<u8>);
+                    let (signer, identity): Signer =
+                        rmp_serde::from_slice(signer.as_bytes()).map_err(mls_err)?;
+                    let identity = own_identity(&identity, &device_id)
+                        .ok_or_else(|| mls_err("not a leaf's identity"))?;
+                    moved = mls.adopt_leaf_key(signer, identity);
+                    if moved {
+                        mls.retire_key_packages(grace_ms);
+                    }
+                }
+                DmlsGroup::import_leaf_key(&mls.provider, key.as_bytes()).map_err(mls_err)?;
+                Ok(moved)
+            })
+            .await?;
+        if moved {
+            self.republish_key_packages();
+        }
+        self.catch_up(room_id).await?;
+        self.retry_future_later(room_id);
+        Ok(Ingested::Accepted)
+    }
+
+    /// Tell our other devices our leaf's new private key, after a commit
+    /// of ours.
+    pub(crate) async fn share_leaf_key(
+        &self,
+        room_id: &RoomId,
+        key: Vec<u8>,
+        signer: Option<Vec<u8>>,
+    ) -> Result<()> {
+        let body = LeafBody::Key { key: Base64::new(key), signer: signer.map(Base64::new) };
+        self.tell_devices(room_id, body).await?;
+        Ok(())
+    }
+
+    /// Give our other devices the private halves of KeyPackages we published
+    /// for our leaf (`packed`, see [`LeafBody::Packages`]).
+    // Shortcut: said to the whole device group, also when it is for one
+    // device that just joined (`watch_devices_leave`); the rest hold them.
+    pub(crate) async fn share_key_packages(&self, packed: &[u8]) -> Result<()> {
+        let Some(group) = self.device_group().await else { return Ok(()) };
+        let body = LeafBody::Packages { packages: self.pack(packed).await? };
+        self.tell_devices(&group, body).await?;
+        Ok(())
+    }
+
+    /// A device of ours published KeyPackages for our leaf: keep their
+    /// private halves, and the key their leaves sign with.
+    // Shortcut: a one-time package is deleted by the device that opens its
+    // Welcome only; the others keep the private half until it expires
+    // (twelve weeks), a fallback's for its whole year whatever replaces it.
+    async fn on_key_packages(&self, packages: Blob) -> Result<Ingested> {
+        use openmls::prelude::KeyPackageBundle;
+        use openmls_traits::storage::StorageProvider as _;
+        type Signer = (openmls_basic_credential::SignatureKeyPair, Vec<u8>);
+        let packed = self.unpack(packages).await?;
+        let (bundles, (signer, identity)): (Vec<(KeyPackageBundle, u64)>, Signer) =
+            rmp_serde::from_slice(&packed).map_err(mls_err)?;
+        let device_id =
+            self.client.device_id().ok_or(crate::Error::AuthenticationRequired)?.to_owned();
+        let grace_ms = self.key_package_grace_ms();
+        let count = bundles.len();
+        let mut moved = false;
+        self.with_loaded(|mls| {
+            let identity = own_identity(&identity, &device_id)
+                .ok_or_else(|| mls_err("not a leaf's identity"))?;
+            // A key new to us (its packages came before its commit did):
+            // the ones we held are the old key's.
+            if mls.adopt_leaf_key(signer, identity) {
+                mls.retire_key_packages(grace_ms);
+                moved = true;
+            }
+            for (bundle, lifetime) in bundles {
+                let id = bundle.key_package().hash_ref(mls.provider.crypto()).map_err(mls_err)?;
+                if mls.tracks_key_package(&id) {
+                    continue;
+                }
+                mls.provider.storage.write_key_package(&id, &bundle).map_err(mls_err)?;
+                mls.track_key_package(id, false, lifetime.saturating_mul(1000), grace_ms);
+            }
+            Ok(())
+        })
+        .await?;
+        debug!(count, "hadron: took key packages from a device of ours");
+        if moved {
+            self.republish_key_packages();
+        }
+        // The leaf's key also gives the key of our saved rooms: look for
+        // them again.
+        self.restore_rooms_again();
+        Ok(Ingested::Accepted)
+    }
+
+    /// Called before we send. A device that took the leaf up from another
+    /// of ours only listens until a commit of the leaf gives it a slot, so
+    /// it commits. A device that holds no group (no device of ours
+    /// answered) joins by an external commit on the ticket it has,
+    /// replacing the leaf: the user acted, and the room has to hear of it
+    /// (`docs/hadron/VIRTUAL_CLIENTS.md` §4).
+    pub(crate) async fn ensure_slot(&self, room_id: &RoomId) -> Result<()> {
+        if !self.shared_in(room_id).await {
+            return Ok(());
+        }
+        if !self.in_group(room_id).await?
+            && self.client.get_room(room_id).map(|room| room.state())
+                == Some(crate::RoomState::Joined)
+            && let Some(ticket) = self.stored_ticket(room_id).await?
+        {
+            info!(%room_id, "hadron: no device of ours gave us our leaf; replacing it");
+            self.rejoin(room_id, ticket).await;
+            // The ticket is kept if the join failed (for example, the
+            // succession key was not unlocked), for the next send to try
+            // again with.
+            if self.in_group(room_id).await? {
+                self.state().fermion.leaf_asked.lock().await.remove(room_id);
+                let _ = self
+                    .client
+                    .state_store()
+                    .remove_custom_value(&super::hadron::ticket_key(room_id))
+                    .await;
+            }
+        }
+        // One at a time: a second send that found us listening while the
+        // first's commit was on its way would commit again.
+        let _one_at_a_time = self.state().fermion.slot_taking.lock().await;
+        let listening = self
+            .with_group(room_id, |g, _, _| Ok(g.configuration().sibling_slot() == Some(LISTEN)))
+            .await?
+            .unwrap_or(false);
+        if listening {
+            debug!(%room_id, "hadron: taking a slot in our leaf");
+            self.rotate_leaf(room_id).await?;
+        }
+        Ok(())
     }
 }
 
