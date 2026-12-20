@@ -2403,6 +2403,13 @@ impl Room {
             Typing::No
         };
 
+        #[cfg(feature = "experimental-photon")]
+        if self.is_photon() {
+            let typing = matches!(typing, Typing::Yes(_));
+            let photon = self.client.photon();
+            return Ok(photon.send_typing(self.room_id(), typing, TYPING_NOTICE_TIMEOUT).await?);
+        }
+
         let request = create_typing_event::v3::Request::new(
             self.own_user_id().to_owned(),
             self.room_id().to_owned(),
@@ -2437,6 +2444,12 @@ impl Room {
         thread: ReceiptThread,
         event_id: OwnedEventId,
     ) -> Result<()> {
+        #[cfg(feature = "experimental-photon")]
+        if self.is_photon() {
+            let photon = self.client.photon();
+            return Ok(photon.send_receipt(self.room_id(), receipt_type, thread, event_id).await?);
+        }
+
         // Since the receipt type and the thread aren't Hash/Ord, flatten then
         // as a string key.
         let request_key = format!("{}|{}", receipt_type, thread.as_str().unwrap_or("<unthreaded>"));
@@ -2480,6 +2493,21 @@ impl Room {
     #[instrument(skip_all)]
     pub async fn send_multiple_receipts(&self, receipts: Receipts) -> Result<()> {
         if receipts.is_empty() {
+            return Ok(());
+        }
+
+        #[cfg(feature = "experimental-photon")]
+        if self.is_photon() {
+            let photon = self.client.photon();
+            for (receipt_type, event_id) in [
+                (create_receipt::v3::ReceiptType::Read, receipts.public_read_receipt),
+                (create_receipt::v3::ReceiptType::ReadPrivate, receipts.private_read_receipt),
+            ] {
+                if let Some(event_id) = event_id {
+                    let thread = ReceiptThread::Unthreaded;
+                    photon.send_receipt(self.room_id(), receipt_type, thread, event_id).await?;
+                }
+            }
             return Ok(());
         }
 

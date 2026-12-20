@@ -11,12 +11,18 @@ use matrix_sdk_base::{RequestedRequiredStates, RoomState};
 use ruma::{
     OwnedRoomId, RoomId, UInt,
     api::client::sync::sync_events::msc4186 as http,
-    events::{AnyStrippedStateEvent, AnySyncStateEvent, AnySyncTimelineEvent, StateEventType},
+    events::{
+        AnyStrippedStateEvent, AnySyncStateEvent, AnySyncTimelineEvent, StateEventType,
+        SyncEphemeralRoomEvent, receipt::ReceiptEventContent, typing::TypingEventContent,
+    },
     serde::Raw,
 };
 use tracing::{debug, instrument};
 
 use crate::{Client, Result};
+
+type SyncTypingEvent = SyncEphemeralRoomEvent<TypingEventContent>;
+type SyncReceiptEvent = SyncEphemeralRoomEvent<ReceiptEventContent>;
 
 /// A synthetic room update for one photon room.
 #[derive(Debug, Default)]
@@ -73,6 +79,24 @@ impl Client {
             .await?;
         }
         Ok(())
+    }
+
+    /// Inject typing users or a receipt for a joined photon room, as the
+    /// sliding-sync extensions would deliver them.
+    pub(crate) async fn photon_inject_ephemeral(
+        &self,
+        room_id: &RoomId,
+        typing: Option<Raw<SyncTypingEvent>>,
+        receipt: Option<Raw<SyncReceiptEvent>>,
+    ) -> Result<()> {
+        let mut response = http::Response::new(String::new());
+        if let Some(typing) = typing {
+            response.extensions.typing.rooms.insert(room_id.to_owned(), typing);
+        }
+        if let Some(receipt) = receipt {
+            response.extensions.receipts.rooms.insert(room_id.to_owned(), receipt);
+        }
+        self.photon_process_response(room_id.to_owned(), response).await
     }
 
     async fn photon_process(&self, room_id: OwnedRoomId, room: http::response::Room) -> Result<()> {

@@ -447,6 +447,63 @@ async fn test_new_device_bootstraps_room_and_fetches_history() {
     drop(traffic);
 }
 
+/// Typing notices and public read receipts reach the other member, and a
+/// private read receipt is not sent.
+#[async_test]
+async fn test_typing_and_read_receipts() {
+    use matrix_sdk::ruma::{
+        api::client::receipt::create_receipt::v3::ReceiptType as SendReceiptType,
+        events::receipt::{ReceiptThread, ReceiptType},
+    };
+
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id) = joined_pair(&server, &queue).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+    let bob_room = bob.get_room(&room_id).unwrap();
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    let event_id =
+        alice_room.send(RoomMessageEventContent::text_plain("hi")).await.unwrap().response.event_id;
+    relay(&server, &queue, &bob).await;
+    drop(traffic);
+
+    // Bob types, then reads alice's message.
+    let (_guard, mut typing) = alice_room.subscribe_to_typing_notifications();
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    bob_room.typing_notice(true).await.unwrap();
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    assert_eq!(typing.try_recv().unwrap(), [bob.user_id().unwrap().to_owned()]);
+    bob_room
+        .send_single_receipt(SendReceiptType::Read, ReceiptThread::Unthreaded, event_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    drop(traffic);
+
+    let read = |room: matrix_sdk::Room| {
+        let bob_id = bob.user_id().unwrap().to_owned();
+        async move {
+            room.load_user_receipt(ReceiptType::Read, &ReceiptThread::Unthreaded, &bob_id)
+                .await
+                .unwrap()
+                .map(|(id, _)| id)
+        }
+    };
+    assert_eq!(read(alice_room.clone()).await, Some(event_id.clone()));
+    // Bob's own copy has it too.
+    assert_eq!(read(bob_room.clone()).await, Some(event_id.clone()));
+
+    // A private receipt stays local.
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    bob_room
+        .send_single_receipt(SendReceiptType::ReadPrivate, ReceiptThread::Unthreaded, event_id)
+        .await
+        .unwrap();
+    assert_eq!(relay(&server, &queue, &alice).await, 0);
+    drop(traffic);
+}
+
 /// Two events sent concurrently end up in the same order in both clients'
 /// timelines, even where one client first showed its own event alone.
 #[async_test]
