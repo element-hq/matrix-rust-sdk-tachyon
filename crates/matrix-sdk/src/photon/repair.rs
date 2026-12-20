@@ -89,6 +89,12 @@ impl Photon {
         if let Err(error) = self.age_leaf_keys().await {
             warn!(?error, "hadron: could not age our leaf's keys");
         }
+        #[cfg(feature = "experimental-fermion")]
+        self.enter_step().await;
+        #[cfg(feature = "experimental-fermion")]
+        if let Err(error) = self.ask_back_in_again().await {
+            warn!(?error, "hadron: could not ask to be let back in");
+        }
         Ok(())
     }
 
@@ -143,6 +149,18 @@ impl Photon {
         let sender = sender.to_owned();
         let PhotonSyncContent { room_id, body } = content;
         debug!(%sender, device = %device.device_id(), kind = body.kind(), "photon: sync message");
+        // A device of ours that asks for a room, its events or its group
+        // is answered only if it is in our device group: one that merely
+        // holds the self-signing key is a member by our name and is to be
+        // given no room (`docs/hadron/INVARIANTS.md` S7, R6).
+        #[cfg(feature = "experimental-fermion")]
+        if matches!(body, SyncBody::GetRoom | SyncBody::GetMissing { .. } | SyncBody::GetGroup)
+            && self.shared_leaf()
+            && Some(&*sender) == self.client.user_id()
+            && !self.in_device_group(device.device_id()).await?
+        {
+            return Ok(Ingested::Dropped("a device of ours outside our device group".into()));
+        }
         match body {
             SyncBody::Heads { heads, epochs, reply } => {
                 self.on_heads(&room_id, &sender, &device, heads, epochs, reply).await
@@ -234,6 +252,20 @@ impl Photon {
             }
             #[cfg(feature = "experimental-fermion")]
             SyncBody::Group { group } => self.on_group(&room_id, &sender, &device, group).await,
+            #[cfg(feature = "experimental-fermion")]
+            SyncBody::Return { proofs } => self.on_return(&sender, &device, proofs).await,
+            #[cfg(feature = "experimental-fermion")]
+            SyncBody::Returned { identity, signature, events, group } => {
+                self.on_returned(&room_id, &sender, &device, identity, signature, events, group)
+                    .await
+            }
+            #[cfg(feature = "experimental-fermion")]
+            SyncBody::Enter { signature } => self.on_enter(&sender, &device, signature).await,
+            #[cfg(feature = "experimental-fermion")]
+            SyncBody::Entered { identity, signature, events, group } => {
+                self.on_entered(&room_id, &sender, &device, identity, signature, events, group)
+                    .await
+            }
             #[cfg(not(feature = "experimental-fermion"))]
             _ => Ok(Ingested::Dropped("not spoken without MLS".into())),
         }
@@ -599,6 +631,20 @@ impl Photon {
             .collect();
         debug!(%room_id, peer = %device.user_id(), device = %device.device_id(), ?want, have = have.len(), parked = parked.len(), "photon: asking for missing events");
         self.send_sync(device, room_id, SyncBody::GetMissing { want, have, parked }).await
+    }
+
+    /// Test access: ask the device `device` of ours for `room_id`.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn request_room_for_testing(&self, room_id: &RoomId, device: &DeviceId) {
+        let me = self.client.user_id().unwrap();
+        let device = self.client.encryption().get_device(me, device).await.unwrap().unwrap();
+        self.request_room(room_id, &Peer::Device(device)).await.unwrap();
+    }
+
+    /// Test access: whether we hold `room_id`'s DAG.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn holds_room_for_testing(&self, room_id: &RoomId) -> bool {
+        self.with_dag(room_id, |_| Ok(())).await.unwrap().is_some()
     }
 
     pub(crate) async fn request_room(&self, room_id: &RoomId, device: &Peer) -> Result<()> {

@@ -709,6 +709,19 @@ impl Mls {
             .collect()
     }
 
+    /// The first key of our leaf's line (base64): what names the line,
+    /// whatever key it has moved on to.
+    pub(crate) fn line_key(&self) -> Option<String> {
+        let identity: Identity = serde_json::from_slice(&self.identity).ok()?;
+        Some(identity.cert?.key)
+    }
+
+    /// The succession key our leaf's line is pinned to (its key, base64).
+    pub(crate) fn pin_key(&self) -> Option<String> {
+        let identity: Identity = serde_json::from_slice(&self.identity).ok()?;
+        Some(identity.pin()?.key.clone())
+    }
+
     /// The seal key of the succession key our leaf's line is pinned to, if
     /// any (`identity::SuccessionKey::seal`).
     pub(crate) fn succession_seal(&self) -> Option<Vec<u8>> {
@@ -1229,9 +1242,14 @@ pub(crate) struct State {
     /// (`Photon::age_leaf_keys`).
     pub(crate) leaf_key_life_ms: AtomicU64,
     pub(crate) leaf_key_grace_ms: AtomicU64,
+    /// A login with the recovery key that is asking our devices to let it
+    /// in, before it replaces our leaf ([`shared::Entering`]).
+    pub(crate) entering: std::sync::Mutex<Option<shared::Entering>>,
     /// The homeservers whose keys we asked for this session, to judge
     /// their witnesses by ([`WITNESS_KEYS`]).
     pub(crate) witness_asked: std::sync::Mutex<BTreeSet<OwnedServerName>>,
+    /// How long it asks for.
+    pub(crate) enter_wait_ms: AtomicU64,
     /// Rooms with a delayed reconcile pending: one at a time per room.
     delayed: Mutex<BTreeSet<OwnedRoomId>>,
     /// How many forks in a row we resolved in each room without seeing it
@@ -1286,7 +1304,9 @@ impl Default for State {
             key_package_grace_ms: AtomicU64::new(KEY_PACKAGE_GRACE_MS),
             leaf_key_life_ms: AtomicU64::new(shared::LEAF_KEY_LIFE_MS),
             leaf_key_grace_ms: AtomicU64::new(shared::LEAF_KEY_GRACE_MS),
+            entering: Default::default(),
             witness_asked: Default::default(),
+            enter_wait_ms: AtomicU64::new(shared::ENTER_WAIT_MS),
             delayed: Default::default(),
             restless: Default::default(),
             server_keys: Default::default(),
@@ -1545,6 +1565,16 @@ pub(crate) fn succeeds(old: &Credential, new: &Credential) -> bool {
         || new.outranks(&old)
 }
 
+/// Whether `new` is a line the succession key `old` is pinned to vouched
+/// for later: the recovery arm of [`succeeds`] alone (not a line `old`'s
+/// own key extended, which any holder of that key can make).
+pub(crate) fn recovered(old: &Credential, new: &Credential) -> bool {
+    matches!(
+        (Identity::parse(old), Identity::parse(new)),
+        (Some(old), Some(new)) if new.recovers(&old)
+    )
+}
+
 /// The user of the shared leaf `identity` (JSON) and the latest witness
 /// their homeserver gave its line, if any that verifies.
 fn witnessed(identity: &[u8]) -> Option<(OwnedUserId, u64)> {
@@ -1683,8 +1713,11 @@ pub(crate) fn verify_shared(
         let user = &identity.user_id;
         // A device's own first line is the self-signing key's to vouch
         // for; one that replaces another, the succession key's.
+        // (A first line names its succession key in a link, which its
+        // key signs for: one it merely claims would be nobody's word.)
         let mut key = match (identity.recovery, &identity.succession_key) {
-            (0, _) => crate::photon::identity::leaf_key_of(user, master, cert, 0)?,
+            (0, None) => crate::photon::identity::leaf_key_of(user, master, cert, 0)?,
+            (0, Some(_)) => return None,
             (recovery, Some(by)) => {
                 crate::photon::identity::succeeded_key_of(user, master, &cert, by, recovery)?
             }

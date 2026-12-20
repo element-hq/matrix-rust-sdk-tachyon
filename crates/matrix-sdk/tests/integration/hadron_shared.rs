@@ -736,6 +736,368 @@ async fn test_a_second_device_takes_the_leaf_from_the_first() {
     assert!(bob.photon().sealed_for_testing() + bob2.photon().sealed_for_testing() > 0);
 }
 
+/// A new device that no other device of the user is online to admit can
+/// replace the user's leaf by external commit, but only once the succession
+/// key is unlocked with the recovery key. The earlier device is given the
+/// new leaf when it returns.
+#[async_test]
+async fn test_a_device_nobody_answers_replaces_the_leaf_and_hands_it_back() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let mut both = vec![leaf(&alice), leaf(&bob)];
+    both.sort();
+    // Bob sets up recovery: his leaf moves to a key that his succession
+    // key vouches for. The succession key's secret is kept in secret
+    // storage, not on his devices.
+    let first = leaf_key(&alice, &room_id, &bob).await;
+    let secret = bob.photon().make_succession_key().await.unwrap();
+    let (start, leaves) = agree(&server, &queue, &[&alice, &bob], &room_id).await;
+    assert_eq!(leaves, both);
+    assert_ne!(leaf_key(&alice, &room_id, &bob).await, first);
+    assert_eq!(alice.photon().refusals_for_testing(), 0);
+    bob.photon().save_snapshots().await.unwrap();
+
+    // Bob logs in on a second device while his first is offline. No device
+    // of his is there to admit it, so it is in neither his device group
+    // nor the room's group, and the room sees nothing until he acts.
+    let bob2 = signed_device(&server, &bob, vec![&alice], "D3V2").await;
+    assert_eq!(bob2.photon().restore_rooms().await.unwrap(), 2);
+    settle(&server, &queue, &[&alice, &bob2]).await;
+    let devices = bob.photon().device_group_for_testing().await.unwrap();
+    assert!(!in_group(&bob2, &devices).await);
+    assert!(!in_group(&bob2, &room_id).await);
+    assert_eq!(group(&alice, &room_id).await, (start, both.clone()));
+    let key = leaf_key(&alice, &room_id, &bob).await;
+
+    // The cross-signing keys alone do not let it replace his leaf.
+    let locked = RoomMessageEventContent::text_plain("locked out");
+    bob2.get_room(&room_id).unwrap().send(locked).await.unwrap_err();
+    settle(&server, &queue, &[&alice, &bob2]).await;
+    assert_eq!(group(&alice, &room_id).await, (start, both.clone()));
+
+    // He enters his recovery key and sends a message: the new device joins
+    // by an external commit that replaces his leaf, so bob still has one
+    // leaf. It cannot learn which device group is his, so it starts a new
+    // one.
+    bob2.photon().unlock_succession_key(&secret);
+    bob2.photon().restore_rooms().await.unwrap();
+    assert!(!in_group(&bob2, &devices).await);
+    let fresh = bob2.photon().device_group_for_testing().await.unwrap();
+    assert_ne!(fresh, devices);
+    assert!(in_group(&bob2, &fresh).await);
+    say(&bob2, &room_id, "nobody home").await;
+    bob2.photon().lock_succession_key();
+    settle(&server, &queue, &[&alice, &bob2]).await;
+    assert_eq!(group(&bob2, &room_id).await, (start + 1, both.clone()));
+    assert_eq!(group(&alice, &room_id).await, (start + 1, both.clone()));
+    // (The message he tried to send before unlocking never became an
+    // event: the device held no key that could sign it as his.)
+    assert_eq!(bodies(&alice, &room_id).await, ["nobody home"]);
+    assert_eq!(alice.photon().refusals_for_testing(), 0);
+    // The new device was never given the old leaf's signature key, so the
+    // new leaf is under a key it generated, which bob's succession key
+    // vouches for.
+    let replaced = leaf_key(&alice, &room_id, &bob).await;
+    assert_ne!(replaced, key);
+
+    // The first device comes back online to find that bob's leaf is not
+    // the one it holds. It is given the new leaf by the second device, and
+    // can send again.
+    let all = [&alice, &bob, &bob2];
+    settle(&server, &queue, &all).await;
+    assert_eq!(group(&bob, &room_id).await, (start + 1, both.clone()));
+    // (It proved to the second device that it held the leaf the second
+    // replaced, and was admitted to the second's device group.)
+    assert_eq!(bob.photon().device_group_for_testing().await.unwrap(), fresh);
+    assert_eq!(group(&bob, &fresh).await.1.len(), 2);
+    assert_eq!(group(&bob2, &fresh).await, group(&bob, &fresh).await);
+    say(&bob, &room_id, "back").await;
+    say(&alice, &room_id, "welcome back").await;
+    // (Two commits follow: one takes the first device's slot, and one
+    // seals the member event that announces the new leaf's inbox key.)
+    let (epoch, leaves) = agree(&server, &queue, &all, &room_id).await;
+    assert!(epoch > start + 1);
+    assert_eq!(leaves, both);
+    for client in all {
+        let seen = bodies(client, &room_id).await;
+        for text in ["nobody home", "back", "welcome back"] {
+            assert!(seen.iter().any(|body| body == text), "{text} missing: {seen:?}");
+        }
+        assert_eq!(client.photon().refusals_for_testing(), 0);
+    }
+}
+
+/// A user's saved rooms can be opened with the leaf's key, which a device is
+/// given in the device group, or with a key wrapped to the succession key,
+/// provided a leaf of the user signed that wrapping.
+#[async_test]
+async fn test_saved_rooms_open_with_the_leafs_key_or_the_succession_key() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = pair(&server, &queue).await;
+    // (The other tests save rooms under a fixed test key.)
+    bob.photon().clear_snapshot_key_for_testing();
+    for client in [&alice, &bob] {
+        client.photon().set_shared_leaf_for_testing();
+        client.photon().make_succession_key().await.unwrap();
+        client.photon().top_up_key_packages().await.unwrap();
+    }
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let secret = bob.photon().make_succession_key().await.unwrap();
+    agree(&server, &queue, &[&alice, &bob], &room_id).await;
+    bob.photon().save_snapshots().await.unwrap();
+
+    // A second, verified device: the cross-signing keys open the saved
+    // copy of his device group and nothing else. In the device group the
+    // first device gives it the leaf's key, which opens the other rooms.
+    let bob2 = second_device(&server, &bob, vec![&alice]).await;
+    bob2.photon().clear_snapshot_key_for_testing();
+    assert_eq!(bob2.photon().restore_rooms().await.unwrap(), 1);
+    assert!(bob2.get_room(&room_id).is_none());
+    settle(&server, &queue, &[&alice, &bob, &bob2]).await;
+    assert_eq!(bob2.photon().restore_rooms().await.unwrap(), 1);
+    assert!(bob2.get_room(&room_id).is_some());
+
+    // A third device with no other device online: it too restores only
+    // the device group, until the succession key is unlocked. The key that
+    // opens the other rooms is also stored wrapped to the succession key.
+    let bob3 = admitted_device(&server, &bob, vec![&alice], "D3V3").await;
+    bob3.photon().clear_snapshot_key_for_testing();
+    assert_eq!(bob3.photon().restore_rooms().await.unwrap(), 1);
+    assert!(bob3.get_room(&room_id).is_none());
+    bob3.photon().unlock_succession_key(&secret);
+    // A wrapped key that no leaf of his signed is not accepted: the
+    // server can write account data, and anyone can wrap a key to the
+    // succession key's public seal key.
+    let wrap = ruma::events::GlobalAccountDataEventType::from("org.matrix.experimental.hadron.key");
+    let good = bob.account().fetch_account_data(wrap.clone()).await.unwrap().unwrap();
+    let mut bad: serde_json::Value = good.deserialize_as_unchecked().unwrap();
+    bad.as_object_mut().unwrap().remove("by");
+    let bad = ruma::serde::Raw::new(&bad).unwrap().cast_unchecked();
+    bob.account().set_account_data_raw(wrap.clone(), bad).await.unwrap();
+    assert_eq!(bob3.photon().restore_rooms().await.unwrap(), 0);
+    assert!(bob3.get_room(&room_id).is_none());
+    bob.account().set_account_data_raw(wrap, good.cast_unchecked()).await.unwrap();
+    assert_eq!(bob3.photon().restore_rooms().await.unwrap(), 1);
+    assert!(bob3.get_room(&room_id).is_some());
+}
+
+/// Setting up recovery creates the succession key and stores it in secret
+/// storage. The recovery key then lets a new device replace the leaf,
+/// changing the recovery key carries the succession key over, and a
+/// succession key that has been replaced can no longer replace the leaf.
+#[async_test]
+async fn test_setting_recovery_up_makes_the_succession_key_and_the_recovery_key_uses_it() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let mut both = vec![leaf(&alice), leaf(&bob)];
+    both.sort();
+
+    // Bob sets up recovery. That creates his succession key, moves his
+    // leaf to a key it vouches for, and puts its secret in secret storage,
+    // with nothing further asked of the application. (This test calls the
+    // photon functions that `Recovery::enable`, `recover` and `reset_key`
+    // call, because the mock server has no key backup for those to run
+    // against.)
+    let first = leaf_key(&alice, &room_id, &bob).await;
+    let store = bob.encryption().secret_storage().create_secret_store().await.unwrap();
+    bob.photon().store_succession_key(&store).await;
+    let recovery_key = store.secret_storage_key();
+    let (start, leaves) = agree(&server, &queue, &[&alice, &bob], &room_id).await;
+    assert_eq!(leaves, both);
+    let pinned = leaf_key(&alice, &room_id, &bob).await;
+    assert_ne!(pinned, first);
+    let name = matrix_sdk::photon::Photon::SUCCESSION_SECRET;
+    let secret = store.get_secret(name).await.unwrap().expect("in secret storage");
+    bob.photon().save_snapshots().await.unwrap();
+
+    // He logs in on another device while no device of his is online, and
+    // enters the recovery key: the new device replaces his leaf without
+    // being given anything else.
+    let bob2 = signed_device(&server, &bob, vec![&alice], "D3V2").await;
+    let storage = bob2.encryption().secret_storage();
+    let store = storage.open_secret_store(&recovery_key).await.unwrap();
+    bob2.photon().recover_with(&store, true).await;
+    say(&bob2, &room_id, "recovered").await;
+    settle(&server, &queue, &[&alice, &bob2]).await;
+    assert!(in_group(&bob2, &room_id).await);
+    assert_eq!(group(&alice, &room_id).await.1, both);
+    assert!(group(&alice, &room_id).await.0 > start);
+    assert_ne!(leaf_key(&alice, &room_id, &bob).await, pinned);
+    assert_eq!(bodies(&alice, &room_id).await, ["recovered"]);
+    assert_eq!(alice.photon().refusals_for_testing(), 0);
+
+    // Changing the recovery key with the old one in hand (the key was
+    // kept unlocked above) carries the same succession key over.
+    let store = storage.create_secret_store().await.unwrap();
+    bob2.photon().store_succession_key(&store).await;
+    assert_eq!(store.get_secret(name).await.unwrap(), Some(secret.clone()));
+    // Changing the recovery key without the old one (he lost it): no
+    // device holds the succession key, so the device makes a new one and
+    // the leaf's current key signs the move to it. Nobody refuses it,
+    // because the key the leaf was under signed.
+    let before = leaf_key(&alice, &room_id, &bob).await;
+    let store = storage.create_secret_store().await.unwrap();
+    bob2.photon().store_succession_key(&store).await;
+    let again = store.get_secret(name).await.unwrap().expect("a new one");
+    assert_ne!(again, secret);
+    let (_, leaves) = agree(&server, &queue, &[&alice, &bob2], &room_id).await;
+    assert_eq!(leaves, both);
+    let repinned = leaf_key(&alice, &room_id, &bob).await;
+    assert_ne!(repinned, before);
+    assert_eq!(alice.photon().refusals_for_testing(), 0);
+    // (His member event names the new key once it is sent again; the key
+    // that signs his events follows from it.)
+    say(&bob2, &room_id, "pinned again").await;
+    settle(&server, &queue, &[&alice, &bob2]).await;
+    let epoch = agree(&server, &queue, &[&alice, &bob2], &room_id).await.0;
+    bob2.photon().save_snapshots().await.unwrap();
+
+    // The old succession key, which anyone with the old recovery key
+    // holds, can no longer replace his leaf...
+    let old = signed_device(&server, &bob, vec![&alice], "0LDK3Y").await;
+    old.photon().unlock_succession_key(&secret);
+    old.photon().usurp_leaf_for_testing(&alice, &room_id).await;
+    settle(&server, &queue, &[&alice, &bob2]).await;
+    assert_eq!(agree(&server, &queue, &[&alice, &bob2], &room_id).await, (epoch, both.clone()));
+    assert_eq!(leaf_key(&alice, &room_id, &bob).await, repinned);
+
+    // ... and the new one does.
+    let bob3 = signed_device(&server, &bob, vec![&alice], "D3V3").await;
+    bob3.photon().unlock_succession_key(&again);
+    bob3.photon().restore_rooms().await.unwrap();
+    say(&bob3, &room_id, "recovered again").await;
+    bob3.photon().lock_succession_key();
+    settle(&server, &queue, &[&alice, &bob3]).await;
+    assert!(in_group(&bob3, &room_id).await);
+    assert_ne!(leaf_key(&alice, &room_id, &bob).await, repinned);
+    assert_eq!(bodies(&alice, &room_id).await, ["recovered", "pinned again", "recovered again"]);
+}
+
+/// Bob, with recovery set up, logs in elsewhere and types his recovery
+/// key, with his first device there (`home`) or not.
+async fn recovery_key_login(home: bool) {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let store = bob.encryption().secret_storage().create_secret_store().await.unwrap();
+    bob.photon().store_succession_key(&store).await;
+    let recovery_key = store.secret_storage_key();
+    let (start, _) = agree(&server, &queue, &[&alice, &bob], &room_id).await;
+    let pinned = leaf_key(&alice, &room_id, &bob).await;
+    bob.photon().save_snapshots().await.unwrap();
+    let devices = bob.photon().device_group_for_testing().await.unwrap();
+
+    let bob2 = signed_device(&server, &bob, vec![&alice], "D3V2").await;
+    bob2.photon().set_enter_wait_ms(if home { 60_000 } else { 50 });
+    let store = bob2.encryption().secret_storage().open_secret_store(&recovery_key).await.unwrap();
+    bob2.photon().recover_with(&store, false).await;
+    if home {
+        // The first device sees that the succession key its leaf is tied
+        // to signed for the second device, and admits it. Bob's leaf is
+        // not replaced, and the room sees only a commit taking a slot.
+        let all = [&alice, &bob, &bob2];
+        settle(&server, &queue, &all).await;
+        assert!(in_group(&bob2, &devices).await);
+        assert_eq!(bob2.photon().device_group_for_testing().await.unwrap(), devices);
+        // (A resync would restore its rooms like this.)
+        assert_eq!(bob2.photon().restore_rooms().await.unwrap(), 1);
+        settle(&server, &queue, &all).await;
+        say(&bob2, &room_id, "let in").await;
+        agree(&server, &queue, &all, &room_id).await;
+        assert_eq!(leaf_key(&alice, &room_id, &bob).await, pinned);
+        assert_eq!(bodies(&bob, &room_id).await, ["let in"]);
+        for client in all {
+            assert_eq!(client.photon().refusals_for_testing(), 0);
+            // The request to be admitted and its answer were sealed to
+            // the key bob's devices share; nothing went over Olm between
+            // them.
+            assert_eq!(client.photon().olm_to_own_for_testing(), 0);
+        }
+    } else {
+        // No device answers: it replaces his leaf and starts a device
+        // group, whose id it records in secret storage for the next
+        // login.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        settle(&server, &queue, &[&alice, &bob2]).await;
+        let fresh = bob2.photon().device_group_for_testing().await.unwrap();
+        assert_ne!(fresh, devices);
+        let name = matrix_sdk::photon::Photon::DEVICES_SECRET;
+        assert_eq!(store.get_secret(name).await.unwrap().as_deref(), Some(fresh.as_str()));
+        say(&bob2, &room_id, "nobody home").await;
+        settle(&server, &queue, &[&alice, &bob2]).await;
+        assert!(group(&alice, &room_id).await.0 > start);
+        assert_ne!(leaf_key(&alice, &room_id, &bob).await, pinned);
+        assert_eq!(alice.photon().refusals_for_testing(), 0);
+        assert_eq!(bob2.photon().olm_to_own_for_testing(), 0);
+    }
+}
+
+/// A login with the recovery key takes the answer only of a leaf of the
+/// line secret storage names: a leaf of another line, though it verifies
+/// and is pinned to the same succession key (as one made with the
+/// self-signing key alone can be), lets it into nothing
+/// (`docs/hadron/INVARIANTS.md` S14).
+#[async_test]
+async fn test_a_login_takes_no_answer_from_another_line() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    let store = bob.encryption().secret_storage().create_secret_store().await.unwrap();
+    bob.photon().store_succession_key(&store).await;
+    let devices = bob.photon().device_group_for_testing().await.unwrap();
+    // Secret storage names the line bob's leaf is on. Here it is made to
+    // name another, so that bob's own (honest) answer stands in for one
+    // from a line that is not his.
+    let name = matrix_sdk::photon::Photon::LEAF_SECRET;
+    assert!(store.get_secret(name).await.unwrap().is_some());
+    let other = vodozemac::Ed25519SecretKey::new().public_key().to_base64();
+    store.put_secret(name, &other).await.unwrap();
+
+    let bob2 = signed_device(&server, &bob, vec![&alice], "D3V2").await;
+    bob2.photon().set_enter_wait_ms(60_000);
+    let key = store.secret_storage_key();
+    let store = bob2.encryption().secret_storage().open_secret_store(&key).await.unwrap();
+    bob2.photon().recover_with(&store, false).await;
+    settle(&server, &queue, &[&alice, &bob, &bob2]).await;
+    assert!(!in_group(&bob2, &devices).await);
+    assert_eq!(bob2.photon().device_group_for_testing().await, None);
+}
+
+/// A device that is given the recovery key first asks the user's other
+/// devices to admit it, and replaces the leaf only if none answers.
+#[async_test]
+async fn test_the_recovery_key_asks_a_device_before_it_replaces_the_leaf() {
+    recovery_key_login(true).await;
+    recovery_key_login(false).await;
+}
+
 /// A device that was logged out but kept its keys cannot take the user's
 /// leaf by moving it to a key of its own from the epoch it was last in.
 /// That move is as valid as the one the user's remaining device made from
@@ -824,6 +1186,49 @@ async fn test_a_device_that_left_cannot_move_the_leaf_from_before() {
     }
     let seen = bodies(&bob2, &room_id).await;
     assert!(!seen.iter().any(|body| body == "and mine" || body == "still ours"), "{seen:?}");
+}
+
+/// A thief with the user's cross-signing keys, and a succession key of
+/// their own signed by the stolen master key, can neither replace the
+/// user's leaf nor get into the user's device group.
+#[async_test]
+async fn test_a_stolen_master_key_cannot_replace_the_leaf() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.photon().make_succession_key().await.unwrap();
+    let (epoch, both) = agree(&server, &queue, &[&alice, &bob], &room_id).await;
+    let key = leaf_key(&alice, &room_id, &bob).await;
+    bob.photon().save_snapshots().await.unwrap();
+
+    // A thief holding every key that bob's devices cache (including the
+    // master and self-signing keys) logs in and makes a succession key of
+    // their own. The master key can sign that as it signed bob's. The
+    // thief has it vouch for a leaf to replace bob's.
+    let thief = signed_device(&server, &bob, vec![&alice], "TH13F").await;
+    thief.photon().restore_rooms().await.unwrap();
+    let theirs = thief.photon().make_succession_key().await.unwrap();
+    thief.photon().unlock_succession_key(&theirs);
+    thief.photon().usurp_leaf_for_testing(&alice, &room_id).await;
+    settle(&server, &queue, &[&alice, &bob]).await;
+    // Nor is the thief admitted to bob's device group by claiming to
+    // have held his leaf: it holds no key that a recovery of bob's
+    // replaced.
+    let devices = bob.photon().device_group_for_testing().await.unwrap();
+    thief.photon().ask_back_in_for_testing(&room_id).await;
+    settle(&server, &queue, &[&alice, &bob, &thief]).await;
+    assert_eq!(group(&bob, &devices).await.1.len(), 1);
+    // Bob's leaf descends from a key his own succession key vouched
+    // for, and a leaf vouched for by another succession key cannot
+    // replace it: the commit is dropped before it is validated.
+    assert_eq!(alice.photon().refusals_for_testing(), 0);
+    assert_eq!(agree(&server, &queue, &[&alice, &bob], &room_id).await, (epoch, both));
+    assert_eq!(leaf_key(&alice, &room_id, &bob).await, key);
 }
 
 /// An inviter does not add a user by a KeyPackage signed with a key that
@@ -1045,6 +1450,59 @@ async fn test_a_device_the_server_added_is_given_nothing() {
     // (Bob's own device admitted it to his device group.)
     assert!(in_group(&bob2, &devices).await);
     assert_eq!(group(&bob, &devices).await.1.len(), 2);
+}
+
+/// A device that holds the cross-signing keys, and that no device of the
+/// user's admitted, is not given a room for the asking.
+#[async_test]
+async fn test_an_unadmitted_device_is_given_no_room() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+
+    let thief = signed_device(&server, &bob, vec![&alice], "TH13F").await;
+    assert!(!thief.photon().holds_room_for_testing(&room_id).await);
+    thief.photon().request_room_for_testing(&room_id, bob.device_id().unwrap()).await;
+    settle(&server, &queue, &[&alice, &bob, &thief]).await;
+    assert!(!thief.photon().holds_room_for_testing(&room_id).await);
+}
+
+/// A device that holds the cross-signing keys and committed itself into
+/// the device group, unadmitted, cannot hand the user's devices a leaf
+/// key of its own making there (`docs/hadron/INVARIANTS.md` S7).
+#[async_test]
+async fn test_an_unadmitted_device_hands_out_no_leaf_key() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    bob.photon().save_snapshots().await.unwrap();
+    let devices = bob.photon().device_group_for_testing().await.unwrap();
+
+    let thief = signed_device(&server, &bob, vec![&alice], "TH13F").await;
+    thief.photon().set_unvetted_device_group_for_testing();
+    assert_eq!(thief.photon().restore_rooms().await.unwrap(), 2);
+    assert!(in_group(&thief, &devices).await);
+    settle(&server, &queue, &[&alice, &bob, &thief]).await;
+    assert_eq!(group(&bob, &devices).await.1.len(), 1);
+
+    // A line of the thief's own, further along than bob's.
+    let held = bob.photon().old_leaf_keys_for_testing().await;
+    for _ in 0..4 {
+        thief.photon().move_leaf_key_only_for_testing().await.unwrap();
+    }
+    let told = thief.photon().tell_leaf_key_for_testing(&room_id).await;
+    settle(&server, &queue, &[&alice, &bob, &thief]).await;
+    assert_eq!(bob.photon().old_leaf_keys_for_testing().await, held, "told: {told:?}");
 }
 
 /// When one of a user's devices is logged out, the remaining devices move

@@ -776,6 +776,11 @@ impl Photon {
                     if let Err(error) = self.ask_leaf(room_id).await {
                         warn!(%room_id, ?error, "hadron: could not ask our devices for our leaf");
                     }
+                    // It may be in no device group of ours (a recovery
+                    // with nobody to ask): ask it to let us into its own.
+                    if let Err(error) = self.ask_back_in(room_id).await {
+                        warn!(%room_id, ?error, "hadron: could not ask to be let back in");
+                    }
                 }
                 self.with_loaded(|mls| {
                     if still_wanted {

@@ -80,9 +80,39 @@ const ROOMS_TYPE: &str = "org.matrix.experimental.hadron.rooms";
 /// ([`Photon::pointer_key`]). It is all a new device can open before a
 /// device of ours has given it the leaf's key.
 const DEVICES_SNAPSHOT_TYPE: &str = "org.matrix.experimental.hadron.devices";
+/// The account data event holding the snapshot key, wrapped for the
+/// succession key ([`Wrapped`]): for a login with no device of ours to
+/// ask.
+const KEY_TYPE: &str = "org.matrix.experimental.hadron.key";
 /// HPKE's `info` for the wrapped snapshot key, and the label the
 /// succession key's seal key pair is derived with ([`succession_seal`]).
 const WRAP_LABEL: &[u8] = b"org.matrix.experimental.hadron.snapshot_key";
+
+/// The snapshot key as account data keeps it.
+#[derive(Serialize, Deserialize)]
+struct Wrapped {
+    /// The key, HPKE-sealed (encapsulation, ciphertext) to the succession
+    /// key's seal key, so only the succession key opens it: the
+    /// cross-signing keys do not. (A shared leaf has a succession key
+    /// before it is in any room, [`Photon::require_pin`].)
+    to_succession: (Base64, Base64),
+    /// The identity of the leaf whose key signed this, which must be of a
+    /// line pinned to that succession key. `None` if the succession key
+    /// itself signed (a device that recovered with it and has no leaf
+    /// yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
+    /// The signature over [`wrap_signable`]. It is needed because anyone
+    /// with the account can write account data, and sealing to a public
+    /// key does not say who sealed.
+    #[serde(default)]
+    signature: String,
+}
+
+/// The message signed for a [`Wrapped`] key.
+fn wrap_signable(sealed: &(Base64, Base64)) -> String {
+    format!("hadron.wrap|{}|{}", sealed.0.encode(), sealed.1.encode())
+}
 
 /// The HPKE key pair derived from a succession key's `seed`: what is
 /// sealed to the succession key ([`Wrapped`]) is opened with it.
@@ -353,9 +383,15 @@ impl Photon {
                 None => return Err(mls_err("could not make a leaf the room would take")),
             }
         };
-        let (commit, number, epoch, _) = built;
+        let (commit, number, epoch, replaced) = built;
         if !devices {
             self.require_pin().await?;
+        }
+        // We replaced a leaf of ours whose key we did not hold: remember
+        // that key, so the devices that held it can prove it and be let
+        // back in (`on_return`).
+        if let Some(key) = replaced.filter(|_| fresh) {
+            self.note_replaced(key).await?;
         }
         let names = (ticket.name.clone(), commit_name(&commit));
         let admit = admit.flatten();
@@ -811,8 +847,142 @@ impl Photon {
         if !self.two_keys() {
             return Ok(self.pointer_key().await?.into_iter().collect());
         }
-        let keys = self.with_loaded(|mls| mls.leaf_secrets(KEY_LABEL)).await?;
+        let mut keys = self.with_loaded(|mls| mls.leaf_secrets(KEY_LABEL)).await?;
+        keys.extend(self.unwrap_snapshot_key().await?);
         Ok(keys)
+    }
+
+    /// The key account data keeps wrapped ([`Wrapped`]), if the succession
+    /// key is unlocked.
+    async fn unwrap_snapshot_key(&self) -> Result<Option<Vec<u8>>> {
+        let event_type = GlobalAccountDataEventType::from(KEY_TYPE);
+        let Some(raw) = self.client.account().fetch_account_data(event_type).await? else {
+            return Ok(None);
+        };
+        let Ok(wrapped) = raw.deserialize_as_unchecked::<Wrapped>() else { return Ok(None) };
+        let secret = self.state().fermion.succession.lock().unwrap().clone();
+        // The wrap must be signed by a leaf of a line pinned to our
+        // succession key, or by that key itself: a key anybody else
+        // wrapped is not one we save under.
+        // Shortcut: a device since removed still holds such a leaf (as
+        // with `on_entered`, `docs/hadron/INVARIANTS.md` S14).
+        let Some(given) = secret.as_deref().and_then(crate::photon::identity::succession_public)
+        else {
+            return Ok(None);
+        };
+        let word = wrap_signable(&wrapped.to_succession);
+        let signed = match &wrapped.by {
+            Some(identity) => {
+                let me = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
+                let theirs: Credential = BasicCredential::new(identity.clone().into_bytes()).into();
+                let signature = Base64::<ruma::serde::base64::Standard>::parse(&wrapped.signature);
+                match (super::shared::identity_of(&theirs), self.master_key(me).await?, signature) {
+                    (Some(leaf), Some(master), Ok(signature)) => {
+                        let key = leaf.key.clone().into_inner();
+                        leaf.pin().is_some_and(|pin| pin.key == given.key)
+                            && super::verify_shared(&theirs, &key, &master).is_some()
+                            && super::shared::verifies_raw(&key, &word, signature.as_bytes())
+                    }
+                    _ => false,
+                }
+            }
+            None => vodozemac::Ed25519PublicKey::from_base64(&given.key).is_ok_and(|key| {
+                crate::photon::identity::verifies(&key, &word, &wrapped.signature)
+            }),
+        };
+        if !signed {
+            warn!("hadron: a wrapped snapshot key no leaf of ours signed");
+            return Ok(None);
+        }
+        let (kem, ciphertext) = wrapped.to_succession;
+        let pair = secret
+            .as_deref()
+            .and_then(crate::photon::identity::succession_seed)
+            .and_then(|seed| succession_seal(&seed));
+        let Some(pair) = pair else { return Ok(None) };
+        let input = HpkeCiphertext {
+            kem_output: kem.into_inner().into(),
+            ciphertext: ciphertext.into_inner().into(),
+        };
+        Ok(super::new_crypto()
+            .hpke_open(super::CIPHERSUITE.hpke_config(), &input, &pair.private, WRAP_LABEL, &[])
+            .ok()
+            // A snapshot key is split at `SEAL_KEY_LEN`, where a short
+            // one would panic.
+            .filter(|key| key.len() == 32))
+    }
+
+    /// Whether the wrapped key in account data was signed by the leaf we
+    /// make leaves with. Also true if that leaf names no succession key,
+    /// so we could not wrap one ourselves.
+    async fn wrap_is_ours(&self) -> Result<bool> {
+        let ours = self
+            .with_loaded(|mls| {
+                Ok(mls
+                    .succession_seal()
+                    .map(|_| String::from_utf8_lossy(&mls.identity).into_owned()))
+            })
+            .await?;
+        let Some(ours) = ours else { return Ok(true) };
+        let event_type = GlobalAccountDataEventType::from(KEY_TYPE);
+        let kept = self.client.account().fetch_account_data(event_type).await?;
+        Ok(kept
+            .and_then(|raw| raw.deserialize_as_unchecked::<Wrapped>().ok())
+            .is_some_and(|wrapped| wrapped.by.as_deref() == Some(&ours)))
+    }
+
+    /// Keep `key` in account data, sealed to the succession key and signed
+    /// by our leaf (or by the succession key, for a device with no leaf
+    /// yet). Nothing is written for a user with no succession key.
+    async fn wrap_snapshot_key(&self, key: &[u8]) -> Result<()> {
+        // Seal to the succession key our leaf's line names. A device that
+        // has only just recovered with the succession key has no such leaf
+        // yet, but holds the key unlocked.
+        let unlocked = self.state().fermion.succession.lock().unwrap().clone();
+        let to = match self.with_loaded(|mls| Ok(mls.succession_seal())).await? {
+            Some(to) => Some(to),
+            None => unlocked
+                .as_deref()
+                .and_then(crate::photon::identity::succession_seed)
+                .and_then(|seed| succession_seal(&seed))
+                .map(|pair| pair.public),
+        };
+        // Without a succession key we have no leaf in any room
+        // (`require_pin`), so nothing is saved to wrap a key for.
+        let Some(to) = to else { return Ok(()) };
+        let sealed = super::new_crypto()
+            .hpke_seal(super::CIPHERSUITE.hpke_config(), &to, WRAP_LABEL, &[], key)
+            .map_err(mls_err)?;
+        let to_succession =
+            (Base64::new(sealed.kem_output.into()), Base64::new(sealed.ciphertext.into()));
+        let word = wrap_signable(&to_succession);
+        let by_leaf = self
+            .with_loaded(|mls| {
+                use openmls_traits::signatures::Signer as _;
+                if mls.succession_seal().is_none() {
+                    return Ok(None);
+                }
+                let signature =
+                    mls.signer.sign(word.as_bytes()).map_err(|e| mls_err(format!("{e:?}")))?;
+                let identity = String::from_utf8_lossy(&mls.identity).into_owned();
+                Ok(Some((
+                    Some(identity),
+                    Base64::<ruma::serde::base64::Standard>::new(signature).encode(),
+                )))
+            })
+            .await?;
+        let by_key = || {
+            let signature = crate::photon::identity::succession_sign(unlocked.as_deref()?, &word)?;
+            Some((None, signature))
+        };
+        let Some((by, signature)) = by_leaf.or_else(by_key) else { return Ok(()) };
+        let wrapped = Wrapped { to_succession, by, signature };
+        let content = Raw::new(&wrapped).map_err(crate::Error::from)?.cast_unchecked();
+        self.client
+            .account()
+            .set_account_data_raw(GlobalAccountDataEventType::from(KEY_TYPE), content)
+            .await?;
+        Ok(())
     }
 
     /// The list of our saved rooms and the key it opened under. `None`:
@@ -829,6 +999,12 @@ impl Photon {
             }
         }
         Ok(Some(None))
+    }
+
+    /// Test access: save under the keys a client outside tests would.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn clear_snapshot_key_for_testing(&self) {
+        *self.state().fermion.hadron.test_key.lock().unwrap() = None;
     }
 
     /// Whether account data holds a device group of ours.
@@ -922,6 +1098,12 @@ impl Photon {
         };
         if changed {
             *self.state().fermion.hadron.saved.lock().await = Default::default();
+        }
+        // Anyone who can write our account data can overwrite the wrapped
+        // copy: a device behind on the leaf's key, or one since removed.
+        // So write ours again whenever it is not the one there.
+        if two_keys && (changed || !self.wrap_is_ours().await?) {
+            self.wrap_snapshot_key(&key).await?;
         }
         let mut rooms = BTreeSet::new();
         for room in self.client.joined_rooms().into_iter().filter(|r| r.is_photon()) {
@@ -1057,6 +1239,18 @@ impl Photon {
             self.save_snapshots().await?;
         }
         Ok(restored)
+    }
+
+    /// Take up the device group `room_id` as a device of ours gave it.
+    pub(crate) async fn take_up_device_group(
+        &self,
+        room_id: &RoomId,
+        events: Vec<PduWire>,
+        group: GroupTicket,
+    ) -> Result<()> {
+        let snapshot = RoomSnapshot { room_id: room_id.to_owned(), events, group };
+        self.take_up(room_id, snapshot, &mut Vec::new()).await?;
+        Ok(())
     }
 
     /// Take up a room as saved: adopt its state DAG if we do not hold it,
