@@ -494,19 +494,22 @@ impl MatrixMockServer {
     /// Utility to capture all the `/toDevice` upload traffic and store it in a
     /// queue to be later used with
     /// [`MatrixMockServer::sync_back_pending_to_device_messages`].
+    ///
+    /// The sender of the captured messages is determined from the access
+    /// token, so the clients need to be created using
+    /// [`MatrixMockServer::client_builder_for_crypto_end_to_end`].
     pub async fn capture_put_to_device_traffic(
         &self,
-        sender_user_id: &UserId,
         to_device_queue: Arc<Mutex<PendingToDeviceMessages>>,
     ) -> MockGuard {
-        self.capture_put_to_device_traffic_from(&[sender_user_id], to_device_queue).await
+        self.capture_put_to_device_traffic_from(&[], to_device_queue).await
     }
 
     /// [`Self::capture_put_to_device_traffic`] for several senders at once.
     /// The sender of each message is the user its access token belongs to,
     /// and requests from users not in `senders` are accepted and dropped.
     /// With a single sender, every request is attributed to that sender
-    /// whatever its access token.
+    /// whatever its access token; with none, every user's are captured.
     pub async fn capture_put_to_device_traffic_from(
         &self,
         senders: &[&UserId],
@@ -599,7 +602,7 @@ impl MatrixMockServer {
                         .and_then(|auth| auth.to_str().ok())
                         .and_then(|auth| token_map.lock().unwrap().get(auth).cloned());
                     match by_token {
-                        Some(sender) if senders.contains(&sender) => sender,
+                        Some(sender) if senders.is_empty() || senders.contains(&sender) => sender,
                         _ => return ResponseTemplate::new(200).set_body_json(&*test_json::EMPTY),
                     }
                 };
@@ -720,6 +723,8 @@ impl MatrixMockServer {
 
     /// Sync the pending to-device messages for this client.
     ///
+    /// The synced messages are removed from the queue.
+    ///
     /// To be used in connection with
     /// [`MatrixMockServer::capture_put_to_device_traffic`] that is capturing
     /// the traffic.
@@ -729,12 +734,12 @@ impl MatrixMockServer {
         recipient: &Client,
     ) {
         let messages_to_sync = {
-            let to_device_queue = to_device_queue.lock().unwrap();
+            let mut to_device_queue = to_device_queue.lock().unwrap();
             let pending_messages = to_device_queue
-                .get(&recipient.user_id().unwrap().to_owned())
-                .and_then(|treemap| treemap.get(&recipient.device_id().unwrap().to_owned()));
+                .get_mut(recipient.user_id().unwrap())
+                .and_then(|treemap| treemap.remove(recipient.device_id().unwrap()));
 
-            pending_messages.cloned().unwrap_or_default()
+            pending_messages.unwrap_or_default()
         };
 
         for message in messages_to_sync {
