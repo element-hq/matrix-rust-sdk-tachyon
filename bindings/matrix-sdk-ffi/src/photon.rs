@@ -111,6 +111,49 @@ impl Client {
         Ok(())
     }
 
+    /// Open a direct route (iroh) for this client's hadron traffic, beside
+    /// its homeserver or transport, and tell the members of its rooms where
+    /// to reach it: they learn this device's IP address. Devices that know
+    /// each other find each other on the local network; with `relay`, n0's
+    /// public relays and address lookup are used too. Returns our endpoint
+    /// id. Call after `photon_enable`.
+    #[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
+    pub async fn photon_connect_direct(&self, relay: bool) -> Result<String, ClientError> {
+        Ok(matrix_sdk_portable_iroh::connect(&self.inner, relay).await?)
+    }
+
+    /// Turn being discoverable on the local network on or off (it starts
+    /// off), as on Bluetooth: while on, this device advertises its user id
+    /// there, answers and takes messages from any device there, and can
+    /// invite the users in `photon_direct_nearby` with no server. Nothing
+    /// proves an advert. False if there is no direct route.
+    #[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
+    pub fn photon_set_direct_discoverable(&self, on: bool) -> bool {
+        matrix_sdk_portable_iroh::set_discoverable(&self.inner, on)
+    }
+
+    /// The user ids advertised on the local network, while we are
+    /// discoverable too.
+    #[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
+    pub fn photon_direct_nearby(&self) -> Vec<String> {
+        matrix_sdk_portable_iroh::nearby(&self.inner).iter().map(ToString::to_string).collect()
+    }
+
+    /// The users a device of whom answered or sent directly in the last
+    /// few minutes.
+    #[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
+    pub fn photon_direct_reachable(&self) -> Vec<String> {
+        self.inner.photon().route_reachable().iter().map(ToString::to_string).collect()
+    }
+
+    /// Whether the event first reached this device directly, not by the
+    /// server.
+    #[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
+    pub fn photon_arrived_direct(&self, event_id: String) -> bool {
+        ruma::EventId::parse(event_id)
+            .is_ok_and(|event_id| self.inner.photon().arrived_by_route(&event_id))
+    }
+
     /// Where an event this device sent in a photon room has got to, by
     /// user. `None` for any other event.
     pub fn photon_delivery(&self, event_id: String) -> Option<PhotonDelivery> {
@@ -129,6 +172,12 @@ impl Client {
     /// A number that changes whenever a [`Self::photon_delivery`] does.
     pub fn photon_delivery_version(&self) -> u64 {
         self.inner.photon().delivery_version()
+    }
+
+    /// Close the direct route: everything goes by the server again.
+    #[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
+    pub async fn photon_disconnect_direct(&self) {
+        self.inner.photon().disconnect_route().await;
     }
 
     /// Whether rooms created from now on name an arbiter (the default).

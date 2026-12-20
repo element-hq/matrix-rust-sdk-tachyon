@@ -62,6 +62,7 @@ experimental-portable = [
     "dep:matrix-sdk-portable-fs",
     "dep:matrix-sdk-portable-xmpp",
 ]
+experimental-iroh = ["experimental-portable", "dep:matrix-sdk-portable-iroh"]
 experimental-axion = ["experimental-hadron", "matrix-sdk/experimental-axion"]
 experimental-hadron-pq = ["experimental-hadron", "matrix-sdk/experimental-hadron-pq"]
 experimental-x509-identity-verification = ["matrix-sdk-base/experimental-x509-identity-verification", "matrix-sdk/experimental-x509-identity-verification"]
@@ -158,6 +159,7 @@ uniffi = { workspace = true, features = ["wasm-unstable-single-threaded"] }
 futures-executor.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+matrix-sdk-portable-iroh = { workspace = true, optional = true }
 async-compat.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 uniffi = { workspace = true, features = ["tokio"] }

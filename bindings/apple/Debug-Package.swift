@@ -20,6 +20,10 @@ let package = Package(
         .binaryTarget(name: "MatrixSDKFFI", path: "bindings/apple/generated/MatrixSDKFFI.xcframework"),
         .target(name: "MatrixRustSDK",
                 dependencies: [.target(name: "MatrixSDKFFI")],
-                path: "bindings/apple/generated/swift")
+                path: "bindings/apple/generated/swift",
+                // iroh (experimental-iroh) watches the network and reads the system resolvers.
+                linkerSettings: [.linkedFramework("SystemConfiguration"),
+                                 .linkedFramework("Network"),
+                                 .linkedLibrary("resolv")])
     ]
 )
