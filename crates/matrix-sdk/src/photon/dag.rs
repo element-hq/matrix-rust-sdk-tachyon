@@ -20,6 +20,23 @@
 //! `prev_state_events`, ties broken by `(origin_server_ts, event_id)`. A newly
 //! accepted event has no descendants yet, so it is given a time between two
 //! existing ones and no other event's time changes.
+//!
+//! A room whose MLS group orders its changes (fermion) has a *seal*: the
+//! state heads cited by the commit that opened the group's canonical epoch.
+//! A state event counts if that commit's author had seen it (it is an
+//! ancestor of the seal), if its own author had seen the seal (one of its
+//! `prev_state_events` is the seal or descends from it), or if the sealed
+//! state (the state at the seal) authorises it. Any other state event is
+//! *void*: kept in the DAG for its descendants, soft-failed, and no part of
+//! the state. What a partitioned member was and still is entitled to send
+//! counts, and is resolved like any concurrent event. The seal moves when the canonical epoch does, and that
+//! can change which events count; when it does, the DAG is rebuilt from its
+//! events under the new seal ([`RoomDag::rebuild_sealed`]).
+//!
+//! An event that fails the auth rules and stands on a void event (one of
+//! its state-DAG ancestors is soft-failed) is soft-failed too, not
+//! rejected: it may fail only for what the seal voided, and what a seal
+//! voids changes when the seal moves.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -28,7 +45,9 @@ use std::{
 };
 
 use matrix_sdk_base::event_cache::store::photon::{PhotonChanges, PhotonEvent, PhotonStateRow};
-use ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, RoomId, UserId};
+use ruma::{
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -64,7 +83,8 @@ pub enum Verdict {
     /// Passed every check; it is part of the room's history and extremities.
     Accepted,
     /// A message authorised against its own state-before but not against the
-    /// current state (e.g. from a user kicked since). Kept in the DAG for its
+    /// current state (e.g. from a user kicked since), or a state event void
+    /// under the room's seal (see the module docs). Kept in the DAG for its
     /// descendants, but not shown, no part of the state and not an
     /// extremity.
     SoftFailed(String),
@@ -126,6 +146,12 @@ pub(crate) struct RoomValue {
     state_extremities: BTreeSet<OwnedEventId>,
     last_time: Option<String>,
     #[serde(default)]
+    seal: Option<Vec<OwnedEventId>>,
+    #[serde(default)]
+    unsealed: BTreeMap<OwnedEventId, OwnedUserId>,
+    #[serde(default)]
+    voided: BTreeMap<OwnedEventId, OwnedUserId>,
+    #[serde(default)]
     strict: bool,
 }
 
@@ -135,8 +161,22 @@ struct Node {
     time: String,
 }
 
+/// Whether the sender of this state event must follow it with an MLS commit
+/// of their own, so that the next seal covers it: power levels and the
+/// arbiter. A membership change is sealed by the commit that adds or
+/// removes the member; other state (name, topic, ...) is not sealed.
+pub(crate) fn needs_sealing(pdu: &Pdu) -> bool {
+    #[cfg(feature = "experimental-fermion")]
+    if pdu.event_type == super::fermion::arbiter::ARBITER_TYPE {
+        return true;
+    }
+    pdu.event_type == "m.room.power_levels"
+}
+
 /// Whether `pdu` is a member event its sender wrote about themselves (a
-/// join or a leave).
+/// join or a leave). These are never void under a seal: a join needs a
+/// standing invite and a leave only gives up access, and a member whose
+/// join was voided would be shown as still invited.
 fn own_membership(pdu: &Pdu) -> bool {
     pdu.event_type == "m.room.member" && pdu.state_key.as_deref() == Some(pdu.sender.as_str())
 }
@@ -148,6 +188,19 @@ fn signed(pdu: &Pdu, delegating: &str) -> bool {
         && identity::delegated_key(&pdu.sender, delegating).zip(pdu.signature()).is_some_and(
             |(key, signature)| identity::verifies(&key, pdu.event_id.as_str(), signature),
         )
+}
+
+/// What [`RoomDag::move_seal`] returns when the new seal changes whether
+/// some event counts: the input to [`RoomDag::rebuild_sealed`].
+#[derive(Clone, Debug, Default)]
+pub struct Reseal {
+    /// The state-DAG ancestors of the new seal, which all count under it.
+    pub sealed: HashSet<OwnedEventId>,
+    /// The state events that were void under the old seal.
+    pub was_void: HashSet<OwnedEventId>,
+    /// The void events, by sender, that their senders had not yet collected
+    /// with [`RoomDag::take_voided_by`].
+    pub pending: BTreeMap<OwnedEventId, OwnedUserId>,
 }
 
 /// An event's entry in the time index.
@@ -204,6 +257,21 @@ pub struct RoomDag {
     changes: PhotonChanges,
     /// Events added since [`Self::begin`], in order.
     fresh: Vec<OwnedEventId>,
+    /// The seal (see the module docs): the state heads cited by the commit
+    /// that opened the canonical epoch. `None` if the room has none, in
+    /// which case every state event counts.
+    seal: Option<Vec<OwnedEventId>>,
+    /// Accepted state events that [`needs_sealing`] and that the author of
+    /// the seal's commit had not seen, with their senders. Whether they
+    /// count is settled by the next seal, so each sender makes a commit to
+    /// seal its own.
+    unsealed: BTreeMap<OwnedEventId, OwnedUserId>,
+    /// State events void under a seal, with their senders, until the sender
+    /// collects them ([`Self::take_voided_by`]) to send again or drop.
+    voided: BTreeMap<OwnedEventId, OwnedUserId>,
+    /// Set during [`Self::rebuild_sealed`]: the state-DAG ancestors of the
+    /// new seal.
+    rebuilding: Option<HashSet<OwnedEventId>>,
     /// Whether the room's creator is a member key. If so, every sender must
     /// be a member key and sign its events (see [`Self::authentic`]).
     strict: bool,
@@ -313,6 +381,10 @@ impl RoomDag {
             missed: Missed::default(),
             changes: PhotonChanges::default(),
             fresh: Vec::new(),
+            seal: None,
+            unsealed: BTreeMap::new(),
+            voided: BTreeMap::new(),
+            rebuilding: None,
             strict: false,
         }
     }
@@ -324,6 +396,9 @@ impl RoomDag {
         let mut dag = Self::empty(room_id, value.create_id, value.last_time);
         dag.event_extremities = value.event_extremities;
         dag.state_extremities = value.state_extremities;
+        dag.seal = value.seal;
+        dag.unsealed = value.unsealed;
+        dag.voided = value.voided;
         dag.strict = value.strict;
         Ok(dag)
     }
@@ -548,28 +623,60 @@ impl RoomDag {
         pdu.auth_events = calculate_auth_events(&pdu, &before_ids);
         let auth = check_auth_rules(&pdu, &self.materialize(&before_ids)?, &*self);
         self.check_missed()?;
+        let mut void = None;
         if let Err(reason) = auth {
-            return self.reject(pdu, &reason.to_string());
+            // An event that stands on a void one may fail only for what
+            // the seal voided (a join whose invite is void). It is
+            // soft-failed, so that its descendants are judged on their own;
+            // and since that is decided by its ancestors, not by whether
+            // the seal moved before or after it arrived, every member
+            // decides the same.
+            if !self.stands_on_void(&pdu.prev_state_events)? {
+                return self.reject(pdu, &reason.to_string());
+            }
+            void = Some(reason.to_string());
         }
 
         let event_id = pdu.event_id.clone();
         if pdu.is_state() {
+            if void.is_none() && !self.sealed_live(&pdu)? {
+                void = Some("void under the seal".to_owned());
+            }
             let mut after = before_ids;
-            after.insert(
-                (pdu.event_type.clone(), pdu.state_key.clone().unwrap_or_default()),
-                event_id.clone(),
-            );
+            if void.is_none() {
+                after.insert(
+                    (pdu.event_type.clone(), pdu.state_key.clone().unwrap_or_default()),
+                    event_id.clone(),
+                );
+            }
             let time = self.place(&pdu)?;
             let rows = self.splice(&time, &after)?;
             self.apply_rows(rows);
             self.state_after.insert(event_id.clone(), Arc::new(after));
-            for prev in &pdu.prev_state_events {
-                self.state_extremities.remove(prev);
+            if void.is_none() {
+                for prev in &pdu.prev_state_events {
+                    self.state_extremities.remove(prev);
+                }
+                self.state_extremities.insert(event_id.clone());
+                if self.seal.is_some() && needs_sealing(&pdu) {
+                    self.unsealed.insert(event_id, pdu.sender.clone());
+                }
+            } else {
+                self.voided.insert(event_id, pdu.sender.clone());
             }
-            self.state_extremities.insert(event_id);
             self.current_state = None;
+            if let Some(reason) = void {
+                pdu.soft_failed = true;
+                self.insert(pdu, time);
+                return Ok(Verdict::SoftFailed(reason));
+            }
             self.extend_events(&pdu);
             self.insert(pdu, time);
+        } else if let Some(reason) = void {
+            let time = self.place(&pdu)?;
+            pdu.soft_failed = true;
+            self.insert(pdu, time);
+            return Ok(Verdict::SoftFailed(reason));
         } else {
             // A message must also pass against the current state, or it is
             // soft-failed.
@@ -840,6 +947,13 @@ impl RoomDag {
         Ok(state)
     }
 
+    /// The state at `heads`: what the author of an event citing them as
+    /// its `prev_state_events` saw.
+    pub fn state_at(&self, heads: &[OwnedEventId]) -> Result<StateMap, DagError> {
+        self.missed.0.lock().unwrap().take();
+        state_at_heads(heads, self, &mut StateBeforeCache::new()).map_err(|e| self.missed_or(e))
+    }
+
     /// The live (accepted, not soft-failed) events from `time` on, in
     /// canonical order; all of them if `None`.
     pub fn timeline(&self, time: Option<&str>) -> Result<Vec<&Pdu>, DagError> {
@@ -954,6 +1068,238 @@ impl RoomDag {
         self.state_after.get(id).cloned()
     }
 
+    /// Whether a newly arrived state event counts under the seal. It does
+    /// if the room has no seal, if it is its sender's own membership, if
+    /// one of its `prev_state_events` is in the seal or descends from it in
+    /// the state DAG, or if the sealed state authorises it. (Outside a
+    /// rebuild it cannot be an ancestor of the seal: we held all of those
+    /// before the seal was set.)
+    fn sealed_live(&self, pdu: &Pdu) -> Result<bool, DagError> {
+        if own_membership(pdu) {
+            return Ok(true);
+        }
+        let Some(seal) = &self.seal else { return Ok(true) };
+        if self.rebuilding.as_ref().is_some_and(|sealed| sealed.contains(&pdu.event_id)) {
+            return Ok(true);
+        }
+        Ok(self.descends_from(&pdu.prev_state_events, seal, &HashSet::new())?
+            || self.authorised_at(seal, pdu)?)
+    }
+
+    /// Whether the state at `heads` authorises `pdu`.
+    fn authorised_at(&self, heads: &[OwnedEventId], pdu: &Pdu) -> Result<bool, DagError> {
+        let state = state_at_heads(heads, self, &mut StateBeforeCache::new())
+            .map_err(|e| self.missed_or(e))?;
+        let auth = check_auth_rules(pdu, &self.materialize(&state)?, self);
+        self.check_missed()?;
+        Ok(auth.is_ok())
+    }
+
+    /// Whether any of `heads` is a soft-failed state event or descends from
+    /// one in the state DAG.
+    // Shortcut: walks the state DAG down to the seal's heads, or to the
+    // create event along paths that miss them, for each event that fails
+    // auth; keep the answer per state event if that shows.
+    fn stands_on_void(&self, heads: &[OwnedEventId]) -> Result<bool, DagError> {
+        let seal = self.seal.as_deref().unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut stack: Vec<&EventId> = heads.iter().map(|id| &**id).collect();
+        while let Some(id) = stack.pop() {
+            if seal.iter().any(|s| s == id) || !seen.insert(id) {
+                continue;
+            }
+            let Some(pdu) = self.get(id)? else { continue };
+            if pdu.soft_failed {
+                return Ok(true);
+            }
+            stack.extend(pdu.prev_state_events.iter().map(|id| &**id));
+        }
+        Ok(false)
+    }
+
+    /// Whether any of `heads` is one of `targets` or descends from one in the
+    /// state DAG. The walk up `prev_state_events` stops below the earliest
+    /// target's time (an ancestor is always earlier than its descendants)
+    /// and at `below` (known not to descend).
+    fn descends_from(
+        &self,
+        heads: &[OwnedEventId],
+        targets: &[OwnedEventId],
+        below: &HashSet<OwnedEventId>,
+    ) -> Result<bool, DagError> {
+        self.require(targets.iter().map(|id| &**id))?;
+        let Some(floor) = targets.iter().filter_map(|t| self.nodes.get(t)).map(|n| &n.time).min()
+        else {
+            return Ok(false);
+        };
+        let mut seen = HashSet::new();
+        let mut stack: Vec<&EventId> = heads.iter().map(|id| &**id).collect();
+        while let Some(id) = stack.pop() {
+            if targets.iter().any(|t| t == id) {
+                return Ok(true);
+            }
+            if below.contains(id) || !seen.insert(id.to_owned()) {
+                continue;
+            }
+            let Some(node) = self.get(id)? else { continue };
+            if self.nodes[id].time < *floor {
+                continue;
+            }
+            stack.extend(node.prev_state_events.iter().map(|id| &**id));
+        }
+        Ok(false)
+    }
+
+    /// The state-DAG ancestors of `heads`, themselves included.
+    fn state_ancestors(&self, heads: &[OwnedEventId]) -> Result<HashSet<OwnedEventId>, DagError> {
+        let mut seen: HashSet<OwnedEventId> = HashSet::new();
+        let mut stack: Vec<OwnedEventId> = heads.to_vec();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(pdu) = self.get(&id)? {
+                stack.extend(pdu.prev_state_events.iter().cloned());
+            }
+        }
+        Ok(seen)
+    }
+
+    /// Move the seal (see the module docs) to `seal`. If that changes
+    /// whether any state event counts, the seal is left as it is and the
+    /// [`Reseal`] that [`Self::rebuild_sealed`] needs is returned.
+    /// Otherwise the new seal is set, the unsealed set is recomputed, and
+    /// `None` is returned.
+    // Shortcut: walks the whole state DAG on every new seal; cache the
+    // sealed set between seals if it shows in profiles.
+    pub fn move_seal(&mut self, seal: Vec<OwnedEventId>) -> Result<Option<Reseal>, DagError> {
+        if self.seal.as_ref() == Some(&seal) {
+            return Ok(None);
+        }
+        if self.complete_after.is_some() {
+            return Err(DagError::Need(Need::After(None)));
+        }
+        let sealed = self.state_ancestors(&seal)?;
+        let all: Vec<OwnedEventId> = self.by_time.values().map(|p| p.key.1.clone()).collect();
+        let pdus = self.get_all(all.iter())?;
+        let mut reseal = Reseal::default();
+        let mut unsealed = BTreeMap::new();
+        let mut changed = false;
+        let mut unseen = Vec::new();
+        for pdu in pdus {
+            if pdu.rejected || !pdu.is_state() || own_membership(pdu) {
+                continue;
+            }
+            if pdu.soft_failed {
+                reseal.was_void.insert(pdu.event_id.clone());
+            }
+            if sealed.contains(&pdu.event_id) {
+                changed |= pdu.soft_failed;
+            } else {
+                unseen.push(pdu);
+            }
+        }
+        // If an ancestor of the new seal does not count yet, the state at
+        // the seal is not known until the rebuild; otherwise judge the rest
+        // against it.
+        for pdu in unseen {
+            if changed {
+                break;
+            }
+            let counts = self.descends_from(&pdu.prev_state_events, &seal, &sealed)?
+                || self.authorised_at(&seal, pdu)?;
+            changed = counts == pdu.soft_failed;
+            if counts && needs_sealing(pdu) {
+                unsealed.insert(pdu.event_id.clone(), pdu.sender.clone());
+            }
+        }
+        if changed {
+            reseal.sealed = sealed;
+            reseal.pending = self.voided.clone();
+            return Ok(Some(reseal));
+        }
+        self.seal = Some(seal);
+        self.unsealed = unsealed;
+        Ok(None)
+    }
+
+    /// Rebuild a room under `seal` from every event it holds (`wires`, in
+    /// canonical order), with the [`Reseal`] that [`Self::move_seal`]
+    /// returned. Events that were void and no longer are count again. Events
+    /// that are void now are recorded for their senders to collect
+    /// ([`Self::take_voided_by`]), except those that were already void and
+    /// that their sender had already collected. Returns the DAG and the
+    /// events whose `prev_state_events` are missing.
+    pub fn rebuild_sealed(
+        wires: Vec<PduWire>,
+        seal: Vec<OwnedEventId>,
+        reseal: Reseal,
+    ) -> Result<(Self, Vec<PduWire>), DagError> {
+        let mut pdus = wires.into_iter().map(Pdu::from_wire).collect::<Result<Vec<_>, _>>()?;
+        let Some(create_idx) = pdus.iter().position(Pdu::is_create) else {
+            return Err(PduError::RoomId("no m.room.create in events").into());
+        };
+        let Reseal { sealed, was_void, pending } = reseal;
+        let mut dag = Self::new(pdus.swap_remove(create_idx))?;
+        dag.seal = Some(seal.clone());
+        // The seal's ancestors first: the rest are judged against the state
+        // at the seal.
+        let (seen, unseen): (Vec<_>, Vec<_>) =
+            pdus.into_iter().partition(|pdu| sealed.contains(&pdu.event_id));
+        dag.rebuilding = Some(sealed);
+        let mut leftovers = dag.accept_all_inner(seen, false)?;
+        leftovers.extend(dag.accept_all_inner(unseen, false)?);
+        dag.rebuilding = None;
+        // The accepted state events that need sealing and that the author
+        // of the seal's commit had not seen.
+        let sealed = dag.state_ancestors(&seal)?;
+        dag.unsealed = dag
+            .by_time
+            .values()
+            .filter(|p| p.accepted_state)
+            .filter_map(|p| dag.nodes.get(&p.key.1))
+            .filter(|n| !n.pdu.soft_failed && !sealed.contains(&n.pdu.event_id))
+            .filter(|n| needs_sealing(&n.pdu))
+            .map(|n| (n.pdu.event_id.clone(), n.pdu.sender.clone()))
+            .collect();
+        dag.voided.retain(|id, _| !was_void.contains(id) || pending.contains_key(id));
+        Ok((dag, leftovers.into_iter().map(|pdu| pdu.wire).collect()))
+    }
+
+    /// Whether `sender` has an accepted state event that needs sealing and
+    /// that the author of the seal's commit had not seen. If so, `sender`
+    /// makes a commit of its own to seal it.
+    pub fn has_unsealed_by(&self, sender: &UserId) -> bool {
+        self.unsealed.values().any(|s| s == sender)
+    }
+
+    /// Removes and returns `sender`'s state events that a seal voided. The
+    /// sender sends again those that are not [`Self::superseded`].
+    pub fn take_voided_by(&mut self, sender: &UserId) -> Result<Vec<Pdu>, DagError> {
+        let ids: Vec<OwnedEventId> =
+            self.voided.iter().filter(|(_, s)| *s == sender).map(|(id, _)| id.clone()).collect();
+        let pdus = self.get_all(ids.iter())?.into_iter().cloned().collect();
+        for id in &ids {
+            self.voided.remove(id);
+        }
+        Ok(pdus)
+    }
+
+    /// Whether the slot of a void state event has changed since the event
+    /// was written: the event now holding the slot is not among the void
+    /// event's state-DAG ancestors. If so, a later change has taken the
+    /// slot and the void event should be dropped rather than sent again.
+    pub fn superseded(&mut self, pdu: &Pdu) -> Result<bool, DagError> {
+        let slot = (pdu.event_type.clone(), pdu.state_key.clone().unwrap_or_default());
+        let current = self.current_state()?;
+        let Some(holder) = current.get(&slot) else { return Ok(false) };
+        Ok(!self.descends_from(
+            &pdu.prev_state_events,
+            std::slice::from_ref(holder),
+            &HashSet::new(),
+        )?)
+    }
+
     /// Start a round of work: [`Self::fresh_live`] counts from here.
     pub(crate) fn begin(&mut self) {
         self.fresh.clear();
@@ -985,6 +1331,9 @@ impl RoomDag {
             event_extremities: self.event_extremities.clone(),
             state_extremities: self.state_extremities.clone(),
             last_time: self.last_time(),
+            seal: self.seal.clone(),
+            unsealed: self.unsealed.clone(),
+            voided: self.voided.clone(),
             strict: self.strict,
         };
         changes.room = Some(serde_json::to_vec(&value).expect("room value serializes"));
@@ -1429,6 +1778,38 @@ mod tests {
         assert!(leftovers.is_empty());
         assert_eq!(reloaded.to_wires().len(), 10);
         assert_eq!(reloaded.linearize().unwrap().len(), 8);
+    }
+
+    /// A partition heals. Bob (an admin throughout) changed the power
+    /// levels on his side; the commit that wins was made on the other side
+    /// and seals a state that does not include the change. The sealed state
+    /// still authorises it, so it counts, before and after the seal moves,
+    /// and bob has it to seal.
+    #[test]
+    fn an_unseen_state_event_the_sealed_state_authorises_counts() {
+        let mut dag = genesis();
+        send(&mut dag, ALICE, "m.room.member", Some(BOB), member("invite"), 5);
+        send(&mut dag, BOB, "m.room.member", Some(BOB), member("join"), 6);
+        let levels = json!({"users": {BOB: 100}});
+        let (base, _) = send(&mut dag, ALICE, "m.room.power_levels", Some(""), levels, 7);
+        assert!(dag.move_seal(vec![base.event_id.clone()]).unwrap().is_none());
+        // Bob's side of the partition, and alice's.
+        let levels = json!({"users": {BOB: 100}, "invite": 50});
+        let unseen = ev(&dag, BOB, "m.room.power_levels", Some(""), levels, 8);
+        let (theirs, _) = send(&mut dag, ALICE, "m.room.name", Some(""), json!({"name": "a"}), 9);
+        let slot = ("m.room.power_levels".to_owned(), String::new());
+
+        // Held before the seal moves: it stays.
+        let mut held = dag.clone();
+        assert_eq!(held.accept(unseen.clone()).unwrap(), Verdict::Accepted);
+        assert!(held.move_seal(vec![theirs.event_id.clone()]).unwrap().is_none());
+        assert_eq!(held.current_state().unwrap()[&slot], unseen.event_id);
+        assert!(held.has_unsealed_by(user_id!("@bob:example.org")));
+
+        // Arriving after: it counts on arrival.
+        assert!(dag.move_seal(vec![theirs.event_id.clone()]).unwrap().is_none());
+        assert_eq!(dag.accept(unseen.clone()).unwrap(), Verdict::Accepted);
+        assert_eq!(dag.current_state().unwrap()[&slot], unseen.event_id);
     }
 
     #[test]

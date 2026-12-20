@@ -1475,6 +1475,22 @@ impl Photon {
         Ok(())
     }
 
+    /// Show the room's state as it is now, for when it changed with no new
+    /// event to show (after the DAG was rebuilt).
+    #[cfg_attr(not(feature = "experimental-fermion"), allow(dead_code))]
+    pub(crate) async fn show_state(&self, room_id: &RoomId) -> Result<()> {
+        let update = RoomUpdate {
+            state: self.state_delta(room_id).await?,
+            timeline: Vec::new(),
+            bump_stamp: None,
+        };
+        if update.state.is_empty() {
+            return Ok(());
+        }
+        self.inject_update(room_id, update).await?;
+        Ok(())
+    }
+
     /// Show accepted events: state events update the room state, every event
     /// goes to the timeline.
     pub(crate) async fn inject(&self, room_id: &RoomId, pdus: &[&Pdu]) -> Result<()> {
@@ -1547,9 +1563,10 @@ impl Photon {
                     .collect();
                 // The base store holds power levels with member ids aliased
                 // as far as they could be when shown. A member whose event
-                // arrived after the levels naming it would stay there under
-                // its raw member id, so the levels are shown again whenever
-                // such a member event changes.
+                // arrived (or was re-issued, as a seal does) after the
+                // levels naming it would stay there under its raw member
+                // id, so the levels are shown again whenever such a member
+                // event changes.
                 let levels = current.get(&("m.room.power_levels".to_owned(), String::new()));
                 if let Some(levels) = levels.filter(|id| !ids.contains(id))
                     && let Some(pdu) = dag.get(levels)?
