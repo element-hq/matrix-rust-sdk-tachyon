@@ -51,9 +51,11 @@ pub async fn first_device(local: &str, root: &Path) -> (Client, String) {
     (client, store.secret_storage_key())
 }
 
-/// Poll `condition` until it holds, for up to a minute.
+/// Poll `condition` until it holds, for up to a minute (or
+/// `PORTABLE_WAIT_SECS`, for a transport as slow as a mixnet).
 pub async fn wait_for(what: &str, mut condition: impl AsyncFnMut() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let secs = std::env::var("PORTABLE_WAIT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
     while !condition().await {
         assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(200)).await;

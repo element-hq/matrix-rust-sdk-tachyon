@@ -249,23 +249,28 @@ impl Photon {
         #[cfg(not(feature = "experimental-fermion"))]
         let group = None;
         let bundle = PhotonInviteContent { room_id: room_id.to_owned(), events, group };
-        #[cfg(feature = "experimental-fermion")]
-        match &package {
-            Some(package) => self.seal_invite(user_id, package, &bundle).await?,
-            None => {
-                self.send_to_users(&[user_id.to_owned()], PhotonInviteContent::TYPE, &bundle)
-                    .await?
-            }
-        }
         #[cfg(not(feature = "experimental-fermion"))]
         self.send_to_users(&[user_id.to_owned()], PhotonInviteContent::TYPE, &bundle).await?;
         self.fan_out(&recipients, &invite).await?;
         drop(_one_epoch);
+        // One leaf per user: their Welcome goes ahead of the invite. Where
+        // the two do not arrive together (a transport that takes a minute
+        // a message), an invitee holding only the invite accepts it by an
+        // external commit on its ticket, beside the leaf we add here: two
+        // epochs, and a commit from each side to heal them. The Welcome
+        // waits with them for the room (it is parked: `fermion/member.rs`).
         #[cfg(feature = "experimental-fermion")]
-        if let Some(package) = package
-            && let Err(error) = self.add_invited(room_id, user_id, package).await
-        {
-            warn!(%room_id, %user_id, ?error, "hadron: could not add the invited user's leaf");
+        match &package {
+            Some(package) => {
+                if let Err(error) = self.add_invited(room_id, user_id, package.clone()).await {
+                    warn!(%room_id, %user_id, ?error, "hadron: could not add the invited user's leaf");
+                }
+                self.seal_invite(user_id, package, &bundle).await?
+            }
+            None => {
+                self.send_to_users(&[user_id.to_owned()], PhotonInviteContent::TYPE, &bundle)
+                    .await?
+            }
         }
         Ok(())
     }

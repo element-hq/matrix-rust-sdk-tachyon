@@ -17,6 +17,7 @@ SDK depends on none of their libraries.
 | A shared folder | `matrix-sdk-portable-fs` | `Transport` | yes | **built** |
 | atproto spaces | `matrix-sdk-portable-atproto` | `Transport` | yes | **built**, against the spaces alpha |
 | XMPP | `matrix-sdk-portable-xmpp` | `Transport` | yes | **built**, against Prosody |
+| Katzenpost Pigeonhole | `matrix-sdk-portable-pigeonhole` | `Transport` | yes | **built**, native only; tested in memory and on Katzenpost mixnets (two users: local and namenlos; a second device: local only) |
 | iroh | `matrix-sdk-portable-iroh` | `Route` | no: a second route for messages, key queries and KeyPackage claims | **built**, native only |
 
 ## 1. What hadron asks of a homeserver
@@ -108,6 +109,92 @@ The server must offer a WebSocket, SASL PLAIN, PEP nodes that keep many
 items and honour publish-options, an archive of every message, and
 carbons. Federation is the server's: two users on different XMPP servers
 need nothing of hadron.
+
+### 2.4 Katzenpost Pigeonhole
+
+A katzenqt1 group on the Katzenpost mixnet's Pigeonhole storage, reached
+through the Katzenpost client daemon: the shared folder of §2.1 with a
+mixnet under it. Each device writes a stream of its own and reads every
+other; a device joins with a voucher handed out of band to one already
+in. Everything is a JSON file posted to the group: a device's `keys` (its
+directory item and fallback keys, a last-resort KeyPackage among them),
+a `to-device` letter naming its recipient, an `account-data` item. The
+format is the crate's module documentation; there is no MSC for it yet.
+
+What the mixnet's latency (minutes a post) changes:
+
+- **Nothing is asked for.** Key queries and claims are answered from the
+  `keys` posts read so far, so a device is unknown until its post
+  arrives, and nobody can consume a key: every claim gets the fallback
+  key or last-resort KeyPackage.
+- **Keys go before what depends on them.** A device's keys are posted
+  once they have kept still for two seconds, and ahead of any letter it
+  sends meanwhile: a stream is read in order.
+- **Account data waits for a second device.** It is for the user's
+  other devices, so a device with none keeps it to itself; all of it is
+  posted (by each device of the user that has any) when a device of the
+  user's shows up that was not known. With others around it is posted as
+  it is set, except saved rooms, which only go to a newcomer: a saved
+  room is its state and history again at every save. So a device that
+  joins has its rooms as they were saved when it came.
+- **A letter is one post**, naming every user and device it is for (the
+  whole group reads every stream), not one per recipient.
+- **Posts are deflated JSON**: most of a post is base64, which packs
+  back to about the bytes it stands for (a quarter off). Nothing over
+  4 MiB is inflated.
+- **Nothing is posted for our own user while it has one device**: a
+  room's traffic addressed to the sender's other devices, like account
+  data, is boxes for nobody. A device that joins later has it from the
+  saved rooms.
+- **The Welcome goes ahead of the invite** (on every transport; it
+  only shows here). A stream is read in order, and the invite is 4
+  boxes and the Welcome 7: with the invite first, an invitee accepted
+  it in between by an external commit on its ticket, beside the leaf
+  the inviter had added, and each side then made a commit to heal the
+  two epochs: 14 boxes of 39. A Welcome that is there before its room
+  is parked until the invite brings the room, and does not ask for it.
+- **A stream is one device.** Nothing resolves a Matrix ID to a stream:
+  a device is in the group by a voucher handed to a member out of band
+  (the tests pass the code in memory), and says who it is in its `keys`.
+  The first post of a stream that names a user and device (`keys`, or
+  the `hello` a device sends ahead of account data for a newcomer of its
+  user) fixes whose it is; after that the stream posts only that
+  device's keys, letters from its user and account data for it, and no
+  other stream is taken for that device. What is not checked here:
+  whether the device is its user's (cross-signing says), and so who is
+  first to claim a user nobody in the group has met. **shortcut**: one
+  group is everyone a device can talk to, and all of it sees every
+  letter's recipients, type and size; a group a room is the fix.
+- **Empty streams are read again at the mixnet's rate.** The group's
+  client reads a stream with nothing new again after 2s, doubling to a
+  minute, and the mixnet cannot push: a word to someone idle was half a
+  minute late on average. `connect` takes the rate clients send at from
+  the directory (`LambdaP`) and spends a quarter of it on these reads,
+  the streams taking turns (`Config::reads`): 5 a second on the local
+  mixnet, one every 4s on namenlos. A read rides in a slot that
+  carried a decoy otherwise.
+- **Boxes** (1549 bytes each; counted in memory, 2026-12-19, default
+  ciphersuite; `RUST_LOG=warn,matrix_sdk_portable_pigeonhole=debug`
+  lists each post). Two users from nothing to a message each way: 25
+  (keys 7, Welcome 7, invite 4, the join 2, the joiner's commit for a
+  slot to send from 3, a message each 2). It was 84: 48 with a post per
+  letter and account data held back, 39 deflated. A second device
+  taking a room up: 86, from 176. Boson's two users took 27
+  (`portable-matrix/PIGEONHOLE.md`). **shortcut**: a device that
+  joins has to wait for that before a recovery key opens anything.
+- **shortcut**: a login with the recovery key waits ten seconds for a
+  device of the user's to admit it and then replaces the leaf. Only
+  tests can change that (`set_enter_wait_ms`), so on a mixnet every
+  second device takes the leaf by the succession key until the wait is
+  the transport's to say.
+- **shortcut**: one group carries every room of its members, so they see
+  the sizes and recipients of each other's traffic. A group per room is
+  the design that makes a room's membership govern who can observe it.
+- **shortcut**: posts are plain JSON; a box holds 1549 bytes.
+
+The crate links `pigeonhole_protocols`, which is AGPL-3.0-only: so is
+any binary built with it. Nothing else in the workspace depends on it.
+Never bridge these rooms: a bridge would see what the mixnet hides.
 
 ## 3. A route
 
@@ -239,6 +326,7 @@ recovery with the succession key.
 | Folder | whoever can read the folder | whoever can write it: any participant can delete another's inbox, keys or account data (availability only; forgery is caught as on any transport) |
 | atproto | the user's PDS (their own inbox and account space), and each sender's PDS (what that sender wrote) | each repo's owner and PDS |
 | XMPP | the user's server and each correspondent's server, as with Matrix: who writes to whom, when and how much, the types and sizes of account data | the same servers |
+| Pigeonhole | the group's devices: who a letter is for, its type and size, and the types and sizes of each other's account data. The storage replicas and the network learn neither who is in the group nor who reads or writes when (Katzenpost's claim, not tested here) | a device in the group can say it is a device of any user, once, as its stream's first post (keys that fail cross-signing; the first identity seen for a user nobody has met is taken on trust, as everywhere). It cannot post as a device another stream already is, nor replace that device's keys. Nobody can delete |
 
 **A route changes who learns what, not who can do what.**
 
@@ -294,7 +382,9 @@ recovery with the succession key.
 ## 5. Tests
 
 Each transport's tests are in its crate (`tests/`); the atproto ones
-need `PORTABLE_ATPROTO_PDS` and the XMPP ones `PORTABLE_XMPP_WS`. On each transport two users chat and a
+need `PORTABLE_ATPROTO_PDS` and the XMPP ones `PORTABLE_XMPP_WS`; the
+Pigeonhole ones run on an in-memory Pigeonhole unless `PORTABLE_KP_DAEMON`
+names a Katzenpost client daemon. On each transport two users chat and a
 second device typing the recovery key takes up its rooms; on XMPP, another user is refused a user's account data. Over
 iroh,
 with a folder as the server: messages leave nothing in the folder, fall
@@ -310,6 +400,16 @@ over in memory beside a mock homeserver, and checks the server is sent no
 message and asked for no keys or KeyPackage, and that a message sent
 while the server does not answer is in the room once and reaches a member
 with no route when the server is back.
+
+Pigeonhole on a real mixnet (2026-12-19, `PORTABLE_KP_DAEMON`): on the
+local docker mixnet (20 packets/s, 20 ms a hop) both tests pass in 576 s
+together, and in 123 s with the replicas' envelope keys changed from
+Katzenpost's CTIDH1024-X25519 to X25519: the client daemon spends 0.9 s
+encrypting each box with the former. Step by step, with the boxes each
+posts, in `crates/matrix-sdk-portable-pigeonhole/README.md`. On the
+public namenlos mixnet (1 packet/s, 1 s a hop) both pass: two users in
+19 minutes (keys in 3, a message read in 2 to 3), the second device test
+in 74 (its identity in 19, the room taken up 32 after that).
 
 Not covered: XMPP between two servers, or a device catching up from the
 archive after being offline; iroh through relays or across NATs (the tests run on one

@@ -99,8 +99,12 @@ impl Photon {
                 welcomes.insert(room_id.clone(), (payload, device.clone()));
             }
             // Nothing else tells a new device about the room: ask the
-            // committer, whose bundle brings the Welcome back out.
-            self.request_room(&room_id, &device).await?;
+            // committer, whose bundle brings the Welcome back out. Not a
+            // Welcome sealed to our user's leaf: that is an invite's, sent
+            // just ahead of the invite, which is the room.
+            if matches!(device, Peer::Device(_)) {
+                self.request_room(&room_id, &device).await?;
+            }
             return Ok(Ingested::Parked);
         }
         self.join_group(&room_id, payload, device).await
