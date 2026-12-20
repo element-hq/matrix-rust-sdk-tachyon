@@ -46,114 +46,6 @@ impl Client {
         Ok(())
     }
 
-    /// Carry this client's hadron traffic through a directory shared with
-    /// everyone it talks to, instead of a homeserver. The restored
-    /// session's user id names the user's folder. Call before
-    /// `photon_enable`.
-    #[cfg(all(feature = "experimental-portable", not(target_family = "wasm")))]
-    pub async fn photon_connect_folder(&self, root: String) -> Result<(), ClientError> {
-        matrix_sdk_portable_fs::connect(&self.inner, root.into()).await?;
-        Ok(())
-    }
-
-    /// Carry this client's hadron traffic over XMPP instead of a
-    /// homeserver: `ws_url` is the XMPP server's WebSocket, `jid` is
-    /// `local@domain` and the restored session's user id must be
-    /// `@local:domain`. Call before `photon_enable`.
-    #[cfg(feature = "experimental-portable")]
-    pub async fn photon_connect_xmpp(
-        &self,
-        ws_url: String,
-        jid: String,
-        password: String,
-    ) -> Result<(), ClientError> {
-        matrix_sdk_portable_xmpp::connect(&self.inner, ws_url, jid, password).await?;
-        Ok(())
-    }
-
-    /// Carry this client's hadron traffic over atproto instead of a
-    /// homeserver: `pds` is the account's PDS, `plc` the PLC directory,
-    /// `access_jwt` a full-access session token of the PDS. The restored
-    /// session's user id must be `@<id>:plc.atproto.invalid` for
-    /// `did:plc:<id>`. `bridge` is the DID of a bridge to users of other
-    /// networks, if any; `notify` the URL of a notify relay, without which
-    /// the inbox is polled. Call before `photon_enable`.
-    #[cfg(feature = "experimental-portable")]
-    pub async fn photon_connect_atproto(
-        &self,
-        pds: String,
-        plc: String,
-        did: String,
-        access_jwt: String,
-        bridge: Option<String>,
-        notify: Option<String>,
-    ) -> Result<(), ClientError> {
-        use matrix_sdk_portable_atproto::{AtprotoConfig, connect};
-        connect(&self.inner, AtprotoConfig { pds, plc, did, access_jwt, bridge, notify }).await?;
-        Ok(())
-    }
-
-    /// Hand the atproto transport the session's refreshed access token.
-    #[cfg(feature = "experimental-portable")]
-    pub fn photon_set_atproto_token(&self, access_jwt: String) {
-        if let Some(transport) = matrix_sdk_portable_atproto::of(&self.inner) {
-            transport.set_token(access_jwt);
-        }
-    }
-
-    /// Publish the account's cross-signing identity from this device too,
-    /// once the recovery key has given it to this device.
-    #[cfg(feature = "experimental-portable")]
-    pub async fn photon_atproto_publish_identity(&self) -> Result<(), ClientError> {
-        if let Some(transport) = matrix_sdk_portable_atproto::of(&self.inner) {
-            transport.publish_identity().await.map_err(matrix_sdk::Error::from)?;
-        }
-        Ok(())
-    }
-
-    /// Open a direct route (iroh) for this client's hadron traffic, beside
-    /// its homeserver or transport, and tell the members of its rooms where
-    /// to reach it: they learn this device's IP address. Devices that know
-    /// each other find each other on the local network; with `relay`, n0's
-    /// public relays and address lookup are used too. Returns our endpoint
-    /// id. Call after `photon_enable`.
-    #[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
-    pub async fn photon_connect_direct(&self, relay: bool) -> Result<String, ClientError> {
-        Ok(matrix_sdk_portable_iroh::connect(&self.inner, relay).await?)
-    }
-
-    /// Turn being discoverable on the local network on or off (it starts
-    /// off), as on Bluetooth: while on, this device advertises its user id
-    /// there, answers and takes messages from any device there, and can
-    /// invite the users in `photon_direct_nearby` with no server. Nothing
-    /// proves an advert. False if there is no direct route.
-    #[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
-    pub fn photon_set_direct_discoverable(&self, on: bool) -> bool {
-        matrix_sdk_portable_iroh::set_discoverable(&self.inner, on)
-    }
-
-    /// The user ids advertised on the local network, while we are
-    /// discoverable too.
-    #[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
-    pub fn photon_direct_nearby(&self) -> Vec<String> {
-        matrix_sdk_portable_iroh::nearby(&self.inner).iter().map(ToString::to_string).collect()
-    }
-
-    /// The users a device of whom answered or sent directly in the last
-    /// few minutes.
-    #[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
-    pub fn photon_direct_reachable(&self) -> Vec<String> {
-        self.inner.photon().route_reachable().iter().map(ToString::to_string).collect()
-    }
-
-    /// Whether the event first reached this device directly, not by the
-    /// server.
-    #[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
-    pub fn photon_arrived_direct(&self, event_id: String) -> bool {
-        ruma::EventId::parse(event_id)
-            .is_ok_and(|event_id| self.inner.photon().arrived_by_route(&event_id))
-    }
-
     /// Where an event this device sent in a photon room has got to, by
     /// user. `None` for any other event.
     pub fn photon_delivery(&self, event_id: String) -> Option<PhotonDelivery> {
@@ -172,12 +64,6 @@ impl Client {
     /// A number that changes whenever a [`Self::photon_delivery`] does.
     pub fn photon_delivery_version(&self) -> u64 {
         self.inner.photon().delivery_version()
-    }
-
-    /// Close the direct route: everything goes by the server again.
-    #[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
-    pub async fn photon_disconnect_direct(&self) {
-        self.inner.photon().disconnect_route().await;
     }
 
     /// Whether rooms created from now on name an arbiter (the default).
@@ -324,6 +210,166 @@ impl Client {
             let _ = room_id;
             Ok(None)
         }
+    }
+}
+
+// The export macro registers a method whatever its own cfg says, so methods
+// that only some builds have live in blocks gated as a whole.
+#[cfg(feature = "experimental-portable")]
+#[matrix_sdk_ffi_macros::export]
+impl Client {
+    /// Carry this client's hadron traffic over XMPP instead of a
+    /// homeserver: `ws_url` is the XMPP server's WebSocket, `jid` is
+    /// `local@domain` and the restored session's user id must be
+    /// `@local:domain`. Call before `photon_enable`.
+    pub async fn photon_connect_xmpp(
+        &self,
+        ws_url: String,
+        jid: String,
+        password: String,
+    ) -> Result<(), ClientError> {
+        matrix_sdk_portable_xmpp::connect(&self.inner, ws_url, jid, password).await?;
+        Ok(())
+    }
+
+    /// Carry this client's hadron traffic over atproto instead of a
+    /// homeserver: `pds` is the account's PDS, `plc` the PLC directory,
+    /// `access_jwt` a full-access session token of the PDS. The restored
+    /// session's user id must be `@<id>:plc.atproto.invalid` for
+    /// `did:plc:<id>`. `bridge` is the DID of a bridge to users of other
+    /// networks, if any; `notify` the URL of a notify relay, without which
+    /// the inbox is polled. Call before `photon_enable`.
+    pub async fn photon_connect_atproto(
+        &self,
+        pds: String,
+        plc: String,
+        did: String,
+        access_jwt: String,
+        bridge: Option<String>,
+        notify: Option<String>,
+    ) -> Result<(), ClientError> {
+        use matrix_sdk_portable_atproto::{AtprotoConfig, connect};
+        connect(&self.inner, AtprotoConfig { pds, plc, did, access_jwt, bridge, notify }).await?;
+        Ok(())
+    }
+
+    /// Hand the atproto transport the session's refreshed access token.
+    pub fn photon_set_atproto_token(&self, access_jwt: String) {
+        if let Some(transport) = matrix_sdk_portable_atproto::of(&self.inner) {
+            transport.set_token(access_jwt);
+        }
+    }
+
+    /// Publish the account's cross-signing identity from this device too,
+    /// once the recovery key has given it to this device.
+    pub async fn photon_atproto_publish_identity(&self) -> Result<(), ClientError> {
+        if let Some(transport) = matrix_sdk_portable_atproto::of(&self.inner) {
+            transport.publish_identity().await.map_err(matrix_sdk::Error::from)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the account has an identity this device has yet to be given:
+    /// `photon_recover` before `photon_enable`, which would replace it with
+    /// a new one. For an account with no homeserver (a portable transport),
+    /// where recovery has no key backup to set up beside it.
+    pub async fn photon_needs_recovery(&self) -> Result<bool, ClientError> {
+        let encryption = self.inner.encryption();
+        Ok(!encryption.cross_signing_status().await.is_some_and(|s| s.is_complete())
+            && encryption.secret_storage().is_enabled().await?)
+    }
+
+    /// Put this device's identity and succession key in the account's
+    /// secret storage under a new recovery key, publish KeyPackages (a user
+    /// has no leaf without a succession key), and return the key: what
+    /// another device of the account gives `photon_recover`.
+    pub async fn photon_create_recovery_key(&self) -> Result<String, ClientError> {
+        // `photon_enable` makes the identity in the background, and a secret
+        // store made before it holds nothing.
+        let encryption = self.inner.encryption();
+        for _ in 0..300 {
+            if encryption.cross_signing_status().await.is_some_and(|s| s.is_complete()) {
+                break;
+            }
+            matrix_sdk_common::sleep::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let store = self.inner.encryption().secret_storage().create_secret_store().await;
+        let store = store.map_err(|e| ClientError::from_str(e, None))?;
+        self.inner.photon().store_succession_key(&store).await;
+        self.inner.photon().top_up_key_packages().await.map_err(matrix_sdk::Error::from)?;
+        Ok(store.secret_storage_key())
+    }
+
+    /// Take on the account's identity with its recovery key, and its rooms
+    /// with it.
+    pub async fn photon_recover(&self, recovery_key: String) -> Result<(), ClientError> {
+        let secrets = self.inner.encryption().secret_storage();
+        let store = secrets.open_secret_store(&recovery_key).await;
+        let store = store.map_err(|e| ClientError::from_str(e, None))?;
+        store.import_secrets().await.map_err(|e| ClientError::from_str(e, None))?;
+        self.photon_atproto_publish_identity().await?;
+        self.inner.photon().recover_with(&store, false).await;
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "experimental-portable", not(target_family = "wasm")))]
+#[matrix_sdk_ffi_macros::export]
+impl Client {
+    /// Carry this client's hadron traffic through a directory shared with
+    /// everyone it talks to, instead of a homeserver. The restored
+    /// session's user id names the user's folder. Call before
+    /// `photon_enable`.
+    pub async fn photon_connect_folder(&self, root: String) -> Result<(), ClientError> {
+        matrix_sdk_portable_fs::connect(&self.inner, root.into()).await?;
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
+#[matrix_sdk_ffi_macros::export]
+impl Client {
+    /// Open a direct route (iroh) for this client's hadron traffic, beside
+    /// its homeserver or transport, and tell the members of its rooms where
+    /// to reach it: they learn this device's IP address. Devices that know
+    /// each other find each other on the local network; with `relay`, n0's
+    /// public relays and address lookup are used too. Returns our endpoint
+    /// id. Call after `photon_enable`.
+    pub async fn photon_connect_direct(&self, relay: bool) -> Result<String, ClientError> {
+        Ok(matrix_sdk_portable_iroh::connect(&self.inner, relay).await?)
+    }
+
+    /// Turn being discoverable on the local network on or off (it starts
+    /// off), as on Bluetooth: while on, this device advertises its user id
+    /// there, answers and takes messages from any device there, and can
+    /// invite the users in `photon_direct_nearby` with no server. Nothing
+    /// proves an advert. False if there is no direct route.
+    pub fn photon_set_direct_discoverable(&self, on: bool) -> bool {
+        matrix_sdk_portable_iroh::set_discoverable(&self.inner, on)
+    }
+
+    /// The user ids advertised on the local network, while we are
+    /// discoverable too.
+    pub fn photon_direct_nearby(&self) -> Vec<String> {
+        matrix_sdk_portable_iroh::nearby(&self.inner).iter().map(ToString::to_string).collect()
+    }
+
+    /// The users a device of whom answered or sent directly in the last
+    /// few minutes.
+    pub fn photon_direct_reachable(&self) -> Vec<String> {
+        self.inner.photon().route_reachable().iter().map(ToString::to_string).collect()
+    }
+
+    /// Whether the event first reached this device directly, not by the
+    /// server.
+    pub fn photon_arrived_direct(&self, event_id: String) -> bool {
+        ruma::EventId::parse(event_id)
+            .is_ok_and(|event_id| self.inner.photon().arrived_by_route(&event_id))
+    }
+
+    /// Close the direct route: everything goes by the server again.
+    pub async fn photon_disconnect_direct(&self) {
+        self.inner.photon().disconnect_route().await;
     }
 }
 

@@ -7,16 +7,18 @@
 #![recursion_limit = "256"]
 
 use matrix_sdk::{
-    Client, SessionMeta, SessionTokens,
+    Client, RoomState, SessionMeta, SessionTokens,
     authentication::matrix::MatrixSession,
     config::RequestConfig,
-    ruma::DeviceId,
+    ruma::{DeviceId, OwnedRoomId},
     store::RoomLoadSettings,
 };
 use matrix_sdk_portable_atproto::{AtprotoConfig, connect, user_of_did};
 use matrix_sdk_portable_fs::testing::{bodies, in_group, room_of, say, wait_for};
 use matrix_sdk_test::async_test;
 use serde_json::{Value, json};
+
+matrix_sdk_test_utils::init_tracing_for_tests!();
 
 /// A new account on the PDS: what `createAccount` answers.
 async fn account(pds: &str) -> Value {
@@ -90,10 +92,8 @@ async fn test_two_accounts_chat_through_their_inbox_spaces() {
     say(&bob, &room_id, "hi alice").await;
     wait_for("alice to read bob", async || bodies(&alice, &room_id).await == ["hi alice"]).await;
     say(&alice, &room_id, "hi bob").await;
-    wait_for("bob to read alice", async || {
-        bodies(&bob, &room_id).await == ["hi alice", "hi bob"]
-    })
-    .await;
+    wait_for("bob to read alice", async || bodies(&bob, &room_id).await == ["hi alice", "hi bob"])
+        .await;
     for client in [&alice, &bob] {
         assert_eq!(client.photon().refusals_for_testing(), 0);
         client.photon().disconnect_portable();
@@ -132,4 +132,114 @@ async fn test_a_second_device_takes_up_its_rooms_from_the_pds() {
     for client in [&alice, &bob, &bob2] {
         client.photon().disconnect_portable();
     }
+}
+
+/// A new user on the homeserver at `PORTABLE_MATRIX_HS` (the dev Synapse,
+/// `portable-matrix/synapse/up.sh`), with recovery set up, KeyPackages
+/// published, and syncing.
+async fn matrix_user(local: &str) -> Client {
+    use matrix_sdk::ruma::{
+        TransactionId,
+        api::client::{account::register::v3::Request as Register, uiaa},
+    };
+    let hs = std::env::var("PORTABLE_MATRIX_HS").unwrap();
+    let client = Client::builder()
+        .homeserver_url(&hs)
+        .request_config(RequestConfig::new().disable_retry())
+        .build()
+        .await
+        .unwrap();
+    let mut register = Register::new();
+    register.username = Some(format!("{local}-{}", TransactionId::new().as_str().to_lowercase()));
+    register.password = Some("secret".to_owned());
+    register.auth = Some(uiaa::AuthData::Dummy(uiaa::Dummy::new()));
+    client.matrix_auth().register(register).await.unwrap();
+    client.photon().set_commit_delay_ms(0);
+    client.encryption().bootstrap_cross_signing(None).await.unwrap();
+    let store = client.encryption().secret_storage().create_secret_store().await.unwrap();
+    client.photon().store_succession_key(&store).await;
+    client.photon().top_up_key_packages().await.unwrap();
+    let syncing = client.clone();
+    tokio::spawn(async move {
+        let _ = syncing.sync(matrix_sdk::config::SyncSettings::default()).await;
+    });
+    client
+}
+
+fn in_room(client: &Client, room_id: &OwnedRoomId) -> bool {
+    client.get_room(room_id).is_some_and(|r| r.state() == RoomState::Joined)
+}
+
+/// Whether the clients hold the same epoch of the room's group, with the
+/// same leaves, and still do a second later.
+async fn settled(clients: &[&Client], room_id: &OwnedRoomId) -> bool {
+    let groups = async || {
+        let mut groups = Vec::new();
+        for client in clients {
+            let photon = client.photon();
+            let group = photon.with_group_for_testing(room_id, |group| {
+                let mut keys: Vec<_> = group.members().map(|m| m.signature_key).collect();
+                keys.sort();
+                (group.is_active(), group.epoch().as_u64(), keys)
+            });
+            groups.push(group.await);
+        }
+        groups
+    };
+    let before = groups().await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    before.iter().all(|g| g.as_ref().is_some_and(|g| g.0) && g == &before[0])
+        && groups().await == before
+}
+
+/// Alice is on atproto; bob and charlie are on a Matrix homeserver. The
+/// bridge (`portable-matrix/bridge`) stands between: to Matrix it is the
+/// homeserver of alice's domain, to atproto an account whose inbox takes
+/// letters for Matrix users. A room made from each side, all three in it.
+/// Needs `PORTABLE_MATRIX_HS` and `PORTABLE_ATPROTO_BRIDGE` (the bridge's
+/// DID) too.
+#[async_test]
+async fn test_an_atproto_user_and_two_matrix_users_share_rooms() {
+    let Ok(pds) = std::env::var("PORTABLE_ATPROTO_PDS") else { return };
+    if ["PORTABLE_MATRIX_HS", "PORTABLE_ATPROTO_BRIDGE"].iter().any(|v| std::env::var(v).is_err()) {
+        eprintln!("PORTABLE_MATRIX_HS or PORTABLE_ATPROTO_BRIDGE unset: skipping");
+        return;
+    }
+    let (alice, ..) = first_device(&pds).await;
+    let bob = matrix_user("bob").await;
+    let charlie = matrix_user("charlie").await;
+    let all = [&alice, &bob, &charlie];
+
+    for (n, host) in [&alice, &bob].into_iter().enumerate() {
+        let room_id = host.photon().create_room(Some("bridged")).await.unwrap();
+        let mut said = Vec::new();
+        for guest in all.into_iter().filter(|c| c.user_id() != host.user_id()) {
+            let user = guest.user_id().unwrap();
+            let room = host.get_room(&room_id).unwrap();
+            wait_for("the invite to go", async || room.invite_user_by_id(user).await.is_ok()).await;
+            wait_for("the invite to arrive", async || {
+                guest.get_room(&room_id).is_some_and(|r| r.state() == RoomState::Invited)
+            })
+            .await;
+            let room = guest.get_room(&room_id).unwrap();
+            wait_for("the welcome", async || room.join().await.is_ok()).await;
+            // A joiner's first commit races whatever the others commit
+            // next (the next invite, say), and a newcomer invited into that
+            // race can be left behind: let the group settle first.
+            let members: Vec<_> = all.into_iter().filter(|c| in_room(c, &room_id)).collect();
+            wait_for("the group to settle", async || settled(&members, &room_id).await).await;
+        }
+        for (client, name) in all.into_iter().zip(["alice", "bob", "charlie"]) {
+            let text = format!("{name} in room {n}");
+            say(client, &room_id, &text).await;
+            said.push(text.clone());
+            for reader in all {
+                let what = format!("{} to read {text:?}", reader.user_id().unwrap());
+                wait_for(&what, async || bodies(reader, &room_id).await == said).await;
+            }
+        }
+    }
+    // (Refusals are not counted: an invite straight after a join races the
+    // joiner's first commit, and the losing branch is refused and mended.)
+    alice.photon().disconnect_portable();
 }

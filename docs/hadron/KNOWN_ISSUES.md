@@ -125,6 +125,19 @@ cross-signing identity gets no leaf (MSC4153; read from the code,
 
 ## 3. Open
 
+**An invite straight after a join can strand the newcomer** (found
+2026-12-20). A joiner's first act is a commit for its own leaf. If the
+inviter commits the next invite at the same moment, the room forks at
+that epoch; the fork is resolved among those already in, but the user
+invited into the race is welcomed to the losing branch and does not
+follow: it parks the others' commits ("message from an epoch no room
+holds") and reads nothing more, or the others stop reading it. It did
+not mend in five minutes. Seen on the folder transport with no server
+or bridge involved, four runs in six: bob invites alice, then charlie
+as soon as alice's `join()` returns. Leaving a second or two between a
+join and the next invite avoids it, which is what the atproto bridge
+test does (`settled`). Not fixed.
+
 **Left open by the audit of 2026-12-17.** That audit read everything
 since the 10 December stack (commits, forks and the seal; the shared
 leaf and recovery; the direct route; what reaches the server). What it

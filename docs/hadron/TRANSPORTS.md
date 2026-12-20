@@ -55,8 +55,20 @@ What a transport does not supply:
 A user is named as on Matrix (`@local:domain`), so identity, member keys
 and locators are unchanged. Rooms spanning transports need something that
 relays between them. The atproto crate has the client's half of such a
-bridge (`../transports/MSC-atproto.md`); no bridge itself is built for
-hadron.
+bridge (`../transports/MSC-atproto.md`), and the bridge written for boson
+(`portable-matrix/bridge`, a hub that is the homeserver of the atproto
+users' domain to Matrix and an account with an inbox to atproto) carries
+hadron unchanged: it only ever passed on device keys, claims and
+to-device messages. An atproto user and two users of a Matrix homeserver
+share rooms made from either side (the atproto crate's
+`test_an_atproto_user_and_two_matrix_users_share_rooms`, which needs
+`PORTABLE_MATRIX_HS` and `PORTABLE_ATPROTO_BRIDGE` too), and so do the
+three applications: Bluesky's social-app with this SDK in the browser,
+maser and Element X on iOS, all built for X-Wing.
+
+An account with no homeserver has no key backup, which the SDK's own
+recovery sets up; its applications use `photon_needs_recovery`,
+`photon_create_recovery_key` and `photon_recover` (FFI) instead.
 
 Each transport's wire format is specified in `../transports/`.
 
