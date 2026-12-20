@@ -70,7 +70,7 @@ data and published keys.
 | Serve an old copy of the saved rooms, or of the saved device group, or none. | Open them (R5, R6). | A new device starts from an old state: as if traffic since had been dropped. A device group it is pointed at is joined only on the word of a device this one verified (S10); a recovery with nobody to ask starts a new one (S11). An old copy of secret storage names an old device group to a login with the recovery key: with a device since removed that the server still lists, that login lands in the group as it was, with that device and no current key (S14). | **accepted** (R8) |
 | Serve stale, repeated or no KeyPackages. | Make one it built be taken (signed by the device, leaf bound to the user). | A user with no usable package cannot be invited to a room of shared leaves (the bundle is sealed to one): denial only. A Welcome held back, or sent again, is dropped by a device that holds the room's group if the room has left its epoch (G7), and if its sender's leaf has moved since (S4). | holds |
 | Withhold or swap another user's cross-signing keys before the users have verified. | Do so afterwards. | First contact is the server's word, as everywhere in Matrix. | **accepted** |
-| Serve another master key for a user who is in a room. | Unseat their leaf there or seat one of its own: a leaf is checked against the member id in the room's state (G1). | Nothing in rooms the user is in. Where two members claim the address, the key it serves picks between them (§1a of `INVARIANTS.md`). | holds |
+| Serve another master key for a user who is in a room. | Unseat a leaf of theirs or seat one of its own (a leaf is checked against the member id in the room's state, G1), so read a message. | Nothing. Where two members claim the address, the key it serves picks between them (§1a of `INVARIANTS.md`). | holds |
 | See which of its users' devices exchange envelopes, and when. | See a room id, state, or content. | §4. | **open** |
 
 ### 3.3 The arbiter
@@ -108,7 +108,6 @@ messages from the point of the invite. **accepted**
 
 ### 3.6 A user's own device, compromised
 
-Rooms of one leaf per user. For rooms of a leaf per device see §3.8.
 
 **While it is still one of the user's devices** it is the user: it holds
 the leaf key, the self-signing seed and the master key.
@@ -182,15 +181,15 @@ The reverse: a user who loses the recovery key and every device has
 lost the account in every room. With a device left, they reset recovery
 and nothing is lost (R9).
 
-### 3.8 Rooms of a leaf per device (hadron without the shared leaf)
+### 3.8 Rooms of a leaf per device
 
-| Gap | Status |
-|---|---|
-| A device dumped once can come back at any time by external commit as itself: its MLS signer and identity are static. Only logging the device out closes it. | **open** (reasoned) |
-| Every verified device holds the self-signing seed, from which the event signing key and the key of the saved rooms derive: a dumped device forges the user's events and reads the saved rooms until cross-signing is reset, which is a new identity in every room. | **open** |
-
-The shared leaf exists to close these; a deployment that cares about a
-dumped device should use it.
+There are none: with hadron a user's devices always share one leaf
+(2026-12-15). What a dumped device could do there (come back at any
+time by external commit as itself; forge the user's events and read the
+saved rooms with the self-signing seed) no longer has a room to be done
+in. A user's device group still holds a leaf per device: a device gets
+into it only on another's say-so (S7, S10) and it hands out nothing but
+by the checks of §3.6.
 
 ## 4. What is not hidden
 
@@ -210,7 +209,7 @@ dumped device should use it.
 |---|---|---|
 | Confidentiality | MLS; only wanted leaves hold an epoch. | n/a |
 | Forward secrecy | Across epochs by a puncturable init secret; within one, message keys kept an hour (`docs/boson/KNOWN_ISSUES.md` §1); an epoch's secrets go when it retires. | Epochs are retired by leaving the extremity set, not by time, so a long netsplit keeps them (T3, by requirement). An external commit's init secret is not puncturable. **accepted** |
-| Post-compromise security | Shared leaf: removal of the device rotates the leaf key and everything derived from it (§3.6). Every commit rotates the committer's path. | Per-device leaves: §3.8. A device not removed is never healed. |
+| Post-compromise security | Shared leaf: removal of the device rotates the leaf key and everything derived from it (§3.6). Every commit rotates the committer's path. | A device not removed is never healed. |
 | Authenticity | Every event signed by a key chained to the sender's master key, judged where it sits (E1, E3). | Rooms made by an mxid with no cross-signing are unsigned (E4); a client that requires cross-signing refuses them. |
 | First contact | An invite names the leaf the inviter knows the user by from a room they share, and the room takes no other leaf or member event for them (G6, E7). | An inviter who shares no room with the user names nothing: a stolen master key, with the server's help, can then accept the invite as the user. The alternative, members remembering a user's leaf outside the room's history, would have members judge the same join differently (T1). A malicious inviter can name nothing, which is the same case. **accepted** |
 | Deniability | None. | **accepted** |
@@ -236,8 +235,7 @@ dumped device should use it.
    member event lose, S15, E8); self-asserted locators (§3.4); rotation
    that depends on one device and on the server's device list (§3.2,
    §3.6).
-1. Per-device-leaf rooms: a dumped device comes back (§3.8). Use the
-   shared leaf.
+1. (Closed: hadron has no rooms of a leaf per device, §3.8.)
 2. The arbiter's key is not pinned; the arbiter cannot be replaced.
 3. A device not yet removed can re-pin the leaf (S13): accepted, but
    the only remedy that holds is a new identity, room by room; kick and

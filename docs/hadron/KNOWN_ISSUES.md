@@ -17,6 +17,8 @@ HPKE output opened with a key derived from the base epoch, so anyone
 holding the base epoch's partition can derive the epoch the joiner
 started. That partition is kept until an hour after the epoch leaves the
 extremity set, indefinitely for an offline member. Inherent to MLS
+external joins. In hadron they are only the fallback: a recovery with
+nobody to ask, and a member left without a leaf. From the joined epoch the holder follows
 every later commit whose path it can open as the member it was, which
 is every commit but that member's own: only a member's own path update
 ends it for a later dump of that member's device. One follow-up commit
@@ -82,6 +84,26 @@ for a room we first hear of is state the sender chose.
 Accepted, as first contact is (above): a receiver who has never held a
 room with the sender has no leaf to know them by, and remembering one
 outside any room's history is what first contact declines to do.
+
+## 2. Closed: rooms of a leaf per device
+
+Hadron has none since 2026-12-15: a user's devices always share one leaf
+(`Photon::shared_leaf` is the hadron feature; the run-time switch and
+`experimental-hadron-shared` are gone). What was open here went with
+them: a dumped device coming back by external commit as itself, the
+self-signing seed signing a user's events and opening their saved rooms,
+room traffic by Olm to the devices a served identity signed, and leaves
+taken on trust.
+
+What is left of a leaf per device: a user's device group (entered only
+on another device's say-so, S7), and a build without hadron (fermion
+alone), which is as it was. A device's leaf there is taken only with
+its self-signing key's certificate under the key the room names its
+user by, where cross-signing is required (G1); a member with no
+cross-signing identity gets no leaf (MSC4153; read from the code,
+`arbiter.rs: wanted_devices`, no test).
+
+## 3. Open
 
 **A tree taken whole is judged by the joiner's state now.** A leaf in
 a tree a device takes whole (a ticket's, a Welcome's, a sibling's)

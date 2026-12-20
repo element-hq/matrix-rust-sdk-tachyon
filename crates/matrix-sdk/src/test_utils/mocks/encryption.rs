@@ -128,6 +128,12 @@ impl MatrixMockServer {
         self.keys.lock().unwrap().devices_to_owner_only = true;
     }
 
+    /// From now on a KeyPackage is claimed from a named device only, as
+    /// on a homeserver that does not know of shared leaves.
+    pub fn claim_key_packages_by_device_only(&self) {
+        self.keys.lock().unwrap().claims_by_device_only = true;
+    }
+
     /// From now on every KeyPackage served by a claim has `field` set to
     /// `value`, to imitate a server that tampers with what was published.
     pub fn serve_key_packages_with(&self, field: &str, value: serde_json::Value) {
@@ -1513,7 +1519,14 @@ impl MatrixMockServer {
                     for device in devices.keys() {
                         // `*` claims from whichever of the user's devices
                         // has a KeyPackage.
+                        let stock = meddling.lock().unwrap().claims_by_device_only;
                         let of = |held: &BTreeMap<OwnedDeviceId, Vec<_>>| match device.as_str() {
+                            "*" if stock => None,
+                            // (Uploads are filed here by the name that
+                            // signed them, which for a shared leaf's is
+                            // `*`: a real server files them under the
+                            // device that uploaded.)
+                            _ if stock && !held.contains_key(device) => Some("*".into()),
                             "*" => held
                                 .iter()
                                 .find(|(_, keys)| !keys.is_empty())

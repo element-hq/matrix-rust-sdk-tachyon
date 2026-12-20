@@ -3,10 +3,10 @@
 Hadron (`experimental-hadron`) is boson (`docs/boson/DESIGN.md`) with no
 need for a member to be online when a device joins: a device adds itself
 to a room's MLS group by an external commit, and a user's rooms are saved,
-sealed, in their account data. With `experimental-hadron-shared` a user's
-devices also share one MLS leaf per room, control traffic is sealed to a
-key in the room's state in place of Olm, and a key kept in secret storage
-(the *succession key*) is what recovers a user's place in a room. Hadron
+sealed, in their account data. A user's devices share one MLS leaf per
+room (there is no hadron of a leaf per device), control traffic is sealed
+to a key in the room's state in place of Olm, and a key kept in secret
+storage (the *succession key*) is what recovers a user's place in a room. Hadron
 does not hide the membership graph from homeservers (`docs/axion/` does),
 and its recovery is only as strong as the user's recovery key.
 
@@ -44,8 +44,7 @@ Layers, each a cargo feature that implies the one before:
 | Fermion | `experimental-fermion` | One MLS group per room; traffic as MLS messages; every member validates every commit. | `photon/fermion/{mod,member,keys,transport}.rs` |
 | Boson | (fermion) | Fork-tolerant MLS (DMLS), the arbiter, the seal. | `photon/fermion/arbiter.rs`, the MLS library |
 | Member keys | (photon) | A member is a key, not an address; events are signed. | `photon/identity.rs` |
-| Hadron | `experimental-hadron` | Devices add themselves by external commit; rooms saved to account data. | `photon/fermion/hadron.rs` |
-| Shared leaf | `experimental-hadron-shared` | One leaf per user (virtual clients), device group, succession key, sealed inbox. | `photon/fermion/{shared,inbox}.rs` |
+| Hadron | `experimental-hadron` | Devices add themselves by external commit; rooms saved to account data. One leaf per user (virtual clients), device group, succession key, sealed inbox. | `photon/fermion/{hadron,shared,inbox}.rs` |
 | PQ | `experimental-hadron-pq` | X-Wing ciphersuite. | the MLS library |
 
 The MLS library is a fork of OpenMLS (`element-hq/openmls-dmls`): one
@@ -114,6 +113,8 @@ path derived from the leaf key.
   and a re-invite that cross a join). Nothing judges it again. A member
   that hears a member of the room is on an epoch it refused mends as
   for a fork, and a device whose ticket's epoch the room built on asks
+  for a ticket again (G10). A member whose leaf was taken out
+  meanwhile is given one again by a member (G12). **built**
 - **The seal is in the group's context.** The seal is a fact of the
   group, so the group holds it: each commit a member makes sets a
   group context extension to the state heads of its event (receivers
@@ -141,7 +142,9 @@ path derived from the leaf key.
   leaving the extremity set, not by count. **built**; **shortcut**: kept
   whole (about 5KB per member per epoch per device), delta storage is
   open.
-- **The arbiter** (optional) is one homeserver named in room state. It
+- **The arbiter** (optional, and not named unless the creator asks:
+  `Photon::set_arbiter_rooms`; a sequenced room always names one) is one
+  homeserver named in room state. It
   keeps a signed, hash-chained log of commit names in the order it heard
   them and judges nothing. Its order picks a fork's winner (the branch
   ruled first); without it, the lowest epoch id wins. A member that
@@ -177,6 +180,8 @@ Detail and threat model: `docs/boson/DESIGN.md`.
   identity, or a room we do not hold yet), or several members do, of
   whom the one it serves is taken (locators are self-asserted,
   `KNOWN_ISSUES.md`). **built**
+- A device's own leaf (in its user's device group, and in rooms
+  without hadron) carries its
   self-signing key's certificate for it, as a shared leaf carries its
   chain. Where cross-signing is required, the leaf is taken only if the
   certificate chains to a master key the room names its user by: not on
@@ -184,6 +189,7 @@ Detail and threat model: `docs/boson/DESIGN.md`.
   their devices cannot be seen (G1). A member with no cross-signing
   identity gets no leaf, and a device of our own that is not
   cross-signed is neither asked for anything nor let into the device
+  group (MSC4153). **built**
 - Every event is signed by a *signing key* the sender's own member event
   delegates (the creator's is in the create event too). A relayed event
   is its sender's only by that signature. **built**
@@ -194,7 +200,7 @@ Which key signs depends on the room:
 
 | Room | Signing key derived from | Vouched for by |
 |---|---|---|
-| Leaves per device; the device group | the self-signing seed | the self-signing key |
+| The device group | the self-signing seed | the self-signing key |
 | Shared leaf | the room's leaf key (so it moves when the leaf's key moves) | the leaf key, whose identity chains to the master key |
 
 Where the member event has not caught up with the key, an event carries
@@ -204,7 +210,12 @@ member's leaf, as the state before that event has it, may give way to
 
 ## 5. Joining without anyone online (hadron)
 
-Nobody adds anybody (except §6.5). A device adds itself by an MLS
+A user's leaf is added by whoever invites them (§6.5), and where the
+room's state wants a leaf the tree still lacks a little later (a kick
+that crossed the invite or the join took it out, or the inviter went
+away), by a member, from a KeyPackage (`arbiter.rs: reconcile_as`, after
+two commit delays more than its rank, so the inviter comes first; G12).
+Where nobody can, a device adds itself by an MLS
 external commit on a GroupInfo it was handed (a *ticket*):
 
 - an invitee, on the ticket in its invite;
@@ -227,7 +238,7 @@ epoch it was built on can derive the epoch it starts (`KNOWN_ISSUES.md`).
 
 ## 6. One leaf per user (shared leaf)
 
-With `experimental-hadron-shared` a room's group holds one leaf per
+A room's group holds one leaf per
 user, named `(user, "*")`. The room sees users, not devices: a device
 coming or going costs the room nothing unless the leaf's key has to
 change.
@@ -450,12 +461,15 @@ private half does (they share them, §6.2). **built**
   taken on trust. A member with no inbox key in the room (an invitee)
   is told nothing until their join gives one; they have their Welcome.
   **built** (`Photon::olm_off`)
-- Still Olm: secrets gossiped on verification (the SDK's own), and
-  everything on a client of leaves per device or in sequenced rooms.
+- Still Olm: secrets gossiped on verification (the SDK's own). (A
+  build without hadron, fermion alone, has a leaf per device and sends
+  everything by Olm.)
 - Nobody needs another user's device list. A leaf is checked against
   the master key the room names its user by; a KeyPackage of theirs is
   claimed from whichever of their devices has one (device `*` in
-  `/keys/claim`, answered under `*`: a Synapse change) and is taken for
+  `/keys/claim`, answered under `*`: a Synapse change; on a server
+  without it, from their cross-signed devices by name, one at a time)
+  and is taken for
   the leaf it carries, not for the device that published it. So a
   server may tell a user's devices to that user alone, and their
   cross-signing keys to anyone. **built** on the client and for the
@@ -535,7 +549,6 @@ are HMACs of the room id. **built**
 |---|---|---|
 | The device group | the pointer key (self-signing seed) | any device with the cross-signing keys |
 | The room list and each room (shared leaf) | the snapshot key (leaf key) | a device a sibling gave the leaf key; or the succession key, to whose seal key the snapshot key is wrapped |
-| Rooms of leaves per device | the pointer key | any device with the cross-signing keys |
 
 A device does not write over saved rooms it cannot open. The snapshot key is
 wrapped for the succession key and nothing else, so the cross-signing

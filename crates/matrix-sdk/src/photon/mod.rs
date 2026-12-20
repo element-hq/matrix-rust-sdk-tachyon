@@ -267,7 +267,7 @@ impl PhotonState {
     pub(crate) fn new() -> Self {
         Self {
             require_cross_signed: AtomicBool::new(true),
-            arbiter_rooms: AtomicBool::new(true),
+            arbiter_rooms: AtomicBool::new(false),
             ask_patience_ms: AtomicU64::new(repair::ASK_PATIENCE_MS),
             ask_timeout_ms: AtomicU64::new(repair::ASK_TIMEOUT_MS),
             ..Default::default()
@@ -467,6 +467,18 @@ impl Peer {
     }
 }
 
+impl Peer {
+    /// What asks of this peer and its answers are filed under: a device,
+    /// or a user where devices share a leaf (we ask `*` and any device of
+    /// theirs answers, under its own name).
+    pub(crate) fn asked_as(&self) -> &DeviceId {
+        match self {
+            Self::Device(device) => device.device_id(),
+            Self::User { user, .. } => user.as_str().into(),
+        }
+    }
+}
+
 impl From<Device> for Peer {
     fn from(device: Device) -> Self {
         Self::Device(device)
@@ -513,8 +525,9 @@ impl Photon {
         self.state().require_cross_signed.load(Ordering::Relaxed)
     }
 
-    /// Whether rooms created from now on name an arbiter (default). Without
-    /// one, forks resolve by epoch id (MSC §5.5).
+    /// Whether rooms created from now on name an arbiter (not by default:
+    /// forks resolve by epoch id, MSC §5.5). A sequenced (vanilla MLS)
+    /// room names one regardless.
     pub fn set_arbiter_rooms(&self, arbiter: bool) {
         self.state().arbiter_rooms.store(arbiter, Ordering::Relaxed);
     }
@@ -1325,7 +1338,7 @@ impl Photon {
         if outcome == Ingested::Parked
             && let Some(device) = device
         {
-            self.state().parked_from.lock().await.insert(event_id, device.device_id().to_owned());
+            self.state().parked_from.lock().await.insert(event_id, device.asked_as().to_owned());
             self.request_parents(&room_id, &device).await?;
         }
         Ok(outcome)
@@ -2264,6 +2277,9 @@ mod tests {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod send_tests {
+    // Some of these are for a leaf per device, which hadron has not.
+    #![cfg_attr(feature = "experimental-hadron", allow(unused_imports, dead_code))]
+
     use std::time::Duration;
 
     use matrix_sdk_test::async_test;
@@ -2284,6 +2300,8 @@ mod send_tests {
         test_utils::logged_in_client_with_server,
     };
 
+    // A leaf per device and Olm: what photon and fermion do without hadron.
+    #[cfg(not(feature = "experimental-hadron"))]
     #[async_test]
     async fn test_device_lists_are_requeried_only_when_a_claimed_hash_differs() {
         let (client, server) = logged_in_client_with_server().await;
@@ -2313,6 +2331,7 @@ mod send_tests {
     }
 
     #[cfg(feature = "experimental-fermion")]
+    #[cfg(feature = "experimental-hadron")]
     #[async_test]
     async fn test_nothing_is_olm_where_leaves_are_shared() {
         let (client, server) = logged_in_client_with_server().await;
@@ -2324,7 +2343,6 @@ mod send_tests {
             .mount(&server)
             .await;
         let photon = client.photon();
-        photon.share_leaf();
         let bob = ruma::owned_user_id!("@bob:localhost");
         let stamped = photon
             .stamp(ruma::serde::Raw::new(&json!({"body": "hi"})).unwrap().cast_unchecked::<()>())
@@ -2339,6 +2357,8 @@ mod send_tests {
         assert!(photon.authenticate(&bob, None).await.unwrap_err().contains("Olm"));
     }
 
+    // A leaf per device and Olm: what photon and fermion do without hadron.
+    #[cfg(not(feature = "experimental-hadron"))]
     #[async_test]
     async fn test_payloads_carry_our_device_list_hash() {
         let (client, _server) = logged_in_client_with_server().await;
@@ -2352,6 +2372,8 @@ mod send_tests {
         assert_eq!(super::claim(&event), Some(ours));
     }
 
+    // A leaf per device and Olm: what photon and fermion do without hadron.
+    #[cfg(not(feature = "experimental-hadron"))]
     #[async_test]
     async fn test_redelivered_old_state_does_not_override_resolved_state() {
         let (client, server) = logged_in_client_with_server().await;
@@ -2392,6 +2414,8 @@ mod send_tests {
 
     /// Past [`MAX_SHOWN_TAIL`] an old event goes alone; within it the tail
     /// is re-sent so order holds.
+    // A leaf per device and Olm: what photon and fermion do without hadron.
+    #[cfg(not(feature = "experimental-hadron"))]
     #[async_test]
     async fn test_showing_an_old_event_re_sends_a_bounded_tail() {
         let (client, server) = logged_in_client_with_server().await;
@@ -2483,6 +2507,8 @@ mod send_tests {
         );
     }
 
+    // A leaf per device and Olm: what photon and fermion do without hadron.
+    #[cfg(not(feature = "experimental-hadron"))]
     #[async_test]
     async fn test_room_send_paths_go_through_photon() {
         let (client, server) = logged_in_client_with_server().await;

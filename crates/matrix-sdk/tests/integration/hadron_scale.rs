@@ -31,12 +31,10 @@
 //! memory: the MLS state, the DAG working sets, and the rest of the client.
 //! `HADRON_PLAIN_TO_DEVICE=1` turns shared to-device off.
 //!
-//! By default each user has one leaf shared by their devices (one device
-//! each here), as an application would run: an invite is sealed to the
-//! invitee's KeyPackage, the inviter adds the invitee's leaf, and joining
-//! takes no commit. Large payloads go to the media repository and are
-//! counted as `media`. `HADRON_PER_DEVICE=1` gives every device a leaf of
-//! its own instead: joins are then external commits, sent over Olm.
+//! Each user has one leaf shared by their devices (one device each
+//! here): an invite is sealed to the invitee's KeyPackage, the inviter
+//! adds the invitee's leaf, and joining takes no commit. Large payloads
+//! go to the media repository and are counted as `media`.
 //!
 //! Other switches:
 //! - `HADRON_MAX_MB` (default 6000) aborts the run once the process's peak
@@ -454,7 +452,6 @@ async fn test_hadron_scale() {
         })
         .mount(jig.server.server())
         .await;
-    let shared = std::env::var("HADRON_PER_DEVICE").is_err();
     let server = &jig.server;
     let alice =
         jig.client(&UserId::parse("@alice:example.org").unwrap(), &"4L1C3".into(), "alice").await;
@@ -467,11 +464,6 @@ async fn test_hadron_scale() {
     }
     for client in [&alice, &bob] {
         set_up(client).await;
-        if shared {
-            client.photon().set_shared_leaf_for_testing();
-            client.photon().make_succession_key().await.unwrap();
-        }
-        client.photon().top_up_key_packages().await.unwrap();
     }
     let ghost_ids: Vec<OwnedUserId> =
         (0..=ghosts).map(|i| UserId::parse(format!("@ghost{i}:example.org")).unwrap()).collect();
@@ -539,11 +531,6 @@ async fn test_hadron_scale() {
             let ghost = jig.client(ghost_id, &device_id, &name).await;
             jig.server.mock_sync().ok_and_run(&ghost, |_| {}).await;
             set_up(&ghost).await;
-            if shared {
-                ghost.photon().set_shared_leaf_for_testing();
-                ghost.photon().make_succession_key().await.unwrap();
-            }
-            ghost.photon().top_up_key_packages().await.unwrap();
             for client in [&alice, &bob] {
                 client.update_tracked_users_for_testing([&**ghost_id]).await;
                 sync(&jig.server, client).await;
@@ -574,7 +561,7 @@ async fn test_hadron_scale() {
         // ghost makes for its own leaf, which a device normally makes a few
         // commit delays after it comes online. `HADRON_NO_FILL=1` skips
         // that commit, as for a member that was invited while offline.
-        let fill = shared && std::env::var("HADRON_NO_FILL").is_err();
+        let fill = std::env::var("HADRON_NO_FILL").is_err();
         let (_, joining) = timed(async {
             ghost.get_room(&room_id).unwrap().join().await.unwrap();
             if fill {

@@ -513,7 +513,7 @@ impl Photon {
         if outcome == Ingested::Parked
             && let Some(device) = device
         {
-            self.state().parked_from.lock().await.insert(event_id, device.device_id().to_owned());
+            self.state().parked_from.lock().await.insert(event_id, device.asked_as().to_owned());
             self.request_parents(room_id, &device).await?;
         }
         Ok(outcome)

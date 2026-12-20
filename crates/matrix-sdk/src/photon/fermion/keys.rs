@@ -325,8 +325,15 @@ impl Photon {
             let found = one_time_keys
                 .get(device.user_id())
                 .and_then(|devices| devices.get(device.device_id()))
-                .and_then(|keys| keys.values().next());
-            let Some(raw) = found else {
+                .and_then(|keys| keys.values().next())
+                .cloned();
+            let found = match found {
+                None if device.device().is_none() && !as_nobody_only => {
+                    self.claim_from_a_device(device.user_id()).await?
+                }
+                found => found,
+            };
+            let Some(raw) = &found else {
                 warn!(user = %device.user_id(), device = %device.device_id(), "fermion: no key package to claim");
                 continue;
             };
@@ -338,6 +345,39 @@ impl Photon {
             }
         }
         Ok(claimed)
+    }
+
+    /// One leaf per user, on a homeserver that does not answer a claim
+    /// for device `*`: each of the user's devices published the leaf's
+    /// packages under its own name, so ask them one at a time (a claim of
+    /// all at once would spend a package of each). Only cross-signed
+    /// devices: the package is checked against the master key either way.
+    async fn claim_from_a_device(&self, user: &ruma::UserId) -> Result<Option<Raw<OneTimeKey>>> {
+        let devices = self.client.encryption().get_user_devices(user).await?;
+        debug!(%user, listed = devices.devices().count(), "hadron: claiming a key package from a device by name");
+        for device in devices.devices().filter(|d| d.is_cross_signed_by_owner()) {
+            let wanted = BTreeMap::from([(
+                user.to_owned(),
+                BTreeMap::from([(
+                    device.device_id().to_owned(),
+                    OneTimeKeyAlgorithm::from(KEY_PACKAGE_ALGORITHM),
+                )]),
+            )]);
+            let mut answer = self
+                .client
+                .send(claim_keys::v3::Request::new(wanted))
+                .await
+                .map_err(crate::Error::from)?
+                .one_time_keys;
+            let found = answer
+                .remove(user)
+                .and_then(|mut devices| devices.remove(device.device_id()))
+                .and_then(|keys| keys.into_values().next());
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
     }
 
     /// Check a claimed package is signed by `device` and that its leaf's
@@ -429,6 +469,9 @@ impl Photon {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
+    // Some of these are for a leaf per device, which hadron has not.
+    #![cfg_attr(feature = "experimental-hadron", allow(unused_imports, dead_code))]
+
     use std::sync::{Arc, Mutex};
 
     use matrix_sdk_test::async_test;
@@ -443,6 +486,8 @@ mod tests {
         client::mock_matrix_session, logged_in_client_with_server, no_retry_test_client_with_server,
     };
 
+    // A leaf per device and Olm: what photon and fermion do without hadron.
+    #[cfg(not(feature = "experimental-hadron"))]
     #[async_test]
     async fn test_packages_are_signed_by_the_device_and_claimed_only_when_valid() {
         // Bob publishes: the upload carries WANTED signed packages and a

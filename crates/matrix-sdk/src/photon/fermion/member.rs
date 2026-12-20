@@ -151,7 +151,7 @@ impl Photon {
                 let mut wanted = self.state().wanted.lock().await;
                 let wanted = wanted.entry(room_id.to_owned()).or_default();
                 for id in unknown {
-                    wanted.entry(id).or_insert_with(|| device.device_id().to_owned());
+                    wanted.entry(id).or_insert_with(|| device.asked_as().to_owned());
                 }
             }
             self.welcome_history(room_id, &device, std::mem::take(&mut history), history_cut)

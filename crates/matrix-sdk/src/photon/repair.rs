@@ -407,7 +407,7 @@ impl Photon {
         // outstanding; the last one ends it.
         let deferred = {
             let mut asking = self.state().asking.lock().await;
-            let key = (room_id.to_owned(), device.device_id().to_owned());
+            let key = (room_id.to_owned(), device.asked_as().to_owned());
             if continued {
                 if let Some(a) = asking.get_mut(&key) {
                     a.at = ruma::time::Instant::now();
@@ -417,7 +417,7 @@ impl Photon {
                 Some(asking.remove(&key).map(|a| a.deferred).unwrap_or_default())
             }
         };
-        let gaps_from = (!more && !continued).then(|| device.device_id());
+        let gaps_from = (!more && !continued).then(|| device.asked_as());
         {
             let mut wanted = self.state().wanted.lock().await;
             let mut lacking = self.state().lacking.lock().await;
@@ -430,7 +430,7 @@ impl Photon {
                 if gaps_from.is_some() {
                     let lacking = lacking.entry(room_id.to_owned()).or_default();
                     wanted.retain(|id, to| {
-                        let kept = to != device.device_id();
+                        let kept = to != device.asked_as();
                         if !kept {
                             lacking.insert(id.clone());
                         }
@@ -447,7 +447,7 @@ impl Photon {
         {
             let mut from = self.state().parked_from.lock().await;
             for pdu in &verified {
-                from.insert(pdu.event_id.clone(), device.device_id().to_owned());
+                from.insert(pdu.event_id.clone(), device.asked_as().to_owned());
             }
         }
         let got_any = !verified.is_empty();
@@ -463,7 +463,7 @@ impl Photon {
         // that brought nothing new (we were removed, or the peer won't serve
         // us) would only bring nothing again, so leave that to heads.
         let mut still = if got_any {
-            let mut still = self.missing_parents(room_id, Some(device.device_id())).await?;
+            let mut still = self.missing_parents(room_id, Some(device.asked_as())).await?;
             // What a capped answer left out is still owed by this peer. If
             // it were not asked for again, the answer that ends the exchange
             // would record it as a gap the peer cannot fill, and whatever
@@ -472,7 +472,7 @@ impl Photon {
                 still.extend(
                     wanted
                         .iter()
-                        .filter(|(_, to)| *to == device.device_id())
+                        .filter(|(_, to)| *to == device.asked_as())
                         .map(|(id, _)| id.clone()),
                 );
             }
@@ -554,7 +554,7 @@ impl Photon {
     /// Ask `device` for whatever the room's parked events are missing that
     /// we haven't asked for already.
     pub(crate) async fn request_parents(&self, room_id: &RoomId, device: &Peer) -> Result<()> {
-        let missing = self.missing_parents(room_id, Some(device.device_id())).await?;
+        let missing = self.missing_parents(room_id, Some(device.asked_as())).await?;
         self.request_missing(room_id, device, missing).await
     }
 
@@ -564,7 +564,7 @@ impl Photon {
         device: &Peer,
         mut want: Vec<OwnedEventId>,
     ) -> Result<()> {
-        let key = (room_id.to_owned(), device.device_id().to_owned());
+        let key = (room_id.to_owned(), device.asked_as().to_owned());
         {
             let mut asking = self.state().asking.lock().await;
             // One ask per room at a time, for `ASK_PATIENCE_MS`: a peer
@@ -611,7 +611,7 @@ impl Photon {
             let mut wanted = self.state().wanted.lock().await;
             let wanted = wanted.entry(room_id.to_owned()).or_default();
             for id in &want {
-                wanted.insert(id.clone(), device.device_id().to_owned());
+                wanted.insert(id.clone(), device.asked_as().to_owned());
             }
         }
 

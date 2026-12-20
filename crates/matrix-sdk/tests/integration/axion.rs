@@ -402,7 +402,6 @@ async fn test_an_invitee_follows_what_the_room_does_while_invited() {
     let (alice, bob) = shared_pair(&server, &queue).await;
     let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
     set_up(&carl).await;
-    carl.photon().set_shared_leaf_for_testing();
     carl.photon().make_succession_key().await.unwrap();
     carl.photon().top_up_key_packages().await.unwrap();
     let all = [&alice, &bob, &carl];
@@ -715,7 +714,6 @@ async fn test_a_room_reached_by_mailbox_only_refuses_what_would_name_a_user() {
     let (alice, bob) = shared_pair(&server, &queue).await;
     let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
     set_up(&carl).await;
-    carl.photon().set_shared_leaf_for_testing();
     // Carl's homeserver has no mailboxes: his KeyPackages name none.
     carl.photon().set_no_mailboxes_for_testing();
     carl.photon().make_succession_key().await.unwrap();
