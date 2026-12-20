@@ -657,6 +657,10 @@ impl Photon {
             sleep(delay).await;
             let Some(client) = client.get() else { return };
             let photon = client.photon();
+            // A room its transport carries has no group to reconcile.
+            if photon.carried(&room_id).await {
+                return;
+            }
             if elected {
                 photon.state().fermion.delayed.lock().await.remove(&room_id);
             }

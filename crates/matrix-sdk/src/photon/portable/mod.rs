@@ -21,7 +21,7 @@ pub mod route;
 
 use std::{
     any::Any,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt,
     sync::{
         Arc,
@@ -33,8 +33,8 @@ use async_trait::async_trait;
 use matrix_sdk_common::{SendOutsideWasm, SyncOutsideWasm};
 
 use ruma::{
-    DeviceId, OneTimeKeyAlgorithm, OwnedDeviceId, OwnedOneTimeKeyId, OwnedUserId, TransactionId,
-    UInt, UserId,
+    DeviceId, OneTimeKeyAlgorithm, OwnedDeviceId, OwnedEventId, OwnedOneTimeKeyId, OwnedRoomId,
+    OwnedUserId, RoomId, TransactionId, UInt, UserId,
     api::{
         IncomingResponseExt as _, OutgoingRequest,
         client::{
@@ -46,6 +46,8 @@ use ruma::{
         error::FromHttpResponseError,
     },
     events::AnyToDeviceEvent,
+    events::StaticEventContent as _,
+    events::room::member::MembershipState,
     exports::http,
     serde::Raw,
 };
@@ -53,7 +55,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{debug, instrument};
 
-use super::Photon;
+use super::{
+    Photon,
+    event::Pdu,
+    identity,
+    transport::{PhotonEventContent, PhotonInviteContent},
+};
 use crate::{Client, HttpError, HttpResult, Result};
 
 /// A transport error, surfaced as [`HttpError::Transport`].
@@ -63,6 +70,12 @@ pub struct TransportError(pub String);
 impl From<&str> for TransportError {
     fn from(s: &str) -> Self {
         Self(s.to_owned())
+    }
+}
+
+impl From<TransportError> for super::Error {
+    fn from(e: TransportError) -> Self {
+        Self::Sdk(crate::Error::Http(Box::new(HttpError::Transport(e.0))))
     }
 }
 
@@ -96,6 +109,40 @@ impl std::error::Error for TransportError {}
 /// have answered with.
 pub type Answer = Result<Value, TransportError>;
 
+/// The state event (with an empty state key) that says where a room its
+/// transport carries is to be found: the content is the transport's own.
+/// Any member may set it (the room's power levels say so from the start),
+/// and where two do at once the room's state settles on one, so everyone
+/// ends up in the same place.
+pub const PLACE: &str = "org.matrix.experimental.photon.place";
+
+/// A room's [`PLACE`] event.
+#[derive(Clone, Debug)]
+pub struct Place {
+    /// Its id: which place this is.
+    pub event_id: OwnedEventId,
+    /// Who set it.
+    pub sender: OwnedUserId,
+    /// What the transport put there.
+    pub content: Value,
+}
+
+/// Who a room its transport carries is for, and where it is.
+#[derive(Clone, Debug, Default)]
+pub struct Carriage {
+    /// The users joined or invited.
+    pub users: Vec<OwnedUserId>,
+    /// Those of them who are joined.
+    pub joined: Vec<OwnedUserId>,
+    /// Where the room is, if it has been put anywhere.
+    pub place: Option<Place>,
+    /// Who has left or been removed, and by whom, by an event that
+    /// `place` was not set after: they may still be able to read there.
+    pub left: Vec<(OwnedUserId, OwnedUserId)>,
+    /// The room's newest events here.
+    pub heads: Vec<OwnedEventId>,
+}
+
 /// A transport standing in for the homeserver: it answers the requests
 /// hadron would have sent one, and hands what arrives to
 /// [`Photon::portable_receive`]. Give one to [`Photon::connect_portable`].
@@ -125,6 +172,50 @@ pub trait Transport: Any + fmt::Debug + SendOutsideWasm + SyncOutsideWasm {
     ) -> Result<Option<Value>, TransportError>;
     /// Stop for good: sends after this fail.
     fn disconnect(&self);
+
+    /// Whether this transport carries rooms itself: a room made over it
+    /// has no MLS group, and its events go to [`Self::room_post`] as they
+    /// are (signed, not encrypted). Who can read such a room, and who can
+    /// write to it, is then the transport's to keep
+    /// (`docs/hadron/TRANSPORTS.md` §2.4).
+    fn carries_rooms(&self) -> bool {
+        false
+    }
+    /// A room of ours was created: make somewhere to carry it.
+    async fn room_create(&self, _room_id: &RoomId) -> Result<(), TransportError> {
+        Err(TransportError("this transport carries no rooms".into()))
+    }
+    /// Hand `user` the invite `bundle` (a [`PhotonInviteContent`]), to give
+    /// their [`Photon::portable_room_invite`].
+    async fn room_invite(
+        &self,
+        _room_id: &RoomId,
+        _user: &UserId,
+        _bundle: Value,
+    ) -> Result<(), TransportError> {
+        Err(TransportError("this transport carries no rooms".into()))
+    }
+    /// We are about to invite `user` to the room: the last moment to
+    /// change where it is carried (see [`PLACE`]) so that the invite's
+    /// bundle says where that is.
+    async fn room_opening(&self, _room_id: &RoomId, _user: &UserId) -> Result<(), TransportError> {
+        Ok(())
+    }
+    /// We accept an invite to the room: get to where it is carried. What
+    /// is posted to the room before we are there waits.
+    async fn room_join(&self, _room_id: &RoomId) -> Result<(), TransportError> {
+        Err(TransportError("this transport carries no rooms".into()))
+    }
+    /// Give `content` (of type `event_type`) to everyone the room is
+    /// carried to, for their [`Photon::portable_room_receive`].
+    async fn room_post(
+        &self,
+        _room_id: &RoomId,
+        _event_type: &str,
+        _content: Value,
+    ) -> Result<(), TransportError> {
+        Err(TransportError("this transport carries no rooms".into()))
+    }
 }
 
 /// Answer `request` from the transport if it is one of the endpoints a
@@ -248,6 +339,289 @@ impl Photon {
         self.client
             .portable_receive(events, changed, one_time_key_counts, unused_fallback_keys)
             .await
+    }
+
+    /// The transport, if it carries rooms itself.
+    pub(crate) fn carrier(&self) -> Option<Arc<dyn Transport>> {
+        self.portable().filter(|transport| transport.carries_rooms())
+    }
+
+    /// What [`Transport::room_post`] was given by a member of a room the
+    /// transport carries. Only for such a room: anywhere else an event in
+    /// the clear is nobody's to hand us.
+    pub async fn portable_room_receive(
+        &self,
+        room_id: &RoomId,
+        event_type: &str,
+        content: Value,
+    ) -> super::Result<()> {
+        if event_type != PhotonEventContent::TYPE || !self.carried(room_id).await {
+            debug!(%room_id, event_type, "portable: not an event of a room carried to us");
+            return Ok(());
+        }
+        let content: PhotonEventContent = serde_json::from_value(content)?;
+        let pdu = Pdu::from_wire(content.event)?;
+        // Its sender is whoever signed it, which the DAG checks: the
+        // transport's word for who posted it is not asked.
+        if pdu.room_id() != room_id || !identity::is_member_key(&pdu.wire.sender) {
+            debug!(%room_id, "portable: an event that is not this room's, or is unsigned");
+            return Ok(());
+        }
+        let sender = pdu.wire.sender.clone();
+        let outcome = self.ingest(&sender, pdu).await?;
+        debug!(%room_id, ?outcome, "portable: an event of a carried room");
+        Ok(())
+    }
+
+    /// Whether `user` is invited to, or in, a room the transport carries:
+    /// whether the transport should let a device of theirs in to where
+    /// the room is.
+    pub async fn portable_room_admits(&self, room_id: &RoomId, user: &UserId) -> bool {
+        use ruma::events::room::member::MembershipState::{Invite, Join};
+        self.carried(room_id).await
+            && self
+                .with_dag(room_id, |dag| Ok(super::members(dag, &[Join, Invite])?))
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|users| users.iter().any(|u| u == user))
+    }
+
+    /// What [`Transport::room_invite`] was given, from `sender` (their
+    /// Matrix ID, as the transport knows them).
+    pub async fn portable_room_invite(&self, sender: &UserId, bundle: Value) -> super::Result<()> {
+        let bundle: PhotonInviteContent = serde_json::from_value(bundle)?;
+        let sender = self.member_id_for(sender).await?;
+        let outcome = self.ingest_invite(&sender, bundle).await?;
+        debug!(?outcome, "portable: an invite to a carried room");
+        Ok(())
+    }
+
+    /// A room the transport carries, for another device of ours to take
+    /// up with [`Self::portable_room_adopt`]: its state.
+    pub async fn portable_room_bundle(&self, room_id: &RoomId) -> Option<Value> {
+        if !self.carried(room_id).await {
+            return None;
+        }
+        let events = self.state_wires(room_id).await.ok()?;
+        let bundle = PhotonInviteContent { room_id: room_id.to_owned(), events, group: None };
+        serde_json::to_value(&bundle).ok()
+    }
+
+    /// Take up a room that a device of ours handed us
+    /// ([`Self::portable_room_bundle`]): one the transport carries that
+    /// our user is joined to and this device does not hold. Returns the
+    /// room if we hold it now. Fails while we do not know who we are (our
+    /// own identity has yet to arrive): try again then.
+    pub async fn portable_room_adopt(&self, bundle: Value) -> super::Result<Option<OwnedRoomId>> {
+        let bundle: PhotonInviteContent = serde_json::from_value(bundle)?;
+        let room_id = bundle.room_id;
+        let me = self.member_id().await?;
+        if !identity::is_member_key(&me) {
+            return Err(super::Error::NotAuthorized("we have no identity yet".into()));
+        }
+        // A room we hold (we were invited, and another device of ours
+        // joined): what it has of the room's state that we lack.
+        if self.with_dag(&room_id, |_| Ok(())).await?.is_some() {
+            if !self.carried(&room_id).await {
+                return Ok(None);
+            }
+            for wire in bundle.events {
+                let Ok(pdu) = Pdu::from_wire(wire) else { continue };
+                let sender = pdu.wire.sender.clone();
+                if pdu.room_id() == room_id
+                    && identity::is_member_key(&sender)
+                    && let Err(error) = self.ingest(&sender, pdu).await
+                {
+                    debug!(%room_id, ?error, "portable: an event of a room handed to us, not taken");
+                }
+            }
+            // An invite that another device of ours accepted: the room
+            // is ours to show whole, as when we accept one here.
+            let invited = self.client.get_room(&room_id).map(|room| room.state())
+                == Some(crate::RoomState::Invited);
+            let joined = self
+                .with_dag(&room_id, |dag| Ok(super::members(dag, &[MembershipState::Join])?))
+                .await?
+                .is_some_and(|users| self.client.user_id().is_some_and(|me| users.iter().any(|u| u == me)));
+            if invited && joined {
+                let all: Vec<Pdu> = self
+                    .with_dag(&room_id, |dag| Ok(dag.linearize()?.into_iter().cloned().collect()))
+                    .await?
+                    .unwrap_or_default();
+                self.inject(&room_id, &all.iter().collect::<Vec<_>>()).await?;
+            }
+            return Ok(Some(room_id));
+        }
+        let (mut dag, _) = super::dag::RoomDag::from_wires(bundle.events)?;
+        let state = dag.current_state()?;
+        let member = state.get(&("m.room.member".to_owned(), me.to_string())).cloned();
+        let create = dag.create_id().to_owned();
+        let carried = dag.get(&create)?.is_some_and(|pdu| {
+            serde_json::from_str::<Value>(pdu.content.get())
+                .is_ok_and(|content| content[super::CARRIED] == true)
+        });
+        let joined = match member {
+            Some(id) => dag.get(&id)?.and_then(|pdu| super::membership_of(&pdu.wire.content)),
+            None => None,
+        } == Some(MembershipState::Join);
+        if dag.room_id() != room_id || !carried || !joined {
+            debug!(%room_id, "portable: a room that is not ours to take up");
+            return Ok(None);
+        }
+        let all: Vec<Pdu> = dag.linearize()?.into_iter().cloned().collect();
+        self.insert_dag(dag).await?;
+        self.inject(&room_id, &all.iter().collect::<Vec<_>>()).await?;
+        debug!(%room_id, "portable: took up a room from a device of ours");
+        Ok(Some(room_id))
+    }
+
+    /// Who a room the transport carries is for, and where its [`PLACE`]
+    /// event says it is. `None` for a room that is not carried.
+    pub async fn portable_room_carriage(&self, room_id: &RoomId) -> Option<Carriage> {
+        use MembershipState::{Ban, Invite, Join, Leave};
+        if !self.carried(room_id).await {
+            return None;
+        }
+        self.with_dag(room_id, |dag| {
+            let state = dag.current_state()?;
+            let users = super::members(dag, &[Join, Invite])?;
+            let joined = super::members(dag, &[Join])?;
+            let mut place = None;
+            let mut before = HashSet::new();
+            if let Some(id) = state.get(&(PLACE.to_owned(), String::new()))
+                && let Some(pdu) = dag.get(id)?
+            {
+                let sender = pdu.wire.sender.clone();
+                let content = serde_json::from_str(pdu.wire.content.get())?;
+                before = dag.state_ancestors(std::slice::from_ref(id))?;
+                if let Some(sender) = identity::locators_of(dag, &sender)?.into_iter().next() {
+                    place = Some(Place { event_id: id.clone(), sender, content });
+                }
+            }
+            // Whoever is out now by an event the place does not build on
+            // may have been where the room is.
+            let mut left = Vec::new();
+            let members: Vec<_> = state
+                .iter()
+                .filter(|((kind, _), id)| kind == "m.room.member" && !before.contains(*id))
+                .map(|(_, id)| id.clone())
+                .collect();
+            for id in members {
+                let Some(pdu) = dag.get(&id)? else { continue };
+                if !matches!(super::membership_of(&pdu.wire.content), Some(Leave | Ban)) {
+                    continue;
+                }
+                let (by, who) = (pdu.wire.sender.clone(), pdu.wire.content.get().to_owned());
+                let who = match pdu.wire.state_key.as_deref().map(UserId::parse) {
+                    Some(Ok(member)) if !identity::is_member_key(&member) => Some(member),
+                    _ => identity::locators_in(&who).into_iter().next(),
+                };
+                let by = identity::locators_of(dag, &by)?.into_iter().next();
+                if let (Some(who), Some(by)) = (who, by) {
+                    left.push((who, by));
+                }
+            }
+            Ok(Carriage { users, joined, place, left, heads: dag.event_extremities() })
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// The events of a room the transport carries that someone whose
+    /// newest events are `heads` lacks, oldest first, each as
+    /// [`Transport::room_post`] takes it (a type and a content).
+    pub async fn portable_room_missing(
+        &self,
+        room_id: &RoomId,
+        heads: &[OwnedEventId],
+    ) -> Vec<(String, Value)> {
+        if !self.carried(room_id).await {
+            return Vec::new();
+        }
+        self.with_dag(room_id, |dag| {
+            let mut has = HashSet::new();
+            let mut stack = heads.to_vec();
+            while let Some(id) = stack.pop() {
+                if !has.insert(id.clone()) {
+                    continue;
+                }
+                // (A head we do not hold ourselves has nothing under it
+                // that we could say they have.)
+                if let Ok(Some(pdu)) = dag.get(&id) {
+                    stack.extend(pdu.wire.prev_events.iter().cloned());
+                    stack.extend(pdu.wire.prev_state_events.iter().cloned());
+                }
+            }
+            let mut missing = Vec::new();
+            for pdu in dag.linearize()? {
+                if !has.contains(&pdu.event_id) {
+                    let content = PhotonEventContent { event: pdu.wire.clone() };
+                    missing.push((
+                        PhotonEventContent::TYPE.to_owned(),
+                        serde_json::to_value(content)?,
+                    ));
+                }
+            }
+            Ok(missing)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    }
+
+    /// Our member's signature over `message`, for a member of the room
+    /// to check with [`Self::portable_room_signer`]: any device of ours
+    /// makes it, and nobody else.
+    pub async fn portable_room_sign(
+        &self,
+        room_id: &RoomId,
+        message: &str,
+    ) -> super::Result<String> {
+        let me = self.my_member_in(room_id).await?;
+        let signer = self.signer(Some(room_id), &me).await?.ok_or_else(|| {
+            super::Error::NotAuthorized("we have no key to sign as a member with".into())
+        })?;
+        Ok(signer.sign(message))
+    }
+
+    /// The user joined to the room whose member key made `signature`
+    /// over `message` ([`Self::portable_room_sign`]), if one did.
+    pub async fn portable_room_signer(
+        &self,
+        room_id: &RoomId,
+        message: &str,
+        signature: &str,
+    ) -> Option<OwnedUserId> {
+        self.with_dag(room_id, |dag| {
+            let state = dag.current_state()?;
+            let ids: Vec<_> = state
+                .iter()
+                .filter(|((kind, _), _)| kind == "m.room.member")
+                .map(|(_, id)| id.clone())
+                .collect();
+            for pdu in dag.get_all(ids.iter())? {
+                let content = pdu.wire.content.get();
+                let Some(Ok(member)) = pdu.wire.state_key.as_deref().map(UserId::parse) else {
+                    continue;
+                };
+                // Their own join, which delegates the key they sign with.
+                if pdu.wire.sender == member
+                    && super::membership_of(&pdu.wire.content) == Some(MembershipState::Join)
+                    && identity::delegated_key(&member, content)
+                        .is_some_and(|key| identity::verifies(&key, message, signature))
+                {
+                    return Ok(identity::locators_in(content).into_iter().next());
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .ok()
+        .flatten()
+        .flatten()
     }
 
     /// Whether a portable transport stands in for this client's homeserver.
@@ -403,10 +777,7 @@ impl KeyPool {
     /// The key a claimer gets: the fallback for the algorithm, which can be
     /// used by any number of claimers, or failing that a one-time key (which
     /// nobody can consume, so two claimers may share it).
-    pub fn claim(
-        &self,
-        algorithm: &OneTimeKeyAlgorithm,
-    ) -> Option<(&OwnedOneTimeKeyId, &Value)> {
+    pub fn claim(&self, algorithm: &OneTimeKeyAlgorithm) -> Option<(&OwnedOneTimeKeyId, &Value)> {
         self.fallback_keys
             .iter()
             .chain(self.one_time_keys.iter())

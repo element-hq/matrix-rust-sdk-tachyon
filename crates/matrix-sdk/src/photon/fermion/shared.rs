@@ -1458,6 +1458,11 @@ impl Photon {
         if !self.shared_leaf() {
             return Ok(false);
         }
+        // A transport that carries rooms has no leaf for devices to share.
+        #[cfg(feature = "experimental-portable")]
+        if self.carrier().is_some() {
+            return Ok(false);
+        }
         let found = self.device_group().await;
         let recovering = self.state().fermion.succession.lock().unwrap().is_some();
         let make = match &found {

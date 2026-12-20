@@ -102,6 +102,10 @@ path derived from the leaf key.
 
 ## 3. The group (fermion and boson)
 
+(One kind of room has no group at all: a room its transport carries,
+whose members are whoever the transport let in. `TRANSPORTS.md` §2.4.
+Everything from here to section 7 is about the others.)
+
 - **One MLS group per room.** Every event and ephemeral payload is an MLS
   application message of it, sent to-device. An envelope names only its
   DMLS epoch id (an exporter secret, new with every commit); the MLS

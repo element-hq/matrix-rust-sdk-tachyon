@@ -13,6 +13,10 @@
 //!
 //! See `docs/photon/DESIGN.md` for the design.
 
+/// The create content's flag for a room its transport carries: see
+/// [`Photon::carried`].
+pub const CARRIED: &str = "org.matrix.experimental.photon.carried";
+
 /// Axion: an unlinkability layer over hadron's shared leaf, removing the
 /// metadata hadron still shows a homeserver (`docs/axion/DESIGN.md`).
 #[cfg(feature = "experimental-axion")]
@@ -338,7 +342,7 @@ pub enum Error {
     Mls(String),
 }
 
-type Result<T, E = Error> = std::result::Result<T, E>;
+pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl From<Error> for crate::Error {
     fn from(error: Error) -> Self {
@@ -828,6 +832,24 @@ impl Photon {
         self.state().eligible.lock().await.remove(user);
     }
 
+    /// Whether the room is one its transport carries itself
+    /// ([`portable::Transport::carries_rooms`]): it has no MLS group. The
+    /// flag is in the create event, so every member sees the same value
+    /// and it can never change.
+    pub(crate) async fn carried(&self, room_id: &RoomId) -> bool {
+        self.with_dag(room_id, |dag| {
+            let create = dag.create_id().to_owned();
+            Ok(dag.get(&create)?.is_some_and(|pdu| {
+                serde_json::from_str::<serde_json::Value>(pdu.content.get())
+                    .is_ok_and(|content| content[CARRIED] == true)
+            }))
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
+
     /// Whether the room is only to be reached by mailbox. The flag is in
     /// the create event, so every member sees the same value and it can
     /// never change.
@@ -1074,6 +1096,15 @@ impl Photon {
         plaintext: Raw<ruma::events::AnyMessageLikeEventContent>,
         wake: bool,
     ) -> Result<()> {
+        // A room its transport carries: as it is, to wherever that is.
+        #[cfg(feature = "experimental-portable")]
+        if self.carried(room_id).await {
+            let carrier = self.carrier().ok_or_else(|| {
+                Error::NotAuthorized("the room's transport is not connected".into())
+            })?;
+            let content = serde_json::to_value(&plaintext)?;
+            return Ok(carrier.room_post(room_id, event_type, content).await?);
+        }
         let plaintext = self.stamp(plaintext).await?;
         #[cfg(feature = "experimental-fermion")]
         return self.fan_out_mls(users, room_id, event_type, plaintext, wake).await;

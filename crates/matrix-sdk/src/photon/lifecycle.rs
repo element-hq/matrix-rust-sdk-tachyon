@@ -94,13 +94,21 @@ impl Photon {
             .server_name()
             .to_owned();
         let me = self.member_id().await?;
+        // A room the transport carries has no group, and so no leaf: like
+        // our device group, its events are vouched for by the
+        // self-signing key.
+        #[cfg(feature = "experimental-portable")]
+        let carrier = self.carrier().filter(|_| !devices);
+        #[cfg(not(feature = "experimental-portable"))]
+        let carrier: Option<()> = None;
+        let carried = carrier.is_some();
         #[cfg(feature = "experimental-fermion")]
-        if !devices {
+        if !devices && !carried {
             self.require_pin().await?;
         }
         // Our device group has a leaf per device, so no shared leaf key
         // signs its events: the self-signing key vouches for the signer.
-        let signer = match devices {
+        let signer = match devices || carried {
             true => self.self_signing_signer(&me).await?,
             false => self.signer(None, &me).await?,
         };
@@ -108,7 +116,7 @@ impl Photon {
         #[allow(unused_mut)]
         let mut my_member = self.my_member_content(MembershipState::Join).await?;
         #[cfg(feature = "experimental-fermion")]
-        if !devices {
+        if !devices && !carried {
             self.with_inbox(None, &mut my_member).await?;
         }
         #[cfg(feature = "experimental-fermion")]
@@ -135,6 +143,9 @@ impl Photon {
         if axion_only {
             create[super::axion::ONLY] = true.into();
         }
+        if carried {
+            create[super::CARRIED] = true.into();
+        }
         let mut create = serde_json::value::to_raw_value(&create)?;
         if let Some(signer) = signer {
             create = signer.delegate(&create)?;
@@ -153,13 +164,17 @@ impl Photon {
         }
         .sealed(signer)?;
         let mut dag = RoomDag::new(create)?;
+        #[allow(unused_mut)]
+        let mut levels = RoomPowerLevelsEventContent::new(&RULES.authorization);
+        // Where a carried room is, is any member's to say: whoever is
+        // left when someone goes moves it.
+        #[cfg(feature = "experimental-portable")]
+        if carried {
+            levels.events.insert(super::portable::PLACE.into(), ruma::int!(0));
+        }
         let genesis: Vec<(&str, &str, Box<serde_json::value::RawValue>)> = vec![
             ("m.room.member", me.as_str(), raw(&my_member)?),
-            (
-                "m.room.power_levels",
-                "",
-                raw(&RoomPowerLevelsEventContent::new(&RULES.authorization))?,
-            ),
+            ("m.room.power_levels", "", raw(&levels)?),
             ("m.room.join_rules", "", raw(&RoomJoinRulesEventContent::new(JoinRule::Invite))?),
         ];
         for (event_type, state_key, content) in genesis {
@@ -171,7 +186,7 @@ impl Photon {
         }
         #[cfg(feature = "experimental-fermion")]
         // A sequenced (vanilla MLS) room cannot do without one.
-        if vanilla_mls || self.arbiter_rooms() {
+        if !carried && (vanilla_mls || self.arbiter_rooms()) {
             let content = super::fermion::arbiter::arbiter_content(&server, vanilla_mls)?;
             let event_type = super::fermion::arbiter::ARBITER_TYPE;
             author_into(&mut dag, me.clone(), event_type, Some(""), content, signer)?;
@@ -179,12 +194,18 @@ impl Photon {
         let room_id = dag.room_id().to_owned();
         let all: Vec<Pdu> = dag.linearize()?.into_iter().cloned().collect();
         #[cfg(feature = "experimental-fermion")]
-        self.create_group(&room_id, vanilla_mls, devices).await?;
+        if !carried {
+            self.create_group(&room_id, vanilla_mls, devices).await?;
+        }
+        #[cfg(feature = "experimental-portable")]
+        if let Some(carrier) = &carrier {
+            carrier.room_create(&room_id).await?;
+        }
         self.insert_dag(dag).await?;
         self.inject(&room_id, &all.iter().collect::<Vec<_>>()).await?;
         info!(%room_id, "photon: created room");
         #[cfg(feature = "experimental-fermion")]
-        if !devices {
+        if !devices && !carried {
             self.save_snapshots_later();
         }
         Ok(room_id)
@@ -211,8 +232,16 @@ impl Photon {
             if is_member_key(&member) { vec![Locator::matrix(user_id)] } else { Vec::new() };
         #[allow(unused_mut)]
         let mut content = member_content(MembershipState::Invite, None, &reached);
+        let carried = self.carried(room_id).await;
+        // Before the invite is written: the transport may have to put
+        // the room somewhere the invited user can get to.
+        #[cfg(feature = "experimental-portable")]
+        if carried && let Some(carrier) = self.carrier() {
+            carrier.room_opening(room_id, user_id).await?;
+        }
         #[cfg(feature = "experimental-fermion")]
-        if self.shared_in(room_id).await
+        if !carried
+            && self.shared_in(room_id).await
             && let Some(leaf) = self.known_leaf(&member, user_id).await?
         {
             content[identity::INVITED_LEAF] = leaf.into();
@@ -220,7 +249,7 @@ impl Photon {
         // One leaf per user: a KeyPackage of theirs, which the bundle and
         // their Welcome are sealed to. Without one there is no invite.
         #[cfg(feature = "experimental-fermion")]
-        let package = match self.shared_in(room_id).await {
+        let package = match !carried && self.shared_in(room_id).await {
             true => {
                 let only = self.axion_only(room_id).await;
                 let (package, mailbox) = self.invited_package(&member, user_id, only).await?;
@@ -249,6 +278,22 @@ impl Photon {
         #[cfg(not(feature = "experimental-fermion"))]
         let group = None;
         let bundle = PhotonInviteContent { room_id: room_id.to_owned(), events, group };
+        // A room the transport carries: the bundle is the transport's to
+        // hand over, and the invite goes to the room as any event does.
+        #[cfg(feature = "experimental-portable")]
+        if carried {
+            let carrier = self.carrier().ok_or_else(|| {
+                super::Error::NotAuthorized("the room's transport is not connected".into())
+            })?;
+            carrier.room_invite(room_id, user_id, serde_json::to_value(&bundle)?).await?;
+            // The invitee has the invite in the bundle: it goes to the
+            // room only if someone else is there to read it.
+            let me = self.client.user_id();
+            if recipients.iter().all(|user| user == user_id || Some(&**user) == me) {
+                return Ok(());
+            }
+            return self.fan_out(&recipients, &invite).await;
+        }
         #[cfg(not(feature = "experimental-fermion"))]
         self.send_to_users(&[user_id.to_owned()], PhotonInviteContent::TYPE, &bundle).await?;
         self.fan_out(&recipients, &invite).await?;
@@ -287,6 +332,25 @@ impl Photon {
 
     async fn join_inner(&self, room_id: &RoomId) -> Result<()> {
         let me = self.my_member_in(room_id).await?;
+        // A room the transport carries: there is no group to be in, only
+        // somewhere to get to.
+        #[cfg(feature = "experimental-portable")]
+        if self.carried(room_id).await {
+            let carrier = self.carrier().ok_or_else(|| {
+                super::Error::NotAuthorized("the room's transport is not connected".into())
+            })?;
+            carrier.room_join(room_id).await?;
+            let content = self.my_member_content(MembershipState::Join).await?;
+            let _one_epoch = self.state().sending.lock().await;
+            let (join, recipients) =
+                self.author_as(room_id, &me, "m.room.member", Some(me.as_str()), &content).await?;
+            let all: Vec<Pdu> = self
+                .with_dag(room_id, |dag| Ok(dag.linearize()?.into_iter().cloned().collect()))
+                .await?
+                .expect("room exists");
+            self.inject(room_id, &all.iter().collect::<Vec<_>>()).await?;
+            return self.fan_out(&recipients, &join).await;
+        }
         // Wait for any Welcome being processed: whether it put us in the
         // group decides how we join.
         #[cfg(feature = "experimental-fermion")]

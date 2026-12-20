@@ -210,6 +210,29 @@ in. A user's device group still holds a leaf per device: a device gets
 into it only on another's say-so (S7, S10) and it hands out nothing but
 by the checks of §3.6.
 
+### 3.9 Rooms a transport carries
+
+A room made over a transport that carries rooms (Pigeonhole with
+`Config::rooms`, `TRANSPORTS.md` §2.4) has no MLS group. Sections 3.3 to
+3.8 are about a group it does not have. What stands in for it:
+
+- **Confidentiality is the transport's group.** Whoever is in the
+  katzenqt1 group reads the room; events are not encrypted again. A
+  device's stolen state reads the room until the group is replaced:
+  there is no post-compromise security.
+- **A removed member keeps reading.** **open**: removal (a new group the
+  rest move to) is not built. Their events are refused by the auth rules
+  as in any room.
+- **Authorship is unchanged**: events are signed under a key the
+  self-signing key delegates, so a member cannot write as another. A
+  dumped device that holds the self-signing seed can, as in 3.6.
+- **Getting in**: a device is let into the group by the inviter's
+  device, if it sees the device's user invited or joined in room state.
+  A member acting in bad faith can let anyone in (as a member of an MLS
+  group can hand out what it reads); a stranger cannot ask, since a
+  voucher is taken only from a contact, in the group of the two of us,
+  and a contact sees no invite or voucher but their own.
+
 ## 4. What is not hidden
 
 - **The membership graph**: every envelope names its sender and its

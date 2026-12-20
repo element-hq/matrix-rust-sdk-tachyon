@@ -189,8 +189,135 @@ What the mixnet's latency (minutes a post) changes:
   the transport's to say.
 - **shortcut**: one group carries every room of its members, so they see
   the sizes and recipients of each other's traffic. A group per room is
-  the design that makes a room's membership govern who can observe it.
+  the design that makes a room's membership govern who can observe it:
+  see "Rooms the transport carries" below.
 - **shortcut**: posts are plain JSON; a box holds 1549 bytes.
+
+#### Rooms the transport carries (no MLS)
+
+`Config::rooms` (2026-12-20). The mixnet already hides who talks to
+whom and katzenqt1 already encrypts a group to its members, so MLS on
+top bought post-compromise security at the price of most of the boxes.
+With `rooms` set there is none:
+
+- **A room of two is carried in the contact group the two share**
+  (below): its events are posts there, named by room (`Post::Room`),
+  taken only for a room that group carries. It has no group of its own,
+  so nothing is spent getting into one. **built**
+- **A larger room is a katzenqt1 group of its own.** Its create event
+  says the room is carried (`org.matrix.experimental.photon.carried`),
+  so the room's kind is the same for every member and never changes.
+  The SDK makes no MLS group, leaf, Welcome, commit, arbiter or device
+  group for it (`Transport::carries_rooms`). **built**
+- **Where a room is, is room state**: the event
+  `org.matrix.experimental.photon.place` (state key empty), whose id
+  names the group and whose content gives a key (X25519, of the group's
+  maker). A room with none rides a contact's group. Any member may set
+  it (power level 0 in a carried room's first power levels), and where
+  two do at once state resolution settles on one, so every member ends
+  up in the same group. **built**
+- **A room moves** when it must hold someone the group it is in does
+  not, or must stop holding someone it does (katzenqt1 cannot take a
+  reader out of a group): a third user invited to a room of two
+  (`Transport::room_opening`, before the invite is written, so the
+  bundle says where the room is), a user who left, a user who was
+  removed. The mover makes a group, sets the place, and from then on
+  posts there; the place event itself goes to the old group, which
+  everyone keeps reading until the room moves again. Whoever removed
+  someone moves the room, if still in it; else the first joined user by
+  id (`moves`). **built**. **shortcut**: each device of that user moves
+  it and one group is abandoned; a mover that is offline leaves the
+  room where the departed can read; what is posted before a member has
+  heard of the move goes to the old group.
+- **Following a move** (`Post::Enter`): a member's device mints a
+  voucher for the new group, signs it as the member
+  (`Photon::portable_room_sign`: the key the self-signing key
+  delegates, so any device of the user and nobody else), seals both to
+  the place's key and posts that to the old group. The mover opens it,
+  checks the signature is a joined member's
+  (`Photon::portable_room_signer`) and lets the device in. Sealed
+  because the departed user reads the old group and could answer a bare
+  voucher with a group of their own; signed because anyone in the old
+  group could otherwise ask to follow. **built**
+- **Catching up**: nothing posted to a group before a device is let in
+  is read by it. Every voucher carries the room's newest events as its
+  device holds them, and whoever answers posts what the room has had
+  since (`Photon::portable_room_missing`), once the newcomer is
+  introduced: to the new group for a member following a move, back the
+  way the voucher came otherwise. **built**
+- **Leaving, or being removed**: a device whose user is no longer in
+  the room's state drops the room's groups, after its own leave is
+  written. **built**
+- **A second device** gets into the group of its user's own devices by
+  a voucher and has the identity by the recovery key. A device already
+  there posts it the contacts (`Post::Contacts`) and each room's state
+  (`Post::Invite` to ourselves, `Photon::portable_room_bundle` and
+  `portable_room_adopt`); the newcomer asks into each contact's group
+  (`Post::Join`) and each room's (`Post::Voucher`), all in the own
+  group, and is posted what it lacks there. A room one device joins is
+  handed to the others the same way. **built**. **shortcut**: every
+  device already there answers; a room nobody was ever invited to is
+  not handed over; history before the hand-over is not sent.
+- **Events are posted as they are**: signed, deflated, not encrypted by
+  us (`Transport::room_post`, `Photon::portable_room_receive`). Who
+  wrote an event is who signed it, under a key the user's self-signing
+  key delegates (as in a device group, `DESIGN.md` §6.2); the stream it
+  arrived on is not asked. The DAG, auth rules and state resolution are
+  untouched. **built**
+- **A contact is a group of two users**, made by a voucher one hands
+  the other out of band (`contact_voucher`, `contact_add`). Each posts
+  their keys there (cross-signing identity and device keys; no
+  KeyPackages), and it is where they hand each other invites and
+  vouchers: a contact sees nothing of what passes between us and anyone
+  else. The group hears one user, the first other than us to post keys
+  there, and our own devices; whoever else either side lets in is
+  dropped (`heard`). A further device of the contact's is posted our
+  keys again. `Config::group` is left holding our own devices, and
+  nothing is posted to it while there is one. **shortcut**: nothing
+  ends a contact.
+- **An invite** is the invite bundle, posted to the invitee's contact
+  group (`Post::Invite`); the invite event also goes to the room.
+  **Accepting** mints a voucher for the room's group and posts it to the
+  contact group the invite came by (`Post::Voucher`), so only the
+  inviter can answer; they do if
+  the room's state shows the voucher's user (by the stream it came on,
+  which speaks for one device) invited or joined
+  (`Photon::portable_room_admits`). The join event is posted once the
+  device is in. One voucher is answered at a time (a group takes in one
+  newcomer at a time), from a queue.
+- **An event of a room is taken from any stream of any group**: it is
+  its signer's, and the room's auth rules decide. Only keys, letters,
+  account data, invites and vouchers are bound to the stream they come
+  on (`speaks_for`, a binding per group).
+- **Boxes**, two users from nothing to a message each way, in memory:
+  12 written in all, against 36 with MLS. Ours are 7: keys 2, the
+  invite 2 (its bundle is 100 bytes over a box; the invite event is not
+  posted again to a room nobody else is in), the join 1, a message each
+  1. The other 5 are katzenqt1's, getting the second user into the
+  contact group, once for good. With a group for the room too it was
+  18. On the local mixnet the test took 64 s against 219 s
+  (`README.md` in the crate). A voucher is answered only once the group
+  answering it has nothing left to write: from a group made that moment
+  the joiner waited three and a half minutes.
+- **Tests** (in memory): a third user, a leave, a removal, a second
+  device (`tests/pigeonhole.rs`). The three-user test writes 37 boxes
+  in all, the leave and removal tests 44 and 45, the second-device test
+  100. **not run on a mixnet yet.**
+- **not built**: going back to a contact's group when a room is two
+  users again; a member invited into a group that then loses a race
+  between two moves (it is in neither the old group nor the winner);
+  repair beyond catching up at entry; typing and receipts; history for
+  a newcomer.
+
+What is given up, against a room with MLS: forward secrecy and
+post-compromise security beyond what katzenqt1 gives a group. Removal
+is by moving: a removed user keeps what they read, reads the old group
+for as long as anyone posts there (those who have not yet heard of the
+move do), learns from the place event that the room moved, and cannot
+follow it. A member who is still in the room can move it at will. What a member of the group can do that a member of
+an MLS group cannot: nothing new, since both read everything; but the
+group's membership is now the only thing between a room and a reader,
+so `portable_room_admits` is the room's access control.
 
 The crate links `pigeonhole_protocols`, which is AGPL-3.0-only: so is
 any binary built with it. Nothing else in the workspace depends on it.
