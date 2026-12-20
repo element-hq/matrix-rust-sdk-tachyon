@@ -35,6 +35,8 @@ mod edit_validation;
 #[cfg(feature = "e2e-encryption")]
 mod encryption;
 mod event_cache;
+#[cfg(feature = "experimental-fermion")]
+mod fermion;
 mod has_encrypted_rooms;
 mod latest_event;
 mod matrix_auth;

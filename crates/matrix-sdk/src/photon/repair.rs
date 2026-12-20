@@ -48,7 +48,10 @@ impl Photon {
     #[instrument(skip(self), fields(me = ?self.client.user_id()))]
     pub async fn resync(&self) -> Result<()> {
         #[cfg(feature = "experimental-fermion")]
-        self.top_up_key_packages().await?;
+        {
+            self.top_up_key_packages().await?;
+            self.reconcile_all_later();
+        }
         for room in self.client.joined_rooms().into_iter().filter(|r| r.is_photon()) {
             let room_id = room.room_id();
             let Some(found) = self
@@ -382,6 +385,8 @@ impl Photon {
                 self.insert_dag(dag).await?;
                 self.inject(room_id, &all.iter().collect::<Vec<_>>()).await?;
                 info!(%room_id, from = %device.device_id(), events = all.len(), "photon: bootstrapped room from a peer");
+                #[cfg(feature = "experimental-fermion")]
+                self.take_welcome(room_id).await?;
                 let live = self.drain_parked(room_id, None).await?;
                 self.show_later(room_id, live).await;
                 let missing = self.missing_parents(room_id, None).await?;

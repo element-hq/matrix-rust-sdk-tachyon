@@ -139,6 +139,10 @@ impl Photon {
     #[instrument(skip(self))]
     pub async fn join(&self, room_id: &RoomId) -> Result<()> {
         let me = self.my_member_in(room_id).await?;
+        #[cfg(feature = "experimental-fermion")]
+        if !self.in_group(room_id).await? {
+            return Err(super::Error::Mls("not in the room's group yet; try again".into()));
+        }
         let content = self.my_member_content(MembershipState::Join).await?;
         let _one_epoch = self.state().sending.lock().await;
         let (join, recipients) =
@@ -268,6 +272,8 @@ impl Photon {
         };
         info!(%room_id, %sender, merged = held, "photon trace: adopted invite bundle");
         self.client.photon_inject_invite(&room_id, stripped).await?;
+        #[cfg(feature = "experimental-fermion")]
+        self.take_welcome(&room_id).await?;
         info!(%room_id, %sender, "photon: invited");
         Ok(Ingested::Accepted)
     }
