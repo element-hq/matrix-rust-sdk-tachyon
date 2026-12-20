@@ -32,7 +32,8 @@ pub struct PhotonEncryptedContent {
 }
 
 /// An invite: the room's state DAG so far, so the invitee can verify the
-/// invite and bootstrap the room. Olm-encrypted.
+/// invite and bootstrap the room. Olm-encrypted, or sealed to a KeyPackage
+/// of the invitee inside a [`SyncBody::Invite`].
 #[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[ruma_event(type = "org.matrix.experimental.photon.v1.invite", kind = ToDevice)]
 pub struct PhotonInviteContent {
@@ -67,7 +68,8 @@ pub struct GroupTicket {
 
 /// Repair traffic between two members' devices, addressed to one device
 /// (except [`SyncBody::Heads`], which goes to every device of the room).
-/// Olm-encrypted.
+/// Olm-encrypted, or in hadron with one leaf per user sealed to an inbox
+/// key.
 #[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[ruma_event(type = "org.matrix.experimental.photon.v1.sync", kind = ToDevice)]
 pub struct PhotonSyncContent {
@@ -157,6 +159,22 @@ pub enum SyncBody {
         /// The answerer's winning epoch.
         group: GroupTicket,
     },
+    /// Hadron, one leaf per user: an invite bundle (a packed
+    /// [`PhotonInviteContent`]), sealed to the init key of a KeyPackage of
+    /// the invitee's leaf.
+    #[cfg(feature = "experimental-fermion")]
+    Invite {
+        /// The bundle.
+        bundle: crate::photon::fermion::blob::Blob,
+    },
+    /// Hadron, one leaf per user: a Welcome and what comes with it (a
+    /// packed `WelcomePayload`), sealed to the init key of the KeyPackage
+    /// the Welcome is for.
+    #[cfg(feature = "experimental-fermion")]
+    Welcome {
+        /// The payload.
+        payload: crate::photon::fermion::blob::Blob,
+    },
 }
 
 impl SyncBody {
@@ -169,6 +187,10 @@ impl SyncBody {
             Self::GetRoom => "get_room",
             Self::Room { .. } => "room",
             Self::Join { .. } => "join",
+            #[cfg(feature = "experimental-fermion")]
+            Self::Invite { .. } => "invite",
+            #[cfg(feature = "experimental-fermion")]
+            Self::Welcome { .. } => "welcome",
             Self::GetGroup => "get_group",
             Self::Group { .. } => "group",
         }
@@ -214,6 +236,13 @@ pub enum Edu {
 /// sender's own devices, so recipients notice device-list changes without
 /// polling.
 pub const DEVICES_FIELD: &str = "devices";
+
+/// The field that, where leaves are shared, carries the sender's reply key
+/// (base64; see `fermion::inbox`) in every plaintext payload. A request to
+/// the device that sent the payload is sealed to this key, so it can be
+/// reached even before the room's state gives its user an inbox key (a
+/// joiner's first messages may arrive before its join).
+pub const REPLY_FIELD: &str = "io.element.hadron.reply_to";
 
 /// Unpadded standard base64 of the SHA-256 of the canonical JSON of the
 /// sorted `[device_id, ed25519 key]` pairs of a user's eligible devices.

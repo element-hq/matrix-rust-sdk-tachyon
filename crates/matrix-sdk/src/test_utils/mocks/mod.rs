@@ -106,6 +106,8 @@ struct Keys {
         OwnedUserId,
         BTreeMap<OwnedDeviceId, BTreeMap<OwnedOneTimeKeyId, Raw<OneTimeKey>>>,
     >,
+    /// Whether `/keys/query` returns a user's devices only to that user.
+    devices_to_owner_only: bool,
 }
 
 /// A [`wiremock`] [`MockServer`] along with useful methods to help mocking

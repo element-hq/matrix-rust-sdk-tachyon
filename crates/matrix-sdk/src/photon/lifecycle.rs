@@ -95,7 +95,12 @@ impl Photon {
             false => self.signer(None, &me).await?,
         };
         let signer = signer.as_ref();
-        let my_member = self.my_member_content(MembershipState::Join).await?;
+        #[allow(unused_mut)]
+        let mut my_member = self.my_member_content(MembershipState::Join).await?;
+        #[cfg(feature = "experimental-fermion")]
+        if !devices {
+            self.with_inbox(None, &mut my_member).await?;
+        }
         let mut create = RoomCreateEventContent::new_v11();
         create.room_version = ROOM_VERSION;
         #[cfg(feature = "experimental-fermion")]
@@ -203,6 +208,15 @@ impl Photon {
         #[cfg(not(feature = "experimental-fermion"))]
         let group = None;
         let bundle = PhotonInviteContent { room_id: room_id.to_owned(), events, group };
+        #[cfg(feature = "experimental-fermion")]
+        match &package {
+            Some(package) => self.seal_invite(user_id, package, &bundle).await?,
+            None => {
+                self.send_to_users(&[user_id.to_owned()], PhotonInviteContent::TYPE, &bundle)
+                    .await?
+            }
+        }
+        #[cfg(not(feature = "experimental-fermion"))]
         self.send_to_users(&[user_id.to_owned()], PhotonInviteContent::TYPE, &bundle).await?;
         self.fan_out(&recipients, &invite).await?;
         drop(_one_epoch);
@@ -246,7 +260,10 @@ impl Photon {
         }
         #[cfg(feature = "experimental-fermion")]
         drop(entering);
-        let content = self.my_member_content(MembershipState::Join).await?;
+        #[allow(unused_mut)]
+        let mut content = self.my_member_content(MembershipState::Join).await?;
+        #[cfg(feature = "experimental-fermion")]
+        self.with_inbox(Some(room_id), &mut content).await?;
         let _one_epoch = self.state().sending.lock().await;
         let (join, recipients) =
             self.author_as(room_id, &me, "m.room.member", Some(me.as_str()), &content).await?;

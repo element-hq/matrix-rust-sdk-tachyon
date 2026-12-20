@@ -657,6 +657,12 @@ impl Mls {
             .map_or((&self.signer, &self.identity), |(key, identity)| (key, identity))
     }
 
+    /// The key our leaf in `group` signs with, if we hold it.
+    pub(crate) fn leaf_key_of(&self, group: &DmlsGroup) -> Option<&SignatureKeyPair> {
+        let own = group.own_leaf_node()?.signature_key().as_slice();
+        self.leaf_keys.iter().map(|(key, _)| key).chain([&self.signer]).find(|k| k.public() == own)
+    }
+
     /// Our credential: this device's signed identity, with the signing key's
     /// public half.
     pub(crate) fn credential(&self) -> CredentialWithKey {
@@ -698,6 +704,24 @@ impl Mls {
             expires_at: now.saturating_add(lifetime_ms),
         });
         self.key_packages_dirty = true;
+    }
+
+    /// The private half of `init_key`, if it is the init key of a
+    /// published KeyPackage whose bundle we hold: what an invite to our
+    /// leaf is sealed to.
+    pub(crate) fn init_private(&self, init_key: &[u8]) -> Result<Option<Vec<u8>>> {
+        use openmls::prelude::KeyPackageBundle;
+        use openmls_traits::storage::StorageProvider as _;
+        for tracked in &self.key_packages {
+            let bundle: Option<KeyPackageBundle> =
+                self.provider.storage.key_package(&tracked.id).map_err(mls_err)?;
+            if let Some(bundle) =
+                bundle.filter(|b| b.key_package().hpke_init_key().as_slice() == init_key)
+            {
+                return Ok(Some(bundle.init_private_key().to_vec()));
+            }
+        }
+        Ok(None)
     }
 
     /// Delete the bundles of the published KeyPackages that expired.
@@ -1047,12 +1071,29 @@ pub(crate) struct State {
     /// A test asked to take any device of ours into our device group, as a
     /// client that does not care to check would.
     pub(crate) unvetted: std::sync::atomic::AtomicBool,
+    /// The signatures of the sealed messages taken in of late: one is
+    /// taken once (`inbox`).
+    sealed_seen: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
+    /// Keys the answers to what we seal come back to, newest last, each
+    /// with when it was made: in memory only, so what was sealed to one
+    /// is read by nobody once it is dropped or we stop.
+    pub(crate) reply_keys: std::sync::Mutex<std::collections::VecDeque<(HpkeKeyPair, u64)>>,
+    /// The reply key each device of ours last gave, and when we heard it.
+    pub(crate) device_replies: std::sync::Mutex<HashMap<OwnedDeviceId, (Vec<u8>, u64)>>,
     /// A test's: replace our user's leaf by external commit whatever key
     /// it is under.
     pub(crate) usurper: std::sync::atomic::AtomicBool,
     /// Our succession key as secret storage holds it, while it is
     /// unlocked ([`Photon::unlock_succession_key`]). Never stored.
     pub(crate) succession: std::sync::Mutex<Option<String>>,
+    /// The rooms whose member event of ours is being re-issued for its
+    /// inbox key.
+    inbox_refreshing: std::sync::Mutex<std::collections::HashSet<OwnedRoomId>>,
+    /// How many sealed messages we took in, ever (a test probe).
+    sealed: AtomicUsize,
+    /// Sync messages Olm-encrypted to a device of our own (none, where
+    /// our devices share a key to seal to).
+    pub(crate) olm_to_own: AtomicUsize,
     /// How many commits we refused, ever (a test probe: a refusal is
     /// forgotten once the commit merges).
     refusals: AtomicUsize,
@@ -1104,8 +1145,14 @@ impl Default for State {
             joining: Default::default(),
             shared_leaf: Default::default(),
             unvetted: Default::default(),
+            sealed_seen: Default::default(),
+            reply_keys: Default::default(),
+            device_replies: Default::default(),
             usurper: Default::default(),
             succession: Default::default(),
+            inbox_refreshing: Default::default(),
+            sealed: AtomicUsize::new(0),
+            olm_to_own: AtomicUsize::new(0),
             refusals: AtomicUsize::new(0),
             dropped_rulings: AtomicUsize::new(0),
             equivocations: AtomicUsize::new(0),

@@ -714,6 +714,7 @@ impl Photon {
 
     #[instrument(skip(self), fields(me = ?self.client.user_id()))]
     async fn reconcile_as(&self, room_id: &RoomId, elected: bool) -> Result<()> {
+        self.refresh_inbox_later(room_id);
         let _one_at_a_time = self.state().fermion.reconciling.lock().await;
         // A commit refused for want of state (an invite or a device list we
         // lacked) gets another look whenever the room moves.
@@ -1154,6 +1155,15 @@ impl Photon {
         weighed: bool,
     ) -> Result<()> {
         let me = self.member_id().await?;
+        // What each added user's Welcome is sealed to, where users share a
+        // leaf: the init key of the package that adds it.
+        let inits: BTreeMap<OwnedUserId, Vec<u8>> = added
+            .iter()
+            .zip(&packages)
+            .map(|(device, package)| {
+                (device.user_id().to_owned(), package.hpke_init_key().as_slice().to_vec())
+            })
+            .collect();
         let Some(held) = self.epochs(room_id).await? else { return Ok(()) };
         let arbiter = self.arbiter(room_id).await?;
         // Ask what the arbiter heard of last: a commit it names that we do
@@ -1493,6 +1503,7 @@ impl Photon {
         let labelled = self.state().fermion.welcome_room.lock().unwrap().clone();
         #[cfg(not(any(test, feature = "testing")))]
         let labelled: Option<OwnedRoomId> = None;
+        let shared = self.shared_in(room_id).await;
         for (user, devices) in by_user {
             let (chunks, history_cut) = self
                 .events_for(room_id, &want, &[], &[], WELCOME_HISTORY_BYTES, 1, Some(&user))
@@ -1507,6 +1518,15 @@ impl Photon {
             let to = labelled.clone().unwrap_or_else(|| room_id.to_owned());
             let payload = self.pack(&serde_json::to_vec(&payload)?).await?;
             debug!(%room_id, %user, devices = ?devices.iter().map(|d| d.device_id()).collect::<Vec<_>>(), "fermion: welcoming");
+            // One leaf per user: sealed to the package's init key, so
+            // whichever of their devices holds its private half reads it
+            // (they share them) and nobody's device list is looked at.
+            if let Some(init) = inits.get(&user).filter(|_| shared) {
+                let body = crate::photon::transport::SyncBody::Welcome { payload };
+                let content = crate::photon::transport::PhotonSyncContent { room_id: to, body };
+                self.seal(&user, init, None, &content).await?;
+                continue;
+            }
             let content = FermionWelcomeContent { room_id: to, payload };
             let devices: Vec<Device> = devices.iter().filter_map(|d| d.device().cloned()).collect();
             self.send_to_devices(&devices, FermionWelcomeContent::TYPE, &content).await?;

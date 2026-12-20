@@ -41,6 +41,8 @@ mod fermion;
 mod fermion_fork;
 #[cfg(feature = "experimental-hadron")]
 mod hadron;
+#[cfg(feature = "experimental-hadron")]
+mod hadron_shared;
 mod has_encrypted_rooms;
 mod latest_event;
 mod matrix_auth;

@@ -293,6 +293,15 @@ impl Photon {
         .await?;
         info!("hadron: pinning our leaf to a new succession key");
         self.rotate_leaves().await?;
+        // A recovery is judged against our member event at its position
+        // in the DAG (`RoomDag::authentic`). So each room, and each room
+        // as saved, has to hold a member event of ours naming the new
+        // succession key before the secret is of any use.
+        for room in self.client.joined_rooms().into_iter().filter(|r| r.is_photon()) {
+            if let Err(error) = self.refresh_inbox(room.room_id()).await {
+                warn!(room_id = %room.room_id(), ?error, "hadron: could not say our leaf's new key");
+            }
+        }
         if let Err(error) = self.save_snapshots().await {
             warn!(?error, "hadron: could not save our rooms under the new succession key");
         }
