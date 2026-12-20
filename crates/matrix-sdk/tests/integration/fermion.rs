@@ -9,7 +9,10 @@ use matrix_sdk::{
     photon::fermion::{arbiter::COMMIT_TYPE, device_of},
     ruma::{
         OwnedDeviceId, OwnedRoomId, OwnedUserId,
-        events::{AnyToDeviceEvent, room::message::RoomMessageEventContent},
+        events::{
+            AnyToDeviceEvent,
+            room::{member::MembershipState, message::RoomMessageEventContent},
+        },
         serde::Raw,
     },
     test_utils::mocks::{
@@ -125,6 +128,102 @@ pub(crate) async fn bobs_group(bob: &Client, room_id: &OwnedRoomId) -> Option<u6
     bob.photon().with_group_for_testing(room_id, |g| g.epoch().as_u64()).await
 }
 
+/// An invited device joins the group from its Welcome, even if the Welcome
+/// arrives before the invite, in a room that names its members by key.
+/// Kicked, it loses the group; re-invited, it gets a new Welcome.
+#[async_test]
+async fn test_members_join_from_the_welcome_and_follow_commits() {
+    let server = MatrixMockServer::new().await;
+    server.mock_fermion_key_packages().await;
+    server.mock_fermion_arbiter().await;
+    server.mock_crypto_endpoints_preset().await;
+    let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+    for client in [&alice, &bob] {
+        client.photon().set_require_cross_signed_devices(false);
+        // Both have a cross-signing identity, so the room names its
+        // members by member key. The other tests here have none, and cover
+        // rooms that name members by user id.
+        client.encryption().bootstrap_cross_signing(None).await.unwrap();
+        let me = client.photon().member_id().await.unwrap();
+        assert!(matrix_sdk::photon::identity::is_member_key(&me), "{me}");
+    }
+    // Alice (the lowest leaf) commits in these tests; bob never gets to.
+    bob.photon().set_commit_delay_ms(u64::MAX / 2);
+    bob.photon().top_up_key_packages().await.unwrap();
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+
+    let room_id = alice.photon().create_room(Some("fermion")).await.unwrap();
+    let alice_room = alice.get_room(&room_id).unwrap();
+    alice_room.invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    // Deliver the Welcome first: it lands before the invite bundle and
+    // waits for it.
+    queue
+        .lock()
+        .unwrap()
+        .get_mut(bob.user_id().unwrap())
+        .unwrap()
+        .get_mut(bob.device_id().unwrap())
+        .unwrap()
+        .rotate_right(1);
+    relay(&server, &queue, &bob).await;
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(1));
+    assert_eq!(group(&bob, &room_id).await, group(&alice, &room_id).await);
+    drop(traffic);
+
+    // Bob joins; nothing changes in the group (he was added when invited).
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    let bob_room = bob.get_room(&room_id).unwrap();
+    bob_room.join().await.unwrap();
+    relay(&server, &queue, &alice).await;
+    alice.photon().reconcile(&room_id).await.unwrap();
+    assert_eq!(group(&alice, &room_id).await.0, 1);
+    drop(traffic);
+    // The room's DAG names both members by key; the SDK's room store
+    // names them by user id.
+    let state_keys: Vec<String> = alice
+        .photon()
+        .with_dag_for_testing(&room_id, |d| {
+            d.current_state()
+                .unwrap()
+                .keys()
+                .filter(|(t, _)| t == "m.room.member")
+                .map(|(_, k)| k.clone())
+                .collect()
+        })
+        .await;
+    assert!(
+        state_keys.len() == 2 && state_keys.iter().all(|k| k.ends_with(":key.invalid")),
+        "{state_keys:?}"
+    );
+    let bob_seen = alice_room.get_member_no_sync(bob.user_id().unwrap()).await.unwrap().unwrap();
+    assert_eq!(*bob_seen.membership(), MembershipState::Join);
+    let alice_seen = bob_room.get_member_no_sync(alice.user_id().unwrap()).await.unwrap().unwrap();
+    assert_eq!(*alice_seen.membership(), MembershipState::Join);
+
+    // Alice kicks bob: his copy of the group ends with the commit.
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice_room.kick_user(bob.user_id().unwrap(), None).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    assert_eq!(group(&alice, &room_id).await, (2, vec![device(&alice)]));
+    // The kick and the commit.
+    assert_eq!(relay(&server, &queue, &bob).await, 2);
+    assert_eq!(bob_room.state(), RoomState::Left);
+    assert_eq!(bobs_group(&bob, &room_id).await, None);
+
+    // Re-invited, he gets a fresh Welcome and a fresh group.
+    bob.photon().top_up_key_packages().await.unwrap();
+    alice_room.invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    assert_eq!(group(&alice, &room_id).await.0, 3);
+    relay(&server, &queue, &bob).await;
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(3));
+    drop(traffic);
+}
+
 /// An invited user who has published no KeyPackage cannot be added to the
 /// group, and cannot join the room until they are.
 #[async_test]
@@ -238,6 +337,215 @@ pub(crate) fn hold(
         .unwrap_or_default()
 }
 
+/// Each message is one MLS message to the other member, with no key shares.
+/// A kicked member's device is removed from the group, after which it can
+/// neither send to the room nor be sent to.
+#[async_test]
+async fn test_two_clients_chat_and_kick_over_mls() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id) = joined_pair(&server, &queue).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+    let bob_room = bob.get_room(&room_id).unwrap();
+    assert_eq!(bob_room.state(), RoomState::Joined);
+    let bob_as_seen_by_alice =
+        alice_room.get_member_no_sync(bob.user_id().unwrap()).await.unwrap().unwrap();
+    assert_eq!(*bob_as_seen_by_alice.membership(), MembershipState::Join);
+
+    // Both chat: one MLS message each way, nothing else (no key shares).
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    bob_room.send(RoomMessageEventContent::text_plain("hi alice")).await.unwrap();
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    drop(traffic);
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice_room.send(RoomMessageEventContent::text_plain("hi bob")).await.unwrap();
+    assert_eq!(relay(&server, &queue, &bob).await, 1);
+    assert_eq!(timeline_bodies(&alice, &room_id).await, ["hi alice", "hi bob"]);
+    assert_eq!(timeline_bodies(&bob, &room_id).await, ["hi alice", "hi bob"]);
+    let alice_heads =
+        alice.photon().with_dag_for_testing(&room_id, |d| d.event_extremities()).await;
+    let bob_heads = bob.photon().with_dag_for_testing(&room_id, |d| d.event_extremities()).await;
+    assert_eq!(alice_heads, bob_heads);
+
+    // Alice kicks bob: the kick, then the commit removing him.
+    alice_room.kick_user(bob.user_id().unwrap(), Some("bye")).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    assert_eq!(relay(&server, &queue, &bob).await, 2);
+    assert_eq!(bob_room.state(), RoomState::Left);
+    assert_eq!(bobs_group(&bob, &room_id).await, None);
+    assert!(bob_room.send(RoomMessageEventContent::text_plain("still here?")).await.is_err());
+    // Alice's later message is not sent to him: his device is not in the
+    // group.
+    alice_room.send(RoomMessageEventContent::text_plain("bob is gone")).await.unwrap();
+    assert_eq!(relay(&server, &queue, &bob).await, 0);
+    drop(traffic);
+}
+
+/// A commit removing a kicked user's device that arrives before the kick
+/// event is applied after the kick, rather than refused for removing a
+/// device the room still wants.
+#[async_test]
+async fn test_a_commit_that_beats_its_kick_event_waits_for_it() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id) = joined_pair(&server, &queue).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    carl.photon().set_require_cross_signed_devices(false);
+    carl.photon().top_up_key_packages().await.unwrap();
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice_room.invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    assert_eq!(relay(&server, &queue, &bob).await, 2);
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(2));
+
+    // Alice kicks carl; the commit removing him reaches bob before the
+    // kick. Applied in DAG order, it waits for the kick instead of being
+    // refused for removing a device the room still wants.
+    alice_room.kick_user(carl.user_id().unwrap(), None).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    assert_eq!(group(&alice, &room_id).await.0, 3);
+    {
+        let mut queue = queue.lock().unwrap();
+        let bobs = queue
+            .get_mut(bob.user_id().unwrap())
+            .unwrap()
+            .get_mut(bob.device_id().unwrap())
+            .unwrap();
+        bobs.reverse();
+    }
+    assert_eq!(relay(&server, &queue, &bob).await, 2);
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(3));
+    assert_eq!(bob.photon().refusals_for_testing(), 0);
+    drop(traffic);
+}
+
+/// A message encrypted in an epoch the recipient has not reached yet is kept
+/// until the commit that starts that epoch arrives, and then decrypted.
+#[async_test]
+async fn test_messages_of_a_future_epoch_wait_for_the_commit() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id) = joined_pair(&server, &queue).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    carl.photon().set_require_cross_signed_devices(false);
+    carl.photon().top_up_key_packages().await.unwrap();
+
+    // Alice invites carl (a commit to epoch 2) and says hello in epoch 2;
+    // the hello reaches bob first.
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice_room.invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    assert_eq!(group(&alice, &room_id).await.0, 2);
+    alice_room.send(RoomMessageEventContent::text_plain("hello")).await.unwrap();
+    {
+        let mut queue = queue.lock().unwrap();
+        let bobs = queue
+            .get_mut(bob.user_id().unwrap())
+            .unwrap()
+            .get_mut(bob.device_id().unwrap())
+            .unwrap();
+        let hello = bobs.pop().unwrap();
+        bobs.insert(0, hello);
+    }
+    relay(&server, &queue, &bob).await;
+    bob.photon().retry_future_for_testing(&room_id).await;
+    bob.photon().flush_for_testing().await;
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(2));
+    assert_eq!(timeline_bodies(&bob, &room_id).await, ["hello"]);
+    drop(traffic);
+}
+
+/// A commit that adds a device of a user who is neither invited nor joined
+/// is refused: the member that receives it stays on its epoch.
+#[async_test]
+async fn test_a_commit_adding_a_device_the_room_does_not_want_is_refused() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id, _) = joined_pair_with(&server, &queue).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    carl.photon().set_require_cross_signed_devices(false);
+    carl.photon().top_up_key_packages().await.unwrap();
+
+    // Bob adds carl, whom nobody invited: alice refuses the commit and stays
+    // where she was, and does not hold bob's branch.
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    let carls_device = bob
+        .encryption()
+        .get_device(carl.user_id().unwrap(), carl.device_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    bob.photon().commit_add_for_testing(&room_id, &carls_device).await.unwrap();
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(2));
+    drop(traffic);
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    let mut both = vec![device(&alice), device(&bob)];
+    both.sort();
+    assert_eq!(group(&alice, &room_id).await, (1, both));
+    assert_eq!(alice.photon().extremities_for_testing(&room_id).await.len(), 1);
+}
+
+/// A commit adding a leaf that the named device did not sign for is refused,
+/// whether the device is one the room wants or one already in the group.
+#[async_test]
+async fn test_a_leaf_not_bound_to_its_device_is_refused() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id, _) = joined_pair_with(&server, &queue).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    carl.photon().set_require_cross_signed_devices(false);
+    // Carl is invited, so his device is wanted, but he published no
+    // KeyPackage, so nobody can add him honestly.
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice.get_room(&room_id).unwrap().invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    drop(traffic);
+    relay(&server, &queue, &bob).await;
+    let mut both = vec![device(&alice), device(&bob)];
+    both.sort();
+    assert_eq!(group(&alice, &room_id).await, (1, both.clone()));
+
+    // Bob plants a leaf in carl's name under his own MLS key, with his own
+    // device's signature: carl's device never vouched for it, so alice
+    // refuses the commit.
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    let carls_device = bob
+        .encryption()
+        .get_device(carl.user_id().unwrap(), carl.device_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    bob.photon().commit_forged_add_for_testing(&room_id, &carls_device).await.unwrap();
+    drop(traffic);
+    let refusals = alice.photon().refusals_for_testing();
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    assert_eq!(alice.photon().refusals_for_testing(), refusals + 1);
+    assert_eq!(group(&alice, &room_id).await, (1, both.clone()));
+
+    // A second leaf for a device already in the tree is refused too, even
+    // though alice's device is wanted.
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    let alices_device = bob
+        .encryption()
+        .get_device(alice.user_id().unwrap(), alice.device_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    bob.photon().commit_forged_add_for_testing(&room_id, &alices_device).await.unwrap();
+    drop(traffic);
+    // The commit, and a Welcome to alice's device for the planted leaf,
+    // whose tree carries the unbound leaf in carl's name: dropped too.
+    assert_eq!(relay(&server, &queue, &alice).await, 2);
+    assert_eq!(alice.photon().refusals_for_testing(), refusals + 2);
+    assert_eq!(group(&alice, &room_id).await, (1, both));
+}
+
 /// A joiner that cannot fetch the device keys of an existing member (its
 /// server is unreachable) still accepts the Welcome and joins the group.
 #[async_test]
@@ -262,6 +570,105 @@ async fn test_a_joiner_that_cannot_see_a_members_devices_still_joins() {
     let mut all = vec![device(&alice), device(&bob), device(&carl)];
     all.sort();
     assert_eq!(group(&carl, &room_id).await.1, all);
+}
+
+/// When the arbiter's latest ruling names a commit the members refused, the
+/// next commit resolves it away: the arbiter accepts that commit although it
+/// is not built on its head, and the refused commit's author follows.
+#[async_test]
+async fn test_a_refused_commit_at_the_arbiters_head_is_resolved_away() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id, _) = joined_pair_with(&server, &queue).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    carl.photon().set_require_cross_signed_devices(false);
+    carl.photon().top_up_key_packages().await.unwrap();
+    // Alice resolves what she refused as soon as she has refused it.
+    alice.photon().set_commit_delay_ms(0);
+
+    // Bob adds carl, whom nobody invited. The arbiter cannot tell and makes
+    // bob's commit its head; alice refuses it.
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    let carls_device = bob
+        .encryption()
+        .get_device(carl.user_id().unwrap(), carl.device_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    bob.photon().commit_add_for_testing(&room_id, &carls_device).await.unwrap();
+    drop(traffic);
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    assert_eq!(group(&alice, &room_id).await.0, 1);
+
+    // Alice's next commit names bob's as resolved: the arbiter accepts it
+    // off its head, and bob, who holds that epoch, moves to alice's.
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    drop(traffic);
+    assert_eq!(relay(&server, &queue, &bob).await, 1);
+    let extremities = alice.photon().extremities_for_testing(&room_id).await;
+    assert_eq!(extremities.len(), 1);
+    assert_eq!(bob.photon().extremities_for_testing(&room_id).await, extremities);
+    let mut both = vec![device(&alice), device(&bob)];
+    both.sort();
+    assert_eq!(group(&alice, &room_id).await, (2, both.clone()));
+    assert_eq!(group(&bob, &room_id).await, (2, both));
+}
+
+/// A refused branch two commits deep is still readable by the member that
+/// refused it, and one commit resolves both of its epochs away.
+#[async_test]
+async fn test_a_refused_branch_two_deep_is_resolved_and_readable() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id, _) = joined_pair_with(&server, &queue).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    carl.photon().set_require_cross_signed_devices(false);
+    carl.photon().top_up_key_packages().await.unwrap();
+    alice.photon().set_commit_delay_ms(0);
+    let bob_room = bob.get_room(&room_id).unwrap();
+
+    // Bob adds carl, whom nobody invited, then rotates on top of that and
+    // chats: the arbiter's head is two commits deep into a branch alice
+    // refused. She keeps both epochs, marked as refused, so that she can
+    // still read what was sent in them.
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    let carls_device = bob
+        .encryption()
+        .get_device(carl.user_id().unwrap(), carl.device_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    bob.photon().commit_add_for_testing(&room_id, &carls_device).await.unwrap();
+    bob.photon().rotate_leaf(&room_id).await.unwrap();
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(3));
+    bob_room.send(RoomMessageEventContent::text_plain("from the dead branch")).await.unwrap();
+    drop(traffic);
+    assert_eq!(relay(&server, &queue, &alice).await, 3); // two commits and a message
+    assert_eq!(group(&alice, &room_id).await.0, 1);
+    assert_eq!(alice.photon().refusals_for_testing(), 2);
+    assert_eq!(alice.photon().extremities_for_testing(&room_id).await.len(), 1);
+    assert_eq!(timeline_bodies(&alice, &room_id).await, ["from the dead branch"]);
+
+    // Alice's next commit resolves both, MACed under the head's key (which
+    // she derived by staging bob's second commit): the arbiter takes it,
+    // and bob moves to her. Bob's next commit on her epoch is accepted,
+    // which it would not be had the arbiter's head stayed on his branch.
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    drop(traffic);
+    assert_eq!(relay(&server, &queue, &bob).await, 1);
+    let extremities = alice.photon().extremities_for_testing(&room_id).await;
+    assert_eq!(extremities.len(), 1);
+    assert_eq!(bob.photon().extremities_for_testing(&room_id).await, extremities);
+    assert_eq!(group(&alice, &room_id).await.0, 2);
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    bob.photon().rotate_leaf(&room_id).await.unwrap();
+    drop(traffic);
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    assert_eq!(group(&alice, &room_id).await.0, 3);
 }
 
 /// As in a plain photon room, an event whose parents were lost is held back
@@ -333,6 +740,74 @@ async fn test_typing_and_read_receipts_over_mls() {
     assert_eq!(read, Some(event_id));
 }
 
+/// A commit and a Welcome too large to send inline are uploaded to the media
+/// repository as encrypted files, and the recipient fetches and applies
+/// them.
+#[async_test]
+async fn test_an_oversized_commit_and_welcome_travel_as_encrypted_media() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path, path_regex},
+    };
+
+    let server = MatrixMockServer::new().await;
+    server.mock_fermion_key_packages().await;
+    server.mock_fermion_arbiter().await;
+    server.mock_crypto_endpoints_preset().await;
+    let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+    for client in [&alice, &bob] {
+        client.photon().set_require_cross_signed_devices(false);
+    }
+    // Alice (the lowest leaf) commits in these tests; bob never gets to.
+    bob.photon().set_commit_delay_ms(u64::MAX / 2);
+    bob.photon().top_up_key_packages().await.unwrap();
+    // A media repo, and an arbiter that inlines nothing: the commit is too
+    // big for its event, and the Welcome for its message.
+    server.mock_authenticated_media_config().ok_default().mount().await;
+    let blobs: Arc<Mutex<Vec<Vec<u8>>>> = Default::default();
+    let uploaded = blobs.clone();
+    Mock::given(method("POST"))
+        .and(path("/_matrix/media/v3/upload"))
+        .respond_with(move |request: &wiremock::Request| {
+            let mut blobs = uploaded.lock().unwrap();
+            blobs.push(request.body.clone());
+            let uri = format!("mxc://example.org/blob{}", blobs.len() - 1);
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "content_uri": uri }))
+        })
+        .expect(3)
+        .mount(server.server())
+        .await;
+    let stored = blobs.clone();
+    Mock::given(method("GET"))
+        .and(path_regex("/download/example.org/blob"))
+        .respond_with(move |request: &wiremock::Request| {
+            let index: usize = request.url.path().rsplit("blob").next().unwrap().parse().unwrap();
+            ResponseTemplate::new(200).set_body_bytes(stored.lock().unwrap()[index].clone())
+        })
+        .expect(3..)
+        .mount(server.server())
+        .await;
+    alice.photon().set_inline_limit_for_testing(64);
+
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let _traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    let room_id = alice.photon().create_room(Some("big")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    alice.photon().reconcile(&room_id).await.unwrap();
+    assert_eq!(blobs.lock().unwrap().len(), 2, "the commit and the welcome went to the media repo");
+
+    relay(&server, &queue, &bob).await;
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(1));
+    assert_eq!(group(&bob, &room_id).await, group(&alice, &room_id).await);
+
+    // And a commit bob has to fetch to apply.
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    assert_eq!(bobs_group(&bob, &room_id).await, Some(2));
+    assert_eq!(group(&bob, &room_id).await, group(&alice, &room_id).await);
+}
+
 /// A Welcome labelled with a room whose group it does not belong to is
 /// dropped, as is a Welcome that was not Olm-encrypted.
 #[async_test]
@@ -377,4 +852,49 @@ async fn test_a_welcome_not_from_the_rooms_group_is_dropped() {
         })
         .await;
     assert_eq!(group(&alice, &alices).await, (0, vec![device(&alice)]));
+}
+
+/// Retiring past epochs deletes their HPKE private keys but keeps the
+/// current leaf's, so later commits and messages still decrypt.
+#[async_test]
+async fn test_a_retired_epoch_takes_its_leaf_key_with_it() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id) = joined_pair(&server, &queue).await;
+    let alice_room = alice.get_room(&room_id).unwrap();
+    let bob_room = bob.get_room(&room_id).unwrap();
+    let keys =
+        async |client: &Client| client.photon().encryption_key_pair_count_for_testing().await;
+
+    // Every commit path alice wrote is still in her key index, and a
+    // rotation adds another.
+    let before = keys(&alice).await;
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    drop(traffic);
+    assert!(keys(&alice).await > before);
+    assert_eq!(relay(&server, &queue, &bob).await, 1);
+
+    // Retiring the epochs she left (on the next use of the store) leaves
+    // her current leaf's key alone.
+    alice.photon().set_retire_ms(0);
+    assert_eq!(alice.photon().extremities_for_testing(&room_id).await.len(), 1);
+    assert_eq!(keys(&alice).await, 1);
+
+    // Which is the one bob's commit encrypts to, and her ratchets still run.
+    let traffic = server.capture_put_to_device_traffic(bob.user_id().unwrap(), queue.clone()).await;
+    bob_room.send(RoomMessageEventContent::text_plain("before")).await.unwrap();
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    bob.photon().set_commit_delay_ms(0);
+    bob.photon().rotate_leaf(&room_id).await.unwrap();
+    assert_eq!(relay(&server, &queue, &alice).await, 1);
+    drop(traffic);
+    assert_eq!(group(&alice, &room_id).await.0, bobs_group(&bob, &room_id).await.unwrap());
+    let traffic =
+        server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    alice_room.send(RoomMessageEventContent::text_plain("after")).await.unwrap();
+    assert_eq!(relay(&server, &queue, &bob).await, 1);
+    drop(traffic);
+    assert_eq!(timeline_bodies(&bob, &room_id).await, ["before", "after"]);
 }

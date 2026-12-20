@@ -15,21 +15,21 @@
 //! for vanilla MLS it is followed instead, and the leaves it added are not
 //! accepted.) A Welcome that beats its room's invite bundle waits for it.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::atomic::Ordering};
 
 use matrix_sdk_base::deserialized_responses::EncryptionInfo;
 use openmls::{
-    group::dmls::dmls_group::DmlsGroup,
+    group::dmls::{dmls_group::DmlsGroup, dmls_message::DmlsMessageIn},
     prelude::{tls_codec::Deserialize as _, *},
 };
 use openmls_traits::dmls_traits::DmlsEpoch;
 use ruma::{OwnedRoomId, RoomId, events::ToDeviceEvent};
 use tokio::sync::Mutex;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::{
-    arbiter::{CommitContent, FermionWelcomeContent, WelcomePayload},
-    commit_name, group_id, join_config, mls_err,
+    arbiter::{COMMIT_TYPE, CommitContent, FermionWelcomeContent, WelcomePayload},
+    commit_name, device_of, group_id, join_config, mls_err,
 };
 use crate::photon::{
     Ingested, Peer, Photon, Result,
@@ -206,6 +206,7 @@ impl Photon {
         // The commit's ancestry the Welcome brought: what our bundle lacks of
         // it is an answer to the parents we just found missing.
         self.welcome_history(room_id, &device, history, history_cut).await?;
+        self.catch_up(room_id).await?;
         self.retry_future_later(room_id);
         Ok(Ingested::Accepted)
     }
@@ -231,6 +232,234 @@ impl Photon {
             self.on_events(room_id, device, fresh, history_cut, false).await?;
         }
         Ok(())
+    }
+
+    /// Apply the room's commit events whose base we hold and which we have
+    /// not applied, in canonical order. Called whenever a commit is accepted
+    /// or a group joined.
+    pub(crate) async fn catch_up(&self, room_id: &RoomId) -> Result<()> {
+        let Some(commits) = self
+            .with_dag(room_id, |dag| {
+                let mut commits = Vec::new();
+                for pdu in dag.linearize()? {
+                    if pdu.wire.event_type == COMMIT_TYPE {
+                        commits.push(pdu.clone());
+                    }
+                }
+                Ok(commits)
+            })
+            .await?
+        else {
+            return Ok(());
+        };
+        let Some(held) = self.with_loaded(|mls| Ok(mls.epochs.get(room_id).cloned())).await? else {
+            return Ok(());
+        };
+        for pdu in commits {
+            let Ok(content) = serde_json::from_str::<CommitContent>(pdu.wire.content.get()) else {
+                continue;
+            };
+            if held.holds(&DmlsEpoch(content.base.into_inner())) && !held.was_applied(&pdu.event_id)
+            {
+                self.apply_commit(room_id, &pdu).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Process one commit event on the partition of its base epoch, if we
+    /// hold it and have not applied it, checking that the event's sender
+    /// signed the commit and that its membership changes match the room's
+    /// resolved state, and that its signer is a device the room wants (a
+    /// kicked device keeps its leaf until the commit removing it lands,
+    /// and must not move anyone meanwhile). A leaf it adds must be bound to
+    /// the device it names (see [`super::verify_identity`]) and not already
+    /// in the tree; so must the signer's. A commit that removes us ends
+    /// the group. A commit we refuse, or one continuing a branch we
+    /// refused, is merged all the same into a tainted partition (so the
+    /// branch stays readable and resolvable at any depth) and remembered,
+    /// so our next commit resolves it (see [`super::Epochs::refused`]).
+    async fn apply_commit(&self, room_id: &RoomId, pdu: &Pdu) -> Result<()> {
+        let Some(wanted) = self.wanted_devices(room_id).await? else { return Ok(()) };
+        let content: CommitContent = serde_json::from_str(pdu.wire.content.get())?;
+        // Shortcut: a packed commit that cannot be fetched is left for the
+        // next look, one request each time; give up on it after a few if
+        // members post ones that never resolve.
+        let commit = match self.commit_bytes(&content).await {
+            Ok(commit) => commit,
+            Err(error) => {
+                warn!(%room_id, event_id = %pdu.event_id, ?error, "fermion: could not fetch a packed commit");
+                return Ok(());
+            }
+        };
+        let base = DmlsEpoch(content.base.into_inner());
+        let resolves: Vec<DmlsEpoch> =
+            content.resolves.into_iter().map(|e| DmlsEpoch(e.into_inner())).collect();
+        let sender = &pdu.wire.sender;
+        // The commit must be signed by a device of the event's sender: the
+        // sender is a member id, the signer's leaf names a crypto user.
+        let sender_users = self
+            .with_dag(room_id, |dag| identity::locators_of(dag, sender))
+            .await?
+            .unwrap_or_default();
+        let epoch = content.epoch;
+        let name = commit_name(&commit);
+        let outcome = self
+            .with_loaded(|mls| {
+                let Some(held) = mls.epochs.get(room_id) else { return Ok(None) };
+                let tainted_base = held.is_tainted(&base);
+                let outcome = mls.apply(
+                    room_id,
+                    &pdu.event_id,
+                    &name,
+                    &base,
+                    &resolves,
+                    sender,
+                    |group, provider, _| {
+                        let message =
+                            MlsMessageIn::tls_deserialize_exact(&commit).map_err(mls_err)?;
+                        let message = DmlsMessageIn { epoch: base.clone(), message };
+                        let processed = match group.process_message(provider, message) {
+                            Ok(processed) => processed,
+                            Err(error) => {
+                                return Ok((Err((error.to_string(), None)), false));
+                            }
+                        };
+                        let signer = device_of(processed.credential());
+                        let bound = match processed.sender() {
+                            Sender::Member(index) => group
+                                .member_at(*index)
+                                .and_then(|m| wanted.bound(&m.credential, &m.signature_key)),
+                            _ => None,
+                        };
+                        if !signer.as_ref().is_some_and(|(user, _)| sender_users.contains(user)) {
+                            return Ok((
+                                Err(("commit not signed by the event's sender".into(), None)),
+                                false,
+                            ));
+                        }
+                        let ProcessedMessageContent::StagedCommitMessage(staged) =
+                            processed.into_content()
+                        else {
+                            return Ok((Err(("not a commit".into(), None)), false));
+                        };
+                        // A member's own path leaf must stay bound to the
+                        // device it was.
+                        let bound = match staged.update_path_leaf_node() {
+                            Some(leaf) => bound.filter(|was| {
+                                wanted
+                                    .bound(leaf.credential(), leaf.signature_key().as_slice())
+                                    .as_ref()
+                                    == Some(was)
+                            }),
+                            None => bound,
+                        };
+                        // Only what is inspected below may ride in a commit:
+                        // an UpdateOther could roll a leaf back to an old
+                        // key, extensions and PSKs are not ours to take.
+                        let uninspected = staged.queued_proposals().any(|queued| {
+                            !matches!(queued.proposal(), Proposal::Add(_) | Proposal::Remove(_))
+                        });
+                        let refusal = if tainted_base {
+                            Some("continues a branch we refused")
+                        } else if bound.is_none() {
+                            Some("from a device the room does not want")
+                        } else if uninspected {
+                            Some("carries a proposal fermion does not use")
+                        } else if staged.add_proposals().any(|add| {
+                            let leaf = add.add_proposal().key_package().leaf_node();
+                            let key = leaf.signature_key().as_slice();
+                            !wanted.accepts(leaf.credential(), key)
+                        }) {
+                            Some("adds a leaf not bound to a device the room wants")
+                        } else if staged.add_proposals().any(|add| {
+                            let added = device_of(
+                                add.add_proposal().key_package().leaf_node().credential(),
+                            );
+                            group.members().any(|m| device_of(&m.credential) == added)
+                        }) {
+                            Some("adds a device already in the group")
+                        } else if staged.remove_proposals().any(|remove| {
+                            let removed = remove.remove_proposal().removed();
+                            group
+                                .members()
+                                .find(|m| m.index == removed)
+                                .and_then(|m| device_of(&m.credential))
+                                .is_some_and(|d| wanted.devices.contains_key(&d))
+                        }) {
+                            Some("removes a device the room wants")
+                        } else {
+                            None
+                        };
+                        // Merged either way: a refused commit's epoch is held
+                        // tainted, never sent from, resolved by our next
+                        // commit.
+                        let starts = staged.derive_epoch_id(provider.crypto()).and_then(Result::ok);
+                        group.merge_staged_commit(provider, *staged).map_err(mls_err)?;
+                        match refusal {
+                            Some(reason) => Ok((Err((reason.to_owned(), starts)), true)),
+                            None => Ok((Ok(group.is_active()), false)),
+                        }
+                    },
+                )?;
+                match &outcome {
+                    Some(Ok(_)) => {
+                        mls.note_applied(room_id, &pdu.event_id);
+                    }
+                    Some(Err((_, starts))) => {
+                        if starts.is_some() {
+                            mls.note_applied(room_id, &pdu.event_id);
+                        }
+                        if let Some(held) = mls.epochs.get_mut(room_id) {
+                            held.note_refused(&pdu.event_id, &name, sender, starts.clone());
+                            mls.epochs_dirty = true;
+                        }
+                    }
+                    None => {}
+                }
+                Ok(outcome)
+            })
+            .await?;
+        match outcome {
+            Some(Ok(true)) => {
+                debug!(%room_id, epoch, "fermion: merged commit");
+                self.retry_future_later(room_id);
+            }
+            Some(Ok(false)) => {
+                // Out on this branch. If the room's state still has us
+                // (re-invited, and welcomed onto another branch), only
+                // this branch is over for us; otherwise the group is.
+                let me = self.client.user_id();
+                let still_wanted = wanted.devices.keys().any(|(user, _)| Some(user.as_ref()) == me);
+                info!(%room_id, epoch, still_wanted, "fermion: removed from the group");
+                self.with_loaded(|mls| {
+                    if still_wanted {
+                        mls.leave_branch(room_id, &base);
+                    } else {
+                        mls.drop_group(room_id);
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
+            Some(Err((reason, _))) => {
+                self.state().fermion.refusals.fetch_add(1, Ordering::Relaxed);
+                debug!(%room_id, epoch, reason, "fermion: commit refused");
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Follow commits among newly accepted events.
+    pub(crate) async fn on_accepted(&self, room_id: &RoomId, pdus: &[Pdu]) {
+        let commits: Vec<_> = pdus.iter().filter(|p| p.wire.event_type == COMMIT_TYPE).collect();
+        if commits.is_empty() {
+            return;
+        }
+        if let Err(error) = self.catch_up(room_id).await {
+            warn!(%room_id, ?error, "fermion: following commits failed");
+        }
     }
 
     /// Whether we hold the room's group and are a member of it still.

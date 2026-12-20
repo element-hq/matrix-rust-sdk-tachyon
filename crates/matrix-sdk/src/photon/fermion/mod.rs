@@ -29,7 +29,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use openmls::{group::dmls::dmls_group::DmlsGroup, prelude::*};
@@ -210,6 +210,9 @@ pub(crate) struct Refused {
     pub(crate) at: u64,
 }
 
+/// How many refused commits a room remembers.
+const REFUSED: usize = 16;
+
 impl Epochs {
     fn new(current: DmlsEpoch, author: &UserId, name: &str, opened: Option<&EventId>) -> Self {
         Epochs {
@@ -292,6 +295,28 @@ impl Epochs {
 
     pub(crate) fn is_tainted(&self, epoch: &DmlsEpoch) -> bool {
         self.tainted.iter().any(|(t, _)| t == epoch)
+    }
+
+    pub(crate) fn note_refused(
+        &mut self,
+        event_id: &EventId,
+        name: &str,
+        sender: &UserId,
+        epoch: Option<DmlsEpoch>,
+    ) {
+        if self.refused.iter().any(|r| r.event_id == event_id) {
+            return;
+        }
+        if self.refused.len() >= REFUSED {
+            self.refused.remove(0);
+        }
+        self.refused.push(Refused {
+            event_id: event_id.to_owned(),
+            name: name.to_owned(),
+            sender: sender.to_owned(),
+            epoch,
+            at: now_ms(),
+        });
     }
 
     pub(crate) fn is_extremity(&self, epoch: &DmlsEpoch) -> bool {
@@ -520,6 +545,31 @@ impl Mls {
         Ok(false)
     }
 
+    /// A commit on `base` removed us: that branch is over for us. If we
+    /// hold another extremity (a Welcome's branch, see `track_sibling`),
+    /// we go on there; with no other, the group is gone.
+    pub(crate) fn leave_branch(&mut self, room_id: &RoomId, base: &DmlsEpoch) {
+        let Some(held) = self.epochs.get_mut(room_id) else { return };
+        let now = now_ms();
+        if held.current == *base {
+            let Some(next) = held.siblings.pop() else {
+                self.drop_group(room_id);
+                return;
+            };
+            let old = std::mem::replace(&mut held.current, next);
+            held.past.push((old, now));
+            // The live group is loaded from the new current's partition.
+            self.groups.remove(room_id);
+            self.pending.remove(room_id);
+        } else if let Some(at) = held.siblings.iter().position(|s| s == base) {
+            let gone = held.siblings.remove(at);
+            held.past.push((gone, now));
+        } else {
+            return;
+        }
+        self.epochs_dirty = true;
+    }
+
     /// Drop the HPKE key pairs of leaves we hold at no epoch. The store's
     /// global index keeps every key a commit path ever wrote; a commit on
     /// a held epoch needs only our leaf's key there (the rest of the path
@@ -644,6 +694,31 @@ impl Mls {
         }
     }
 
+    /// Apply a commit event: run `f` (which processes and merges it, and
+    /// says whether it refused it) on a copy of the group at `base`, the
+    /// commit's epoch, then move the extremities, or hold the new epoch as
+    /// tainted if `f` refused the commit but merged it anyway. `None` if we
+    /// do not hold `base` (the commit's effect is already in our state, or
+    /// its base has not reached us) or applied the event before; the caller
+    /// records that with [`Epochs::note_applied`], so a commit `f` could
+    /// not stage at all is tried again.
+    pub(crate) fn apply<R>(
+        &mut self,
+        room_id: &RoomId,
+        event_id: &EventId,
+        name: &str,
+        base: &DmlsEpoch,
+        resolves: &[DmlsEpoch],
+        author: &UserId,
+        f: impl FnOnce(&mut DmlsGroup, &Provider, &SignatureKeyPair) -> Result<(R, bool)>,
+    ) -> Result<Option<R>> {
+        let Some(held) = self.epochs.get(room_id) else { return Ok(None) };
+        if !held.holds(base) || held.was_applied(event_id) {
+            return Ok(None);
+        }
+        self.at(room_id, base, resolves, author, name, Some(event_id), true, f)
+    }
+
     /// Run `f` on the group as it is at `epoch`: the live group if that is
     /// its current epoch (unless `copy`: a commit from a peer runs on a
     /// loaded copy, since it may turn out tainted), else a copy loaded from
@@ -716,6 +791,9 @@ pub(crate) struct State {
     mls: Mutex<Option<Mls>>,
     /// One reconcile at a time (see [`arbiter`]).
     reconciling: Mutex<()>,
+    /// How many commits we refused, ever (a test probe: a refusal is
+    /// forgotten once the commit merges).
+    refusals: AtomicUsize,
     parked: member::Parked,
     inline_limit: blob::InlineLimit,
     /// The room our Welcomes claim to be for, if a test says so.
@@ -740,6 +818,7 @@ impl Default for State {
         State {
             mls: Default::default(),
             reconciling: Default::default(),
+            refusals: AtomicUsize::new(0),
             parked: Default::default(),
             inline_limit: Default::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -1206,6 +1285,12 @@ impl Photon {
         })
         .await
         .unwrap()
+    }
+
+    /// Test access to how many commits we have refused, ever.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn refusals_for_testing(&self) -> usize {
+        self.state().fermion.refusals.load(Ordering::Relaxed)
     }
 
     /// Test access to a room's group.

@@ -1321,6 +1321,8 @@ impl Photon {
         if pdus.is_empty() {
             return;
         }
+        #[cfg(feature = "experimental-fermion")]
+        self.on_accepted(room_id, &pdus).await;
         let first = {
             let mut pending = self.state().pending_show.lock().await;
             let queued = pending.entry(room_id.to_owned()).or_default();
