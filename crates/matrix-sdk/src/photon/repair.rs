@@ -47,6 +47,7 @@ impl Photon {
     /// tells us. Call on startup and every so often.
     #[instrument(skip(self), fields(me = ?self.client.user_id()))]
     pub async fn resync(&self) -> Result<()> {
+        self.load_deliveries().await;
         #[cfg(feature = "experimental-fermion")]
         {
             // Publishing needs the server; the announcements below go to
@@ -212,8 +213,12 @@ impl Photon {
                     self.send_sync(&device, &room_id, body).await?;
                 }
                 for (i, events) in chunks.into_iter().enumerate() {
-                    let body = SyncBody::Events { events, more, continued: i < last };
-                    self.send_sync(&device, &room_id, body).await?;
+                    let body =
+                        SyncBody::Events { events: events.clone(), more, continued: i < last };
+                    let (sent, direct) =
+                        super::delivery::watch(self.send_sync(&device, &room_id, body)).await;
+                    sent?;
+                    self.note_given(&sender, &events, direct.contains(&sender)).await;
                 }
                 Ok(Ingested::Accepted)
             }
@@ -319,6 +324,7 @@ impl Photon {
             }
             return Ok(Ingested::Dropped("not a member".into()));
         }
+        self.note_held(room_id, sender, &theirs).await;
         // Heads exchanges are also the safety net for repair that stalled
         // (a parent asked of a peer that had nothing, or that went quiet
         // with the request deferred): ask this peer for every parent still
