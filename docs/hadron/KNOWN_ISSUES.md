@@ -218,7 +218,10 @@ The weekly change of key (S19) has the same single starter.
 
 **Handshakes between a user's devices.**
 - `Returned` is not gated on having asked; it is taken only on a line the
-  receiver's succession key vouched for.
+  receiver's succession key vouched for. A device in no device group yet
+  makes its leaves with no pin, so it takes one only from a line vouched
+  for by the succession key it was given with the recovery key (and none
+  otherwise): the master key alone leads it nowhere.
 - `Enter` carries no date or nonce: a device that once came in by the
   recovery key and was removed can ask again until the pin changes
   (S14). (`Return` proves nothing and needs none: the asker is let in

@@ -1450,11 +1450,23 @@ impl MatrixMockServer {
         struct Store {
             one_time: Published,
             fallback: Published,
+            /// The access token each one-time package was uploaded with:
+            /// a device is told how many of its own are left, as on a
+            /// real homeserver.
+            uploader: BTreeMap<String, String>,
         }
         struct Mentions;
         impl wiremock::Match for Mentions {
             fn matches(&self, request: &Request) -> bool {
                 std::str::from_utf8(&request.body).is_ok_and(|b| b.contains(KEY_PACKAGE_ALGORITHM))
+            }
+        }
+        // An upload of nothing is how the packages on the server are
+        // counted (`Photon::top_up_key_packages`); Olm never sends one.
+        struct MentionsOrEmpty;
+        impl wiremock::Match for MentionsOrEmpty {
+            fn matches(&self, request: &Request) -> bool {
+                Mentions.matches(request) || request.body == b"{}"
             }
         }
         let store: Arc<Mutex<Store>> = Default::default();
@@ -1464,7 +1476,7 @@ impl MatrixMockServer {
         let token_map = self.token_to_user_id_map.clone();
         Mock::given(method("POST"))
             .and(path_regex(r"^/_matrix/client/.*/keys/upload"))
-            .and(Mentions)
+            .and(MentionsOrEmpty)
             .respond_with(move |request: &Request| {
                 #[derive(serde::Deserialize)]
                 struct Parameters {
@@ -1483,6 +1495,7 @@ impl MatrixMockServer {
                 let mut store = uploads.lock().unwrap();
                 for (id, raw) in params.one_time_keys {
                     let device = device_of(&raw);
+                    store.uploader.insert(id.clone(), auth.to_owned());
                     store
                         .one_time
                         .entry(user_id.clone())
@@ -1500,8 +1513,10 @@ impl MatrixMockServer {
                         .entry(device)
                         .or_default() = vec![(id, raw)];
                 }
-                let count =
-                    store.one_time.get(&user_id).map_or(0, |d| d.values().map(Vec::len).sum());
+                let count = store.one_time.get(&user_id).map_or(0, |devices| {
+                    let ids = devices.values().flatten().map(|(id, _)| id);
+                    ids.filter(|id| store.uploader.get(*id).is_some_and(|by| by == auth)).count()
+                });
                 ResponseTemplate::new(200)
                     .set_body_json(json!({"one_time_key_counts": {KEY_PACKAGE_ALGORITHM: count}}))
             })

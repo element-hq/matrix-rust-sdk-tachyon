@@ -169,7 +169,11 @@ impl RoomList {
                 let stream = merge_stream_and_receiver(values.clone(), raw_stream, room_info_notable_update_receiver.resubscribe());
 
                 let (values, stream) = (values, stream)
-                    .filter(filter_fn)
+                    // Hadron's device group is a room in the store, but not one to show.
+                    .filter(move |room| {
+                        room.room_type().is_none_or(|kind| kind.as_str() != "io.element.hadron.devices")
+                            && filter_fn(room)
+                    })
                     .sort_by(new_sorter_lexicographic(vec![
                         // Sort by latest event's kind, i.e. put the rooms with
                         // a **local** latest event first.

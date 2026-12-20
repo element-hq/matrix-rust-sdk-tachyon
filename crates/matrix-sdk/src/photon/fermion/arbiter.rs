@@ -1678,15 +1678,19 @@ impl Photon {
         {
             warn!(%room_id, ?error, "hadron: could not tell our devices our leaf's new key");
         }
-        self.reseal(room_id).await?;
-        sent?;
+        // The commit is merged, so whoever it adds must still be welcomed
+        // if the server cannot be reached to save the room or to carry the
+        // commit: without a welcome they join by an external commit on the
+        // epoch before this one, a fork. The failure is returned after.
+        let failed = self.reseal(room_id).await.and(sent);
         drop(sending);
-        if let (Some(arbiter), Some(ruling)) = (&arbiter, &ruling)
+        if failed.is_ok()
+            && let (Some(arbiter), Some(ruling)) = (&arbiter, &ruling)
             && self.verified(room_id, arbiter, ruling).await
         {
             self.note_ruling(room_id, ruling).await?;
         }
-        let Some(welcome) = welcome else { return Ok(()) };
+        let Some(welcome) = welcome else { return failed };
         let want: Vec<_> = pdu.prev_events.iter().chain(&pdu.prev_state_events).cloned().collect();
         // The history is what each added user may read, so one payload per
         // user.
@@ -1731,7 +1735,7 @@ impl Photon {
             let devices: Vec<Device> = devices.iter().filter_map(|d| d.device().cloned()).collect();
             self.send_to_devices(&devices, FermionWelcomeContent::TYPE, &content).await?;
         }
-        Ok(())
+        failed
     }
 
     /// Report a commit to the arbiter by the names of the epoch it is built

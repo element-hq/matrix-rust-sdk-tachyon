@@ -80,6 +80,28 @@ async fn test_a_leaf_needs_a_succession_key() {
     assert_eq!(group(&bob, &room_id).await, group(&alice, &room_id).await);
 }
 
+/// An invite turned down and forgotten leaves nothing behind for the next
+/// invite to be merged into: the room is whole after a restart.
+#[async_test]
+async fn test_an_invite_after_one_was_forgotten_survives_a_restart() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    let invite = || async {
+        alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+        settle(&server, &queue, &[&alice, &bob]).await;
+    };
+    invite().await;
+    let room = bob.get_room(&room_id).unwrap();
+    room.leave().await.unwrap();
+    room.forget().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    invite().await;
+    bob.photon().unload_for_testing(&room_id).await;
+    bob.join_room_by_id(&room_id).await.unwrap();
+}
+
 /// An invite and its Welcome are sealed to a KeyPackage of the invitee's
 /// leaf rather than Olm-encrypted to each of their devices, so the inviter
 /// starts no Olm session with them.
@@ -104,7 +126,8 @@ async fn test_an_invite_is_sealed_to_a_key_package() {
     // The bundle and the Welcome.
     assert_eq!(bob.photon().sealed_for_testing(), sealed + 2);
     assert!(in_group(&bob, &room_id).await);
-    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    // As an app that joins by id does: no server hears of it.
+    bob.join_room_by_id(&room_id).await.unwrap();
     settle(&server, &queue, &[&alice, &bob]).await;
     assert_eq!(group(&bob, &room_id).await, group(&alice, &room_id).await);
 }
@@ -122,9 +145,26 @@ async fn test_an_invite_works_where_the_server_claims_by_device_only() {
     alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
     relay(&server, &queue, &bob).await;
     assert!(in_group(&bob, &room_id).await);
-    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    bob.join_room_by_id_or_alias((&*room_id).into(), &[]).await.unwrap();
     settle(&server, &queue, &[&alice, &bob]).await;
     assert_eq!(group(&bob, &room_id).await, group(&alice, &room_id).await);
+}
+
+/// A device that lost the bundles of its published KeyPackages (its store
+/// was deleted) finds the server holding packages it cannot open, takes
+/// them off and publishes new ones: it can be invited again.
+#[async_test]
+async fn test_key_packages_nobody_can_open_are_replaced() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    server.claim_key_packages_by_device_only();
+    bob.photon().forget_key_packages_for_testing().await;
+    bob.photon().top_up_key_packages().await.unwrap();
+    let room_id = alice.photon().create_room(Some("again")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    assert!(in_group(&bob, &room_id).await);
 }
 
 /// An invitee whose server cannot be reached still has a leaf in the tree,
@@ -148,6 +188,37 @@ async fn test_an_invitee_out_of_reach_costs_nobody_their_welcome() {
     room.invite_user_by_id(carl.user_id().unwrap()).await.unwrap();
     relay(&server, &queue, &carl).await;
     assert!(in_group(&carl, &room_id).await);
+}
+
+/// Nothing a client can ask a server about a room is asked of a photon
+/// room: the request would name it. Tags, `m.direct`, a report and an
+/// avatar (a file in the clear) are refused before they are sent.
+#[async_test]
+async fn test_no_request_to_the_server_names_a_photon_room() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let room_id = alice.photon().create_room(Some("shared")).await.unwrap();
+    let room = alice.get_room(&room_id).unwrap();
+    room.invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob).await;
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+
+    room.set_tag(matrix_sdk::ruma::events::tag::TagName::Favorite, Default::default())
+        .await
+        .unwrap_err();
+    room.set_is_direct(true).await.unwrap_err();
+    room.report_room("spam".to_owned()).await.unwrap_err();
+    room.upload_avatar(&mime::IMAGE_PNG, vec![1, 2, 3], None).await.unwrap_err();
+
+    let named = |text: &str| text.contains(room_id.as_str());
+    for request in server.server().received_requests().await.unwrap() {
+        let path = percent_encoding::percent_decode_str(request.url.as_str()).decode_utf8_lossy();
+        assert!(!named(&path), "{path}");
+        assert!(!named(&String::from_utf8_lossy(&request.body)), "{}", request.url);
+        assert!(!request.url.path().contains("/media/"), "{}", request.url);
+    }
 }
 
 /// A room works when the homeserver tells each user about their own
@@ -768,6 +839,9 @@ async fn test_a_device_nobody_answers_replaces_the_leaf_and_hands_it_back_once_v
     assert_eq!(leaves, both);
     assert_ne!(leaf_key(&alice, &room_id, &bob).await, first);
     assert_eq!(alice.photon().refusals_for_testing(), 0);
+    say(&alice, &room_id, "before the recovery").await;
+    settle(&server, &queue, &[&alice, &bob]).await;
+    assert_eq!(bodies(&bob, &room_id).await, ["before the recovery"]);
     bob.photon().save_snapshots().await.unwrap();
 
     // Bob logs in on a second device while his first is offline. No device
@@ -806,8 +880,17 @@ async fn test_a_device_nobody_answers_replaces_the_leaf_and_hands_it_back_once_v
     assert_eq!(group(&alice, &room_id).await, (start + 1, both.clone()));
     // (The message he tried to send before unlocking never became an
     // event: the device held no key that could sign it as his.)
-    assert_eq!(bodies(&alice, &room_id).await, ["nobody home"]);
+    assert_eq!(bodies(&alice, &room_id).await, ["before the recovery", "nobody home"]);
     assert_eq!(alice.photon().refusals_for_testing(), 0);
+    // Alice gives the new leaf nothing said before it: the recovery key
+    // opens no history (S21). What is said from then on it reads.
+    say(&alice, &room_id, "after the recovery").await;
+    for _ in 0..2 {
+        bob2.photon().resync().await.unwrap();
+        alice.photon().resync().await.unwrap();
+        settle(&server, &queue, &[&alice, &bob2]).await;
+    }
+    assert_eq!(bodies(&bob2, &room_id).await, ["nobody home", "after the recovery"]);
     // The new device was never given the old leaf's signature key, so the
     // new leaf is under a key it generated, which bob's succession key
     // vouches for.
@@ -856,7 +939,7 @@ async fn test_a_device_nobody_answers_replaces_the_leaf_and_hands_it_back_once_v
 /// Both members of a room lose their devices and log in with their recovery
 /// keys, each with no device of their own to ask. Each replaces their leaf,
 /// under a key the other has never heard of, and they still end up in one
-/// group, reading each other.
+/// group, reading each other from then on.
 #[async_test]
 async fn test_two_users_who_both_replace_their_leaves_find_each_other() {
     let server = MatrixMockServer::new().await;
@@ -902,9 +985,15 @@ async fn test_two_users_who_both_replace_their_leaves_find_each_other() {
         current(alice2.photon().export_mls(&room_id).await.unwrap().unwrap()),
         current(bob2.photon().export_mls(&room_id).await.unwrap().unwrap()),
     );
+    // What each said before the other's new leaf was known to it was said
+    // to the leaf that one replaced, and a new line is given nothing said
+    // to the line before it (S21). From here on they read each other.
+    say(&alice2, &room_id, "still there?").await;
+    say(&bob2, &room_id, "yes").await;
+    settle(&server, &queue, &new).await;
     for client in new {
         let seen = bodies(client, &room_id).await;
-        for text in ["anyone there?", "me"] {
+        for text in ["still there?", "yes"] {
             assert!(seen.iter().any(|body| body == text), "{text} missing: {seen:?}");
         }
     }
@@ -1092,6 +1181,30 @@ async fn test_saved_rooms_open_with_the_leafs_key_or_the_succession_key() {
     bob.account().set_account_data_raw(wrap, good.cast_unchecked()).await.unwrap();
     assert_eq!(bob3.photon().restore_rooms().await.unwrap(), 1);
     assert!(bob3.get_room(&room_id).is_some());
+}
+
+/// A user in no room recovers on a new device: its leaf is vouched for by
+/// the succession key all the same, so it publishes KeyPackages and can be
+/// invited.
+#[async_test]
+async fn test_a_recovery_with_no_rooms_can_be_invited() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let store = bob.encryption().secret_storage().create_secret_store().await.unwrap();
+    bob.photon().store_succession_key(&store).await;
+    let recovery_key = store.secret_storage_key();
+
+    let bob2 = signed_device(&server, &bob, vec![&alice], "D3V2").await;
+    let store = bob2.encryption().secret_storage().open_secret_store(&recovery_key).await.unwrap();
+    bob2.photon().recover_with(&store, true).await;
+
+    let room_id = alice.photon().create_room(Some("after")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob2).await;
+    bob2.join_room_by_id(&room_id).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob2]).await;
+    assert!(in_group(&bob2, &room_id).await);
 }
 
 /// Setting up recovery creates the succession key and stores it in secret

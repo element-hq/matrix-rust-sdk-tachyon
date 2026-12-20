@@ -1,6 +1,6 @@
 //! Photon: client-side rooms over encrypted to-device messages.
 
-use crate::{client::Client, error::ClientError};
+use crate::{client::Client, error::ClientError, room::Room};
 
 #[matrix_sdk_ffi_macros::export]
 impl Client {
@@ -10,18 +10,39 @@ impl Client {
     /// With `require_cross_signed_devices`, also sets up cross-signing if the
     /// account has none yet (which needs no interactive auth for a first
     /// upload), since photon then only talks to cross-signed devices.
+    ///
+    /// Returns once the handlers are in place. What needs the server
+    /// (cross-signing, publishing KeyPackages) goes on in the background,
+    /// so a slow or absent network does not hold the app's start up; a
+    /// failure is logged, and [`Self::photon_resync`] publishes again.
     pub async fn photon_enable(
         &self,
         require_cross_signed_devices: bool,
     ) -> Result<(), ClientError> {
+        // (`photon()` registers the handlers.)
         self.inner.photon().set_require_cross_signed_devices(require_cross_signed_devices);
-        if require_cross_signed_devices {
-            self.inner.encryption().bootstrap_cross_signing_if_needed(None).await?;
-        }
-        // Fermion: publish MLS KeyPackages, so this device can be added to
-        // rooms' MLS groups.
-        #[cfg(feature = "experimental-fermion")]
-        self.inner.photon().top_up_key_packages().await.map_err(matrix_sdk::Error::from)?;
+        let client = self.inner.clone();
+        crate::runtime::get_runtime_handle().spawn(async move {
+            if require_cross_signed_devices {
+                // A login bootstraps cross-signing in a task of its own: two
+                // at once upload two identities, and the loser's private keys
+                // are dropped (no master key, so no succession key, so no
+                // rooms).
+                client.encryption().wait_for_e2ee_initialization_tasks().await;
+                if let Err(error) =
+                    client.encryption().bootstrap_cross_signing_if_needed(None).await
+                {
+                    tracing::warn!(?error, "photon: could not set cross-signing up");
+                    return;
+                }
+            }
+            // Fermion: publish MLS KeyPackages, so this device can be added
+            // to rooms' MLS groups.
+            #[cfg(feature = "experimental-fermion")]
+            if let Err(error) = client.photon().top_up_key_packages().await {
+                tracing::warn!(?error, "photon: could not publish key packages");
+            }
+        });
         Ok(())
     }
 
@@ -169,5 +190,23 @@ impl Client {
             let _ = room_id;
             Ok(None)
         }
+    }
+}
+
+#[matrix_sdk_ffi_macros::export]
+impl Room {
+    /// Whether this is a photon room: held by its members' devices, not by
+    /// a homeserver.
+    pub fn is_photon(&self) -> bool {
+        self.inner.is_photon()
+    }
+
+    /// The key agreement this build's MLS groups use, for telling the user
+    /// how a photon room is encrypted; `None` for any other room, and in a
+    /// build without fermion.
+    pub fn photon_key_agreement(&self) -> Option<String> {
+        (self.inner.is_photon() && cfg!(feature = "experimental-fermion")).then(|| {
+            if cfg!(feature = "experimental-hadron-pq") { "X-Wing" } else { "X25519" }.to_owned()
+        })
     }
 }

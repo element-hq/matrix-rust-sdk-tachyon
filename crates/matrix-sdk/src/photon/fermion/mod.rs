@@ -56,6 +56,25 @@ use tracing::warn;
 
 use super::{Error, Photon, Result};
 
+/// A name for something an account keeps or publishes on its server by
+/// name (KeyPackages, account data, secrets): `head` then `tail`, with the
+/// ciphersuite between them where it is not the first one. A build speaks
+/// one ciphersuite and what it keeps is of no use to a build of another, so
+/// each has its own names and neither is ever handed the other's.
+#[cfg(not(feature = "experimental-hadron-pq"))]
+macro_rules! suite_name {
+    ($head:literal, $tail:literal) => {
+        concat!($head, $tail)
+    };
+}
+#[cfg(feature = "experimental-hadron-pq")]
+macro_rules! suite_name {
+    ($head:literal, $tail:literal) => {
+        concat!($head, ".xwing", $tail)
+    };
+}
+pub(crate) use suite_name;
+
 /// The one ciphersuite fermion speaks.
 #[cfg(not(feature = "experimental-hadron-pq"))]
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
@@ -178,6 +197,14 @@ pub(crate) struct Epochs {
     /// resolved by our next commit; retired like the past.
     #[serde(default)]
     tainted: Vec<(DmlsEpoch, u64)>,
+    /// Why each tainted epoch's branch was refused, as far as a later
+    /// commit's mending it goes ([`member::judge`]). None kept: a branch
+    /// refused only on what the room's state said then.
+    // Added here, in the middle, on 2026-12-17: what was saved before
+    // that is read as [`EpochsBefore`] (the fields are kept as
+    // MessagePack, by position). The next new field goes last.
+    #[serde(default)]
+    taints: Vec<(DmlsEpoch, member::Taint)>,
     applied: Vec<OwnedEventId>,
     /// Who authored the commit that started each recent epoch (a fork is
     /// resolved by the author of its lowest extremity) and the epoch's name
@@ -256,6 +283,81 @@ pub(crate) struct Epochs {
     pub(crate) moved: Vec<(DmlsEpoch, Vec<u8>)>,
 }
 
+/// [`Epochs`] as builds before 2026-12-17 saved it: without `taints`.
+#[derive(Serialize, Deserialize)]
+struct EpochsBefore {
+    current: DmlsEpoch,
+    siblings: Vec<DmlsEpoch>,
+    past: Vec<(DmlsEpoch, u64)>,
+    #[serde(default)]
+    tainted: Vec<(DmlsEpoch, u64)>,
+    applied: Vec<OwnedEventId>,
+    #[serde(default)]
+    started: Vec<(DmlsEpoch, OwnedUserId, String)>,
+    #[serde(default)]
+    parents: Vec<(DmlsEpoch, DmlsEpoch)>,
+    #[serde(default)]
+    opened: Vec<(DmlsEpoch, OwnedEventId)>,
+    #[serde(default)]
+    refused: Vec<Refused>,
+    #[serde(default)]
+    resolved: Vec<DmlsEpoch>,
+    #[serde(default)]
+    rulings: Vec<Ruled>,
+    #[serde(default)]
+    equivocated: bool,
+    #[serde(default)]
+    waited: bool,
+    #[serde(default)]
+    log_parked: bool,
+    #[serde(default)]
+    vanilla: bool,
+    #[serde(default)]
+    unaccepted: Vec<Vec<u8>>,
+    #[serde(default)]
+    external: Vec<DmlsEpoch>,
+    #[serde(default)]
+    moved: Vec<(DmlsEpoch, Vec<u8>)>,
+}
+
+impl From<EpochsBefore> for Epochs {
+    fn from(b: EpochsBefore) -> Self {
+        Epochs {
+            current: b.current,
+            siblings: b.siblings,
+            past: b.past,
+            tainted: b.tainted,
+            taints: Vec::new(),
+            applied: b.applied,
+            started: b.started,
+            parents: b.parents,
+            opened: b.opened,
+            refused: b.refused,
+            resolved: b.resolved,
+            rulings: b.rulings,
+            equivocated: b.equivocated,
+            waited: b.waited,
+            log_parked: b.log_parked,
+            vanilla: b.vanilla,
+            unaccepted: b.unaccepted,
+            external: b.external,
+            moved: b.moved,
+        }
+    }
+}
+
+/// The storage index and every room's epochs, as saved: by this build, or
+/// by one from before `taints` (whose `started`, never empty, does not
+/// read as the list of event ids this build has in its place).
+type Index = Vec<(Vec<u8>, Vec<u8>)>;
+fn read_index(blob: &[u8]) -> Result<(Index, Vec<(OwnedRoomId, Epochs)>)> {
+    rmp_serde::from_slice(blob).or_else(|error| {
+        let (index, held): (Index, Vec<(OwnedRoomId, EpochsBefore)>) =
+            rmp_serde::from_slice(blob).map_err(|_| Error::Mls(error.to_string()))?;
+        Ok((index, held.into_iter().map(|(room, epochs)| (room, epochs.into())).collect()))
+    })
+}
+
 /// A verified ruling, as [`Epochs::rulings`] keeps it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Ruled {
@@ -294,6 +396,7 @@ impl Epochs {
             siblings: Vec::new(),
             past: Vec::new(),
             tainted: Vec::new(),
+            taints: Vec::new(),
             applied: Vec::new(),
             refused: Vec::new(),
             resolved: Vec::new(),
@@ -516,6 +619,20 @@ impl Epochs {
 
     pub(crate) fn is_tainted(&self, epoch: &DmlsEpoch) -> bool {
         self.tainted.iter().any(|(t, _)| t == epoch)
+    }
+
+    /// Why the branch of the tainted `epoch` was refused.
+    pub(crate) fn taint_of(&self, epoch: &DmlsEpoch) -> member::Taint {
+        self.taints.iter().find(|(t, _)| t == epoch).map(|(_, why)| why.clone()).unwrap_or_default()
+    }
+
+    /// Record why the branch of the tainted `epoch` was refused.
+    pub(crate) fn note_taint(&mut self, epoch: DmlsEpoch, why: member::Taint) {
+        let tainted = &self.tainted;
+        self.taints.retain(|(t, _)| *t != epoch && tainted.iter().any(|(held, _)| held == t));
+        if why != member::Taint::default() {
+            self.taints.push((epoch, why));
+        }
     }
 
     pub(crate) fn note_refused(
@@ -956,6 +1073,18 @@ impl Mls {
         }
     }
 
+    /// A group is held only in the ciphersuite this build makes its own
+    /// in: a ticket, a Welcome or a sibling's rows for another would have
+    /// us in a room weaker (or other) than the one we tell the user of,
+    /// under names that say otherwise (`suite_name!`).
+    pub(crate) fn right_suite(group: &DmlsGroup) -> Result<()> {
+        if group.ciphersuite() == CIPHERSUITE {
+            Ok(())
+        } else {
+            Err(mls_err("a group of another ciphersuite than this build's"))
+        }
+    }
+
     /// Keep a group we just created or joined, at the epoch it is in.
     pub(crate) fn track(
         &mut self,
@@ -966,6 +1095,10 @@ impl Mls {
         opened: Option<&EventId>,
     ) -> Result<()> {
         let epoch = group.derive_epoch_id(self.provider.crypto()).map_err(mls_err)?;
+        if let Err(error) = Self::right_suite(&group) {
+            let _ = self.provider.storage.storage_provider_for_epoch(epoch).delete_epoch_data();
+            return Err(error);
+        }
         compact(&self.provider, &mut group, &epoch)?;
         shared::sync_slot(&self.provider, &mut group, self.shared.as_deref());
         self.epochs.insert(room_id.to_owned(), Epochs::new(epoch, author, name, opened));
@@ -1013,7 +1146,7 @@ impl Mls {
             return Ok(true);
         }
         let behind = self.groups.get(room_id).is_some_and(|ours| ours.epoch() > group.epoch());
-        if held.left(&epoch) || behind {
+        if held.left(&epoch) || behind || Self::right_suite(&group).is_err() {
             let _ = self.provider.storage.storage_provider_for_epoch(epoch).delete_epoch_data();
             return Ok(true);
         }
@@ -1384,6 +1517,15 @@ pub(crate) struct State {
     /// A login with the recovery key that is asking our devices to let it
     /// in, before it replaces our leaf ([`shared::Entering`]).
     pub(crate) entering: std::sync::Mutex<Option<shared::Entering>>,
+    /// Devices of ours that showed this one our leaf under a line our
+    /// succession key vouches for (`on_entered`, `on_returned`): their
+    /// say-so lets this device into the device group they named
+    /// (`own_admit`) and nothing else. Not local trust, which lets a
+    /// device into ours (`admit_verified`): an old key of the line shows
+    /// as much, and a removed device may hold one.
+    // ponytail: in memory, so a join that fails is asked for again after
+    // a restart; keep it with the device group's id if that shows.
+    pub(crate) vouched: std::sync::Mutex<std::collections::HashSet<ruma::OwnedDeviceId>>,
     /// The homeservers whose keys we asked for this session, to judge
     /// their witnesses by ([`WITNESS_KEYS`]).
     pub(crate) witness_asked: std::sync::Mutex<BTreeSet<OwnedServerName>>,
@@ -1449,6 +1591,7 @@ impl Default for State {
             leaf_key_life_ms: AtomicU64::new(shared::LEAF_KEY_LIFE_MS),
             leaf_key_grace_ms: AtomicU64::new(shared::LEAF_KEY_GRACE_MS),
             entering: Default::default(),
+            vouched: Default::default(),
             witness_asked: Default::default(),
             enter_wait_ms: AtomicU64::new(shared::ENTER_WAIT_MS),
             delayed: Default::default(),
@@ -1689,6 +1832,13 @@ impl Identity {
         let by = self.succession_key.as_ref().map(|by| &by.key);
         self.recovery > old.recovery && old.pin().is_none_or(|pin| Some(&pin.key) == by)
     }
+}
+
+/// The first key of the line a shared leaf's identity (JSON) is on: the
+/// same however often the leaf's own devices move it to a new key, and
+/// another's for a line a recovery started.
+pub(crate) fn line_of(identity: &str) -> Option<String> {
+    serde_json::from_str::<Identity>(identity).ok()?.cert.map(|cert| cert.key)
 }
 
 /// Whether a user's shared leaf may give way to `new` where the tree has
@@ -2639,9 +2789,7 @@ impl Photon {
         let store = self.client.state_store();
         let (storage, epochs) = match store.get_custom_value(INDEX_KEY).await? {
             Some(blob) => {
-                type Index = Vec<(Vec<u8>, Vec<u8>)>;
-                let (index, held): (Index, Vec<(OwnedRoomId, Epochs)>) =
-                    rmp_serde::from_slice(&blob).map_err(|e| Error::Mls(e.to_string()))?;
+                let (index, held) = read_index(&blob)?;
                 let mut rows = Vec::with_capacity(index.len());
                 for (partition, key) in index {
                     if let Some(value) = store.get_custom_value(&row_key(&partition, &key)).await? {
@@ -2743,7 +2891,11 @@ impl Photon {
             return false;
         }
         let Some(room) = self.client.get_room(room_id) else { return false };
-        if room.room_type().is_none_or(|kind| kind.as_str() != shared::DEVICES_TYPE) {
+        // A photon room: its type and creator are then the DAG's, not a
+        // server's word.
+        if !room.is_photon()
+            || room.room_type().is_none_or(|kind| kind.as_str() != shared::DEVICES_TYPE)
+        {
             return false;
         }
         // Not one somebody else made and asked us into.
@@ -3002,6 +3154,44 @@ mod tests {
         let mut held = Epochs::new(ep(1), alice, "a", None);
         held.note_external(ep(1));
         assert_eq!(welcomed(&mut held), (ep(1), vec![ep(2)]));
+    }
+
+    /// What a build from before `taints` saved is read, with what this
+    /// one saves.
+    #[test]
+    fn test_epochs_saved_before_taints_are_read() {
+        let alice = ruma::user_id!("@alice:example.org");
+        let room = ruma::owned_room_id!("!r:example.org");
+        let mut now = Epochs::new(DmlsEpoch(vec![1]), alice, "a", None);
+        now.applied.push(ruma::owned_event_id!("$applied"));
+        let before: EpochsBefore =
+            serde_json::from_value(serde_json::to_value(&now).unwrap()).unwrap();
+        let index: Index = vec![(vec![1], vec![2])];
+        for blob in [
+            rmp_serde::to_vec(&(&index, vec![(&room, &before)])).unwrap(),
+            rmp_serde::to_vec(&(&index, vec![(&room, &now)])).unwrap(),
+        ] {
+            let (read, held) = read_index(&blob).unwrap();
+            assert_eq!(read, index);
+            assert_eq!((held.len(), &held[0].0), (1, &room));
+            assert_eq!(held[0].1.applied, now.applied);
+            assert_eq!(held[0].1.started, now.started);
+        }
+    }
+
+    /// What a build before the last field was added saved still reads:
+    /// the fields are kept by position, so only the last may be missing.
+    #[test]
+    fn test_epochs_saved_without_the_last_field_are_read() {
+        let alice = ruma::user_id!("@alice:example.org");
+        let ep = |id: u8| DmlsEpoch(vec![id]);
+        let mut saved = rmp_serde::to_vec(&Epochs::new(ep(1), alice, "a", None)).unwrap();
+        // An array of 16 fields or more (0xdc, its length), ending in an
+        // empty list (0x90).
+        assert_eq!((saved[0], saved.pop()), (0xdc, Some(0x90)));
+        saved[2] -= 1;
+        let read: Epochs = rmp_serde::from_slice(&saved).unwrap();
+        assert_eq!(read.current, ep(1));
     }
 
     /// G9: a branch and the commit that resolves it leave the same

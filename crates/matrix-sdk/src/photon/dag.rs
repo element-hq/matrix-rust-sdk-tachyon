@@ -1185,7 +1185,10 @@ impl RoomDag {
     }
 
     /// The state-DAG ancestors of `heads`, themselves included.
-    fn state_ancestors(&self, heads: &[OwnedEventId]) -> Result<HashSet<OwnedEventId>, DagError> {
+    pub(crate) fn state_ancestors(
+        &self,
+        heads: &[OwnedEventId],
+    ) -> Result<HashSet<OwnedEventId>, DagError> {
         let mut seen: HashSet<OwnedEventId> = HashSet::new();
         let mut stack: Vec<OwnedEventId> = heads.to_vec();
         while let Some(id) = stack.pop() {

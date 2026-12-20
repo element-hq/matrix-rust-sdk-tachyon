@@ -2976,24 +2976,31 @@ impl Room {
             None
         };
 
+        // A photon room has no `m.room.encryption` event, and its media goes
+        // to a media repository all the same.
+        #[cfg(feature = "experimental-photon")]
+        let photon = self.is_photon();
+        #[cfg(not(feature = "experimental-photon"))]
+        let photon = false;
         #[cfg(feature = "e2e-encryption")]
-        let (media_source, thumbnail) = if self.latest_encryption_state().await?.is_encrypted() {
-            self.client
-                .upload_encrypted_media_and_thumbnail(&data, thumbnail, send_progress)
-                .await?
-        } else {
-            self.client
-                .media()
-                .upload_plain_media_and_thumbnail(
-                    content_type,
-                    // TODO: get rid of this clone; wait for Ruma to use `Bytes`
-                    // or something similar.
-                    data.clone(),
-                    thumbnail,
-                    send_progress,
-                )
-                .await?
-        };
+        let (media_source, thumbnail) =
+            if photon || self.latest_encryption_state().await?.is_encrypted() {
+                self.client
+                    .upload_encrypted_media_and_thumbnail(&data, thumbnail, send_progress)
+                    .await?
+            } else {
+                self.client
+                    .media()
+                    .upload_plain_media_and_thumbnail(
+                        content_type,
+                        // TODO: get rid of this clone; wait for Ruma to use `Bytes`
+                        // or something similar.
+                        data.clone(),
+                        thumbnail,
+                        send_progress,
+                    )
+                    .await?
+            };
 
         #[cfg(not(feature = "e2e-encryption"))]
         let (media_source, thumbnail) = self
@@ -3272,6 +3279,12 @@ impl Room {
         info: Option<avatar::ImageInfo>,
     ) -> Result<send_state_event::v3::Response> {
         self.ensure_room_joined()?;
+        // The avatar event has no place for an encrypted file, and a file
+        // in the clear is the server's to read.
+        #[cfg(feature = "experimental-photon")]
+        if self.is_photon() {
+            return Err(crate::HttpError::Photon("no avatar in a photon room".into()).into());
+        }
 
         let upload_response = self.client.media().upload(mime, data, None).await?;
         let mut info = info.unwrap_or_default();
@@ -3616,6 +3629,28 @@ impl Room {
         txn_id: Option<OwnedTransactionId>,
     ) -> HttpResult<redact_event::v3::Response> {
         let txn_id = txn_id.unwrap_or_else(TransactionId::new);
+        // A photon room is not on the server: the redaction is an event of
+        // the room like any other.
+        #[cfg(feature = "experimental-photon")]
+        if self.is_photon() {
+            let mut content = serde_json::json!({ "redacts": event_id });
+            if let Some(reason) = reason {
+                content["reason"] = reason.into();
+            }
+            let event_id = self
+                .client
+                .photon()
+                .send_event_with_txn(
+                    self.room_id(),
+                    "m.room.redaction",
+                    None,
+                    &content,
+                    Some(&txn_id),
+                )
+                .await
+                .map_err(|error| crate::HttpError::Photon(error.to_string()))?;
+            return Ok(redact_event::v3::Response::new(event_id));
+        }
         let request = assign!(
             redact_event::v3::Request::new(self.room_id().to_owned(), event_id.to_owned(), txn_id),
             { reason: reason.map(ToOwned::to_owned) }
@@ -3949,20 +3984,19 @@ impl Room {
             return Err(Error::InsufficientData);
         };
 
-        let sender_member = if let Some(member) =
-            self.get_member_no_sync(member.event().sender()).await?
-        {
-            // If the sender room member info is already available, return it
-            Some(member)
-        } else if self.are_members_synced() {
-            // The room members are synced and we couldn't find the sender info
-            None
-        } else if self.sync_members().await.is_ok() {
-            // Try getting the sender room member info again after syncing
-            self.get_member_no_sync(member.event().sender()).await?
-        } else {
-            None
-        };
+        let sender_member =
+            if let Some(member) = self.get_member_no_sync(member.event().sender()).await? {
+                // If the sender room member info is already available, return it
+                Some(member)
+            } else if self.are_members_synced() {
+                // The room members are synced and we couldn't find the sender info
+                None
+            } else if self.sync_members().await.is_ok() {
+                // Try getting the sender room member info again after syncing
+                self.get_member_no_sync(member.event().sender()).await?
+            } else {
+                None
+            };
 
         Ok(RoomMemberWithSenderInfo { room_member: member, sender_info: sender_member })
     }
@@ -4007,6 +4041,11 @@ impl Room {
         }
 
         self.client.base_client().forget_room(room_id).await?;
+
+        #[cfg(feature = "experimental-photon")]
+        if is_photon {
+            self.client.photon().forget_dag(room_id).await?;
+        }
 
         if let Some(event_cache) = self.client.event_cache() {
             event_cache.forget_room(room_id).await?;

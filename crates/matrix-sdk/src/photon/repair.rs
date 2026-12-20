@@ -75,7 +75,11 @@ impl Photon {
                     reply: false,
                 },
             };
-            self.send_sync_to_users(&users, &content).await?;
+            // One room's members out of reach must not keep the heads of
+            // the rest from being announced.
+            if let Err(error) = self.send_sync_to_users(&users, &content).await {
+                warn!(%room_id, ?error, "photon: could not announce our heads");
+            }
         }
         #[cfg(feature = "experimental-fermion")]
         if let Err(error) = self.save_snapshots().await {
@@ -293,6 +297,9 @@ impl Photon {
             // nothing else until the room says they are a member.
             #[cfg(feature = "experimental-fermion")]
             if !unknown.is_empty() && self.hadron(room_id).await {
+                // A few at a time: they are not known to be anyone.
+                let mut unknown = unknown;
+                unknown.truncate(16);
                 self.request_missing(room_id, device, unknown).await?;
                 return Ok(Ingested::Accepted);
             }
@@ -419,7 +426,10 @@ impl Photon {
         let deferred = {
             let mut asking = self.state().asking.lock().await;
             let key = (room_id.to_owned(), device.asked_as().to_owned());
-            if continued {
+            // (Only a chunk that brought something: empty ones would
+            // let anyone hold the room's one ask for as long as they sent
+            // them.)
+            if continued && received > 0 {
                 if let Some(a) = asking.get_mut(&key) {
                     a.at = ruma::time::Instant::now();
                 }

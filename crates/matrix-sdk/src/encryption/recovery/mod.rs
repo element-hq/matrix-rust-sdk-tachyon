@@ -575,6 +575,9 @@ impl Recovery {
             store.export_secrets().await?;
         }
 
+        // Hadron: as in [`Self::recover`].
+        #[cfg(feature = "experimental-hadron")]
+        self.client.photon().recover_with(&store, false).await;
         self.update_recovery_state().await?;
 
         Ok(())

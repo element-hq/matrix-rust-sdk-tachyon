@@ -387,6 +387,10 @@ impl SlidingSyncResponseProcessor {
         requested_required_states: &RequestedRequiredStates,
         state_store_guard: &MutexGuard<'_, ()>,
     ) -> Result<()> {
+        #[cfg(feature = "experimental-photon")]
+        let stripped = self.client.without_photon_rooms(response);
+        #[cfg(feature = "experimental-photon")]
+        let response = stripped.as_ref().unwrap_or(response);
         subscribe_to_room_latest_events(&self.client, response.rooms.keys()).await;
 
         let previously_joined_rooms = self

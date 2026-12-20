@@ -1221,6 +1221,18 @@ impl SqliteObjectStateStoreExt for SqliteAsyncConn {
     }
 }
 
+impl SqliteStateStore {
+    /// A custom value as it was set: decrypted, or as stored if it was
+    /// written before custom values were encrypted.
+    fn decode_custom_value(&self, value: Vec<u8>) -> Vec<u8> {
+        match self.decode_value(&value) {
+            Ok(decoded) => decoded.into_owned(),
+            Err(_) => value,
+        }
+    }
+}
+
+
 #[async_trait]
 impl StateStore for SqliteStateStore {
     type Error = Error;
@@ -2114,14 +2126,18 @@ impl StateStore for SqliteStateStore {
             .collect()
     }
 
+    // Custom values are encrypted like the rest where the store has a
+    // key: hadron keeps its MLS key material in them. A value written
+    // before they were is read as it is.
     async fn get_custom_value(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.read().await?.get_kv_blob(self.encode_custom_key(key)).await
+        let value = self.read().await?.get_kv_blob(self.encode_custom_key(key)).await?;
+        Ok(value.map(|value| self.decode_custom_value(value)))
     }
 
     async fn set_custom_value_no_read(&self, key: &[u8], value: Vec<u8>) -> Result<()> {
         let conn = self.write().await?;
         let key = self.encode_custom_key(key);
-        conn.set_kv_blob(key, value).await?;
+        conn.set_kv_blob(key, self.encode_value(value)?).await?;
         Ok(())
     }
 
@@ -2129,8 +2145,8 @@ impl StateStore for SqliteStateStore {
         let conn = self.write().await?;
         let key = self.encode_custom_key(key);
         let previous = conn.get_kv_blob(key.clone()).await?;
-        conn.set_kv_blob(key, value).await?;
-        Ok(previous)
+        conn.set_kv_blob(key, self.encode_value(value)?).await?;
+        Ok(previous.map(|value| self.decode_custom_value(value)))
     }
 
     async fn remove_custom_value(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -2140,7 +2156,7 @@ impl StateStore for SqliteStateStore {
         if previous.is_some() {
             conn.delete_kv_blob(key).await?;
         }
-        Ok(previous)
+        Ok(previous.map(|value| self.decode_custom_value(value)))
     }
 
     async fn remove_room(&self, room_id: &RoomId) -> Result<()> {
@@ -2889,6 +2905,26 @@ mod encrypted_tests {
         Ok(SqliteStateStore::open(tmpdir_path.to_str().unwrap(), Some("default_test_password"))
             .await
             .unwrap())
+    }
+
+    /// A custom value is not readable in the file of a store with a key,
+    /// and one written before they were encrypted is still read.
+    #[async_test]
+    async fn test_custom_values_are_encrypted() {
+        use crate::state_store::SqliteObjectStateStoreExt;
+
+        let path = new_state_store_workspace();
+        let store =
+            SqliteStateStore::open(path.to_str().unwrap(), Some("default_test_password")).await.unwrap();
+        store.set_custom_value(b"secret", b"key material".to_vec()).await.unwrap();
+        assert_eq!(store.get_custom_value(b"secret").await.unwrap().unwrap(), b"key material");
+        let key = store.encode_custom_key(b"secret");
+        let conn = store.write().await.unwrap();
+        let raw = conn.get_kv_blob(key).await.unwrap().unwrap();
+        assert_ne!(raw, b"key material");
+        conn.set_kv_blob(store.encode_custom_key(b"old"), b"as before".to_vec()).await.unwrap();
+        drop(conn);
+        assert_eq!(store.get_custom_value(b"old").await.unwrap().unwrap(), b"as before");
     }
 
     /// The two passphrase methods are interchangeable in both directions.

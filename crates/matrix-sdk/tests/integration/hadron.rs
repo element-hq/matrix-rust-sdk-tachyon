@@ -806,3 +806,32 @@ async fn test_the_group_follows_the_room_under_any_schedule() {
         }
     }
 }
+
+/// The inviter's own timeline shows the invite it sent.
+#[async_test]
+async fn test_an_invite_shows_in_the_inviters_timeline() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = pair(&server, &queue).await;
+    for client in [&alice, &bob] {
+        client.photon().top_up_key_packages().await.unwrap();
+    }
+    let room_id = alice.photon().create_room(Some("hadron")).await.unwrap();
+    let room = alice.get_room(&room_id).unwrap();
+    room.invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    alice.photon().flush_for_testing().await;
+
+    let (cache, _) = alice.event_cache().unwrap().room(&room_id).await.unwrap();
+    let shown: Vec<_> = cache
+        .subscribe()
+        .await
+        .unwrap()
+        .0
+        .iter()
+        .filter_map(|event| {
+            let value = event.raw().deserialize_as::<serde_json::Value>().ok()?;
+            Some((value["type"].to_string(), value["content"]["membership"].to_string()))
+        })
+        .collect();
+    assert!(shown.iter().any(|(_, membership)| membership == "\"invite\""), "{shown:?}");
+}
