@@ -485,7 +485,7 @@ impl Photon {
                     "no device of ours has let this one in (`admit_device`)".into(),
                 ));
             }
-            if !group.members().all(|m| wanted.accepts(&m.credential, &m.signature_key)) {
+            if !group.members().all(|m| wanted.accepts_in_tree(&m.credential, &m.signature_key)) {
                 let _ = mls
                     .provider
                     .storage

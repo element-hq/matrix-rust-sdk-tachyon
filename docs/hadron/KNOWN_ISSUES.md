@@ -61,21 +61,28 @@ It is bounded by how long receivers hold the old epoch, which the removed
 device could read and write while it was a member. Retiring the epochs
 from before a sibling's removal sooner would narrow it; not built.
 
-## 2. Open: rooms of a leaf per device
 
-Hadron without the shared leaf. A deployment that cares about a dumped
-device should use the shared leaf, which exists to close these.
+**A tree taken whole is judged by the joiner's state now.** A leaf in
+a tree a device takes whole (a ticket's, a Welcome's, a sibling's)
+must follow the leaf the member events name for its user, as a leaf a
+commit adds must (G6, `accepts_in_tree`). A commit is judged by the
+state where it sits, so every member judges it alike; a tree by the
+joiner's state when it takes it, which only the joiner need agree
+with. So a ticket made before a user's leaf moved, taken by a joiner
+whose state already names the new key, is refused, and the joiner asks
+for another. And a joiner whose state names no leaf for a user yet
+(their member event has not arrived) asks only that the leaf verify
+under their master key, as before.
 
-- **A device dumped once can come back at any time** by external commit
-  as itself: its MLS signer and its identity are static, and an external
-  commit is authorised by the leaf's signature alone. Only logging the
-  device out closes it. (Reasoned from the protocol; no test.)
-- **Every verified device holds the self-signing seed**, from which the
-  event signing key and the key of the saved rooms derive. A dumped
-  device forges the user's events and reads the saved rooms (all room
-  state history, no message content) until cross-signing is reset.
-
-## 3. Open: the shared leaf
+**A late Welcome onto a live fork is dropped too.** A device that
+holds a room's group drops a Welcome for an epoch it knows the room
+left, or whose MLS epoch number is below its own group's (G7). The
+second half is by number alone, so a Welcome onto an honest fork that
+started before the device's branch moved on is dropped as well. If
+that fork wins, the device comes back by a ticket, as one that never
+got the Welcome does. A device that holds no group for the room takes
+any Welcome it can open: that is an ordinary join into an old epoch,
+and the fork rule orders it.
 
 **Locators are self-asserted.** A member who lists another user's mxid
 among its own locators writes events "for" them, makes them count as
