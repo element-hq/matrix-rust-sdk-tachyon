@@ -107,6 +107,56 @@ impl Photon {
         Ok(())
     }
 
+    /// Send a chunk of the events a peer asked for, and say which of them
+    /// went. Where users share a leaf, messages (events that are neither
+    /// state nor commits) go only as an MLS message of an epoch the asker
+    /// holds (`theirs`), as they first did: with no such epoch they are
+    /// not sent, and the asker asks again once it shares one. State and
+    /// commits, which are how it gets to share one, are sealed as before.
+    async fn send_answer(
+        &self,
+        device: &Peer,
+        asker: &UserId,
+        room_id: &RoomId,
+        theirs: &[ruma::serde::Base64],
+        events: Vec<PduWire>,
+        more: bool,
+        continued: bool,
+    ) -> Result<Vec<PduWire>> {
+        #[cfg(feature = "experimental-fermion")]
+        if self.shared_in(room_id).await {
+            let (open, messages): (Vec<_>, Vec<_>) = events.into_iter().partition(|e| {
+                e.state_key.is_some() || e.event_type == super::fermion::arbiter::COMMIT_TYPE
+            });
+            let mut sent = open.clone();
+            if !messages.is_empty() {
+                let body = SyncBody::Events { events: messages.clone(), more, continued: true };
+                let content = PhotonSyncContent { room_id: room_id.to_owned(), body };
+                match self.answer_by_ratchet(room_id, asker, theirs, &content).await {
+                    Ok(true) => sent.extend(messages),
+                    Ok(false) => {
+                        warn!(%room_id, %asker, count = messages.len(), "photon: messages not re-sent: the asker holds no epoch we hold");
+                    }
+                    Err(error) => {
+                        warn!(%room_id, %asker, count = messages.len(), %error, "photon: messages not re-sent: could not encrypt for an epoch the asker holds");
+                    }
+                }
+            }
+            // Last, and even if empty: it ends the chunk.
+            self.send_sync(device, room_id, SyncBody::Events { events: open, more, continued })
+                .await?;
+            return Ok(sent);
+        }
+        let _ = (asker, theirs);
+        self.send_sync(
+            device,
+            room_id,
+            SyncBody::Events { events: events.clone(), more, continued },
+        )
+        .await?;
+        Ok(events)
+    }
+
     /// Our MLS epoch extremities for a heads announcement; none without
     /// fermion.
     async fn epoch_heads(&self, room_id: &RoomId) -> Vec<EpochHead> {
@@ -178,7 +228,7 @@ impl Photon {
             SyncBody::Heads { heads, epochs, reply } => {
                 self.on_heads(&room_id, &sender, &device, heads, epochs, reply).await
             }
-            SyncBody::GetMissing { mut want, have, parked } => {
+            SyncBody::GetMissing { mut want, have, parked, epochs } => {
                 // The room knows the asker by its member id.
                 let reader = self.member_in(&room_id, &sender).await?;
                 if !self.is_member(&room_id, &sender).await? {
@@ -209,16 +259,21 @@ impl Photon {
                 debug!(%room_id, to = %sender, count, chunks = chunks.len(), more, "photon: answering get_missing");
                 let last = chunks.len().saturating_sub(1);
                 if chunks.is_empty() {
-                    let body = SyncBody::Events { events: Vec::new(), more, continued: false };
-                    self.send_sync(&device, &room_id, body).await?;
+                    self.send_answer(&device, &sender, &room_id, &epochs, Vec::new(), more, false)
+                        .await?;
                 }
                 for (i, events) in chunks.into_iter().enumerate() {
-                    let body =
-                        SyncBody::Events { events: events.clone(), more, continued: i < last };
-                    let (sent, direct) =
-                        super::delivery::watch(self.send_sync(&device, &room_id, body)).await;
-                    sent?;
-                    self.note_given(&sender, &events, direct.contains(&sender)).await;
+                    let (sent, direct) = super::delivery::watch(self.send_answer(
+                        &device,
+                        &sender,
+                        &room_id,
+                        &epochs,
+                        events,
+                        more,
+                        i < last,
+                    ))
+                    .await;
+                    self.note_given(&sender, &sent?, direct.contains(&sender)).await;
                 }
                 Ok(Ingested::Accepted)
             }
@@ -680,7 +735,8 @@ impl Photon {
             .map(|p| p.event_id.clone())
             .collect();
         debug!(%room_id, peer = %device.user_id(), device = %device.device_id(), ?want, have = have.len(), parked = parked.len(), "photon: asking for missing events");
-        self.send_sync(device, room_id, SyncBody::GetMissing { want, have, parked }).await
+        let epochs = self.epoch_heads(room_id).await.into_iter().map(|head| head.epoch).collect();
+        self.send_sync(device, room_id, SyncBody::GetMissing { want, have, parked, epochs }).await
     }
 
     /// Test access: ask the device `device` of ours for `room_id`.

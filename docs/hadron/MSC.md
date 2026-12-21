@@ -309,9 +309,15 @@ A message can be sealed to one of three keys:
   hour and keeps for a day, in memory only. A device gives its current
   reply key as `reply_to` in every sealed message and, as
   `io.element.hadron.reply_to`, inside the MLS plaintext of every room
-  message. Answers (events, a room's state, a ticket) are sealed to the
-  asker's reply key. An answer that arrives after the key is gone cannot
-  be opened, and is asked for again.
+  message. Answers (state and commit events, a room's state, a ticket)
+  are sealed to the asker's reply key. An answer that arrives after the
+  key is gone cannot be opened, and is asked for again.
+- **Messages asked for again** are sealed to neither. `get_missing`
+  carries `epochs`, the asker's epoch extremities, and events that are
+  neither state nor commits are answered only as an MLS application
+  message (type `org.matrix.experimental.photon.v1.sync`, body `events`) of one of those epochs
+  that the answerer can send in. With none, they are left out and the
+  asker asks again later.
 - **The init key of a KeyPackage**: for an invite and a Welcome (§6).
 
 Hadron adds these bodies to photon's sync message:
@@ -613,7 +619,8 @@ newer one (§3).
 - **Messages sealed to the inbox key** are not forward secret until the
   leaf's key is dropped: up to a week in use, then 30 days kept (§2.3).
   They carry event ids and control messages, never message content.
-  Answers go to reply keys, which last a day.
+  Answers go to reply keys, which last a day; message events asked for
+  again go only by the group's own ratchet.
 - **Messages between a user's own devices** (§4.1) are sealed to one
   static key, so they are not forward secret, and a device that was
   logged out could read any that reached it.

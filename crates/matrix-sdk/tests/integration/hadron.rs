@@ -873,13 +873,14 @@ async fn test_a_split_longer_than_retirement_waits_for_the_next_commit() {
     }
     assert_eq!((&heads(&alice).await, &heads(&bob).await), (&a, &b));
 
-    // What bob says is not read as it arrives, and comes by repair.
+    // What bob says is not read as it arrives, and is not re-sent either:
+    // a message is re-sent only under an epoch both hold.
     let text = RoomMessageEventContent::text_plain("one");
     bob.get_room(&room_id).unwrap().send(text).await.unwrap();
     settle(&server, &queue, &[&alice, &bob]).await;
     assert!(bodies(&alice, &room_id).await.is_empty());
     round().await;
-    assert_eq!(bodies(&alice, &room_id).await, ["one"]);
+    assert!(bodies(&alice, &room_id).await.is_empty());
     assert_eq!((&heads(&alice).await, &heads(&bob).await), (&a, &b));
 
     // Alice commits again: bob never held the epoch that commit is built

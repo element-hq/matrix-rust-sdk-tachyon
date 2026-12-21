@@ -461,7 +461,16 @@ private half does (they share them, §6.2). **built**
   a way into its group) is sealed not to the inbox key but to a *reply
   key* the asker gave in its request: made fresh every hour, kept a
   day, in memory only. An answer that comes after that, or after a
-  restart, cannot be opened and is asked for again. What is sealed to
+  restart, cannot be opened and is asked for again. Messages (events
+  that are neither state nor commits) are not sealed at all: they are
+  re-sent only as an MLS message of an epoch the asker said it holds
+  (its request lists its extremities) and the answerer can send in, as
+  they first went. With no such epoch they are not re-sent, and the
+  asker asks again once it shares one: state and commits, which are how
+  it comes to share one, still go to the reply key. So no message is
+  ever under a key weaker than the group's. **built**; **shortcut**: a
+  member cut off for longer than epochs are kept reads nothing said
+  meanwhile until the groups are one again (§5). What is sealed to
   the inbox key itself is heads, requests and a joiner's commit: ids
   and control, no message content. The leaf's key, which the inbox key
   comes from, is changed once it has signed for a week (by the device

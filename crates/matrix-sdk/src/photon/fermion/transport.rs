@@ -141,6 +141,46 @@ impl Photon {
         self.encrypt_mls(users, room_id, PhotonEventContent::TYPE, plaintext).await
     }
 
+    /// Send `content` (a repair answer) to `asker` as an MLS message of an
+    /// epoch both hold: ours now if `theirs` names it, else the first of
+    /// `theirs` we hold. False if we hold none of them.
+    pub(crate) async fn answer_by_ratchet(
+        &self,
+        room_id: &RoomId,
+        asker: &ruma::UserId,
+        theirs: &[Base64],
+        content: &crate::photon::transport::PhotonSyncContent,
+    ) -> Result<bool> {
+        let theirs: Vec<DmlsEpoch> =
+            theirs.iter().map(|epoch| DmlsEpoch(epoch.as_bytes().to_vec())).collect();
+        let epoch = self
+            .with_loaded(|mls| {
+                Ok(mls.epochs.get(room_id).and_then(|held| {
+                    theirs
+                        .iter()
+                        .find(|epoch| held.current == **epoch)
+                        .or_else(|| theirs.iter().find(|epoch| held.holds(epoch)))
+                        .cloned()
+                }))
+            })
+            .await?;
+        let Some(epoch) = epoch else { return Ok(false) };
+        let plaintext = Raw::new(content).map_err(crate::Error::from)?.cast_unchecked();
+        let plaintext = self.stamp(plaintext).await?;
+        let users = [asker.to_owned()];
+        let (message, epoch, devices) = self
+            .encrypt_mls_at(
+                &users,
+                room_id,
+                crate::photon::transport::PhotonSyncContent::TYPE,
+                plaintext,
+                Some(&epoch),
+            )
+            .await?;
+        self.send_encrypted(room_id, devices, message, &epoch, None, false).await?;
+        Ok(true)
+    }
+
     /// Encrypt `{type, content}` under the room's current epoch for the
     /// leaves whose users are among `users`.
     async fn encrypt_mls(
@@ -150,12 +190,33 @@ impl Photon {
         event_type: &str,
         plaintext: Raw<AnyMessageLikeEventContent>,
     ) -> Result<(Vec<u8>, DmlsEpoch, BTreeSet<Recipient>)> {
+        self.encrypt_mls_at(users, room_id, event_type, plaintext, None).await
+    }
+
+    /// [`Self::encrypt_mls`] under `at`, an epoch we hold (the current one
+    /// if `None`).
+    async fn encrypt_mls_at(
+        &self,
+        users: &[OwnedUserId],
+        room_id: &RoomId,
+        event_type: &str,
+        plaintext: Raw<AnyMessageLikeEventContent>,
+        at: Option<&DmlsEpoch>,
+    ) -> Result<(Vec<u8>, DmlsEpoch, BTreeSet<Recipient>)> {
         let bytes = serde_json::to_vec(&serde_json::json!({
             "type": event_type,
             "content": plaintext,
         }))?;
+        let at = match at {
+            Some(at) => at.clone(),
+            None => {
+                let current =
+                    self.with_loaded(|mls| Ok(mls.epochs.get(room_id).map(|e| e.current.clone())));
+                current.await?.ok_or_else(|| Error::UnknownRoom(room_id.to_owned()))?
+            }
+        };
         let Some(encrypted) = self
-            .with_group(room_id, |group, provider, signer| {
+            .with_group_at(room_id, &at, |group, provider, signer| {
                 if !group.is_active() {
                     return Err(mls_err("not in the room's group"));
                 }
@@ -473,6 +534,32 @@ impl Photon {
         if event_type == super::shared::LEAF_TYPE {
             let content = serde_json::from_value(content)?;
             return self.on_devices(room_id, &user, &device_id, content).await;
+        }
+        if event_type == crate::photon::transport::PhotonSyncContent::TYPE {
+            // A repair answer: the events we asked for, and nothing else
+            // of repair's, comes this way.
+            let content: crate::photon::transport::PhotonSyncContent =
+                serde_json::from_value(content)?;
+            let crate::photon::transport::SyncBody::Events { events, more, continued } =
+                content.body
+            else {
+                return Ok(Ingested::Dropped("not an answer".into()));
+            };
+            if content.room_id != room_id {
+                return Ok(Ingested::Dropped("answer's room != group's room".into()));
+            }
+            let peer = match reply_to {
+                Some(inbox) => Some(crate::photon::Peer::User {
+                    user: user.clone(),
+                    device: super::SHARED.into(),
+                    inbox,
+                }),
+                None => self.user_peer(room_id, &user).await?,
+            };
+            let Some(peer) = peer else {
+                return Ok(Ingested::Dropped("an answer from nobody the room names".into()));
+            };
+            return self.on_events(room_id, &peer, events, more, continued).await;
         }
         if event_type != PhotonEventContent::TYPE {
             return Ok(Ingested::Dropped("not a photon event".into()));
