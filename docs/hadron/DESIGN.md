@@ -698,7 +698,12 @@ line that names it (§6.3) and put the secret in secret storage;
 `recover_and_reset` carries the same one from the old storage to the
 new. So setting recovery up is what pins a user's leaves, and a recovery
 key reset without the old one (the old succession key is then out of
-reach) pins them to a new one. **built**; tested at the calls those
+reach) pins them to a new one. Where recovery was set up by a client
+that knows nothing of hadron (or holds another ciphersuite, whose
+secrets have other names), secret storage holds no succession key:
+`Recovery::recover` then makes one on the device given the recovery key,
+as `enable` would have, so an account that had recovery before it had
+hadron needs nothing reset. **built**; tested at the calls those
 flows make, not through them (the mock server has no key backup).
 What signs a member's events goes by their member event (§4), and a
 recovery is judged against it where it sits, so pinning sends the member

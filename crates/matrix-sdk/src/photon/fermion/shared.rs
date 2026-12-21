@@ -957,6 +957,10 @@ impl Photon {
     /// key from `store`, take up our rooms, replacing our leaf where no
     /// device of ours gives it to us. The succession key is left unlocked
     /// if `keep` (the recovery key is about to be changed).
+    ///
+    /// If `store` holds no succession key (recovery was set up by a client
+    /// without hadron), one is made and stored, as
+    /// [`Self::store_succession_key`] does when recovery is set up.
     #[doc(hidden)]
     pub async fn recover_with(
         &self,
@@ -1014,9 +1018,18 @@ impl Photon {
                     self.lock_succession_key();
                 }
             }
-            // No succession key exists, so nothing can replace a leaf.
-            // One is made only by a device that holds the leaf
-            // (`store_succession_key`).
+            // Recovery was set up by a client that knows nothing of
+            // hadron (or holds another ciphersuite): there is no
+            // succession key, so no leaf of the user's is pinned and
+            // nothing is there to replace. This device now holds the
+            // master key, which is all that making one takes, so it does
+            // what setting recovery up here would have done.
+            Ok(None) if !keep => {
+                info!("hadron: no succession key in secret storage: making one");
+                self.store_succession_key(store).await;
+            }
+            // (The recovery key is being changed: whoever changes it
+            // stores one in the new secret storage.)
             Ok(None) => debug!("hadron: no succession key in secret storage"),
             Err(error) => warn!(?error, "hadron: could not read our succession key"),
         }
