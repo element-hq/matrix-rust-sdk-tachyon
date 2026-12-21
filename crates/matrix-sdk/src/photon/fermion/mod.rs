@@ -1536,6 +1536,8 @@ pub(crate) struct State {
     pub(crate) witness_asked: std::sync::Mutex<BTreeSet<OwnedServerName>>,
     /// How long it asks for.
     pub(crate) enter_wait_ms: AtomicU64,
+    /// Whether the account says our ciphersuite (`keys.rs: SUITES_TYPE`).
+    pub(crate) suite_said: std::sync::atomic::AtomicBool,
     /// Rooms with a delayed reconcile pending: one at a time per room.
     delayed: Mutex<BTreeSet<OwnedRoomId>>,
     /// How many forks in a row we resolved in each room without seeing it
@@ -1599,6 +1601,7 @@ impl Default for State {
             vouched: Default::default(),
             witness_asked: Default::default(),
             enter_wait_ms: AtomicU64::new(shared::ENTER_WAIT_MS),
+            suite_said: Default::default(),
             delayed: Default::default(),
             restless: Default::default(),
             server_keys: Default::default(),

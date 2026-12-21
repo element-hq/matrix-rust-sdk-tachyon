@@ -12,7 +12,7 @@
 //! by the shared leaf's key instead, and its leaf must chain to the user's
 //! master key.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 use matrix_sdk_base::crypto::vodozemac::Ed25519Signature;
 use openmls::prelude::{
@@ -36,6 +36,20 @@ use crate::photon::{Photon, Result};
 /// The one-time key algorithm KeyPackages are published under.
 pub const KEY_PACKAGE_ALGORITHM: &str =
     super::suite_name!("org.matrix.experimental.fermion.v1.key_package", "");
+
+/// Account data: the MLS ciphersuites (by their numbers) the account's
+/// devices hold hadron rooms in. A build speaks one, and what an account
+/// keeps under one is of no use to a build of another
+/// ([`super::suite_name`]), so a client reads this to tell its user that
+/// their rooms are in a ciphersuite it does not have, rather than show
+/// none. Each device with a pinned leaf adds its own
+/// ([`Photon::top_up_key_packages`]); none is ever taken out.
+const SUITES_TYPE: &str = "org.matrix.experimental.hadron.suites";
+
+#[derive(Default, Deserialize, Serialize)]
+struct Suites {
+    suites: Vec<u16>,
+}
 
 /// How many packages to keep on the server.
 pub(super) const WANTED: u64 = 10;
@@ -82,12 +96,51 @@ fn lifetime_of(fallback: bool) -> u64 {
 }
 
 impl Photon {
+    /// The number of the MLS ciphersuite this build holds hadron rooms in
+    /// (1: X25519; 0x4D: X-Wing).
+    pub const SUITE: u16 = CIPHERSUITE as u16;
+
+    /// The MLS ciphersuites the account's devices hold hadron rooms in,
+    /// as the account says ([`SUITES_TYPE`]). Empty: it does not say (no
+    /// device of it has hadron rooms, or none that says). Where this is
+    /// not empty and [`Self::SUITE`] is not in it, the account's rooms are
+    /// not ones this build can be let into.
+    pub async fn account_suites(&self) -> Result<Vec<u16>> {
+        let raw = self.saved_get(SUITES_TYPE.into()).await?;
+        let said = raw.and_then(|raw| raw.deserialize_as_unchecked::<Suites>().ok());
+        Ok(said.unwrap_or_default().suites)
+    }
+
+    /// Have the account say our ciphersuite, once our leaf is pinned (we
+    /// hold rooms, or can).
+    // Shortcut: read, then written: two devices of different ciphersuites
+    // that say theirs at once leave one unsaid until its next launch.
+    async fn say_suite(&self) -> Result<()> {
+        let said = &self.state().fermion.suite_said;
+        if said.load(Ordering::Relaxed)
+            || !self.with_loaded(|mls| Ok(mls.pin_key().is_some())).await?
+        {
+            return Ok(());
+        }
+        let mut suites = self.account_suites().await?;
+        if !suites.contains(&Self::SUITE) {
+            suites.push(Self::SUITE);
+            let content = Raw::new(&Suites { suites }).map_err(crate::Error::from)?;
+            self.saved_put(SUITES_TYPE.into(), content.cast_unchecked()).await?;
+        }
+        said.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Keep [`WANTED`] KeyPackages on the server, and a fallback one.
     /// Call once syncing works and every so often: there is no cheaper
     /// count than an empty upload's response.
     // Shortcut: the fallback is re-uploaded every time packages run low;
     // read the sync key counts instead if that gets noisy.
     pub async fn top_up_key_packages(&self) -> Result<()> {
+        if let Err(error) = self.say_suite().await {
+            warn!(?error, "hadron: could not say our ciphersuite in account data");
+        }
         let count = self.upload_key_packages(0).await?;
         // The server holds more of our packages than we hold bundles of
         // (our store was lost, or a replacement after a change of our

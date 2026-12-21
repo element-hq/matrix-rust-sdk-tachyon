@@ -66,6 +66,16 @@ rooms, and a claim for a KeyPackage is never answered with one the
 claimer cannot use. A user on one cannot invite a user who is only on
 the other.
 
+So that a client can say so, rather than show no rooms, the account
+lists the ciphersuites its devices hold rooms in, by their MLS numbers,
+in the account data `org.matrix.experimental.hadron.suites`
+(`{"suites": [1, 77]}`; `fermion/keys.rs: account_suites`). A device
+adds its own once its leaf is pinned, and none is taken out. A client
+whose ciphersuite is not listed, where the list is not empty, warns its
+user before they set anything up. And a key of another ciphersuite's
+length is an error wherever it turns up (`fermion/guard.rs`), as is a
+group of another ciphersuite left in a device's store.
+
 The MLS library is a fork of OpenMLS (`element-hq/openmls-dmls`): one
 storage partition per epoch,
 epochs named by an exporter secret, puncturable `init_secret`, external
