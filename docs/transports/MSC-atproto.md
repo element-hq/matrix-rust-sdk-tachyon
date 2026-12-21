@@ -44,6 +44,12 @@ Terms used below:
 - **Users.** `did:plc:<id>` is the Matrix user
   `@<id>:plc.atproto.invalid`, and a user id on that server name is
   `did:plc:` followed by its localpart. Only `did:plc` is mapped.
+- **Display names.** A client puts its handle, `@alice.bsky.social`
+  (the first `at://` entry of `alsoKnownAs` in its own DID document),
+  as the `displayname` of its own `m.room.member` events, so that apps
+  of other networks show it and not the user id. It is a claim like any
+  Matrix display name: a receiver that needs it to be true resolves the
+  DID itself.
 - **Devices.** The Matrix device id is used unchanged as a record key.
 - **PDS of a DID.** The client's own PDS is configured. For any other
   DID the client calls `GET <plc>/<did>` on the configured PLC

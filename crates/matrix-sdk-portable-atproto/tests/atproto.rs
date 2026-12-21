@@ -7,7 +7,7 @@
 #![recursion_limit = "256"]
 
 use matrix_sdk::{
-    Client, RoomState, SessionMeta, SessionTokens,
+    Client, Room, RoomState, SessionMeta, SessionTokens,
     authentication::matrix::MatrixSession,
     config::RequestConfig,
     ruma::{DeviceId, OwnedRoomId},
@@ -255,8 +255,12 @@ async fn activitypub_user() -> Client {
 #[async_test]
 async fn test_atproto_activitypub_and_matrix_users_share_rooms() {
     let Ok(pds) = std::env::var("PORTABLE_ATPROTO_PDS") else { return };
-    let needed =
-        ["PORTABLE_MATRIX_HS", "PORTABLE_ATPROTO_BRIDGE", "PORTABLE_AP_NEW_ACCOUNT", "PORTABLE_AP_BRIDGE"];
+    let needed = [
+        "PORTABLE_MATRIX_HS",
+        "PORTABLE_ATPROTO_BRIDGE",
+        "PORTABLE_AP_NEW_ACCOUNT",
+        "PORTABLE_AP_BRIDGE",
+    ];
     if needed.iter().any(|v| std::env::var(v).is_err()) {
         eprintln!("one of {needed:?} unset: skipping");
         return;
@@ -265,6 +269,25 @@ async fn test_atproto_activitypub_and_matrix_users_share_rooms() {
     let bob = activitypub_user().await;
     let charlie = matrix_user("charlie").await;
     share_rooms([&alice, &bob, &charlie], &[&alice, &bob, &charlie]).await;
+    // The Matrix user sees the others by what their own networks call
+    // them, and they see the Matrix user by its id (it claims no name).
+    // (Less the room each account keeps for itself.)
+    let shared = |room: &Room| alice.get_room(room.room_id()).is_some();
+    let rooms: Vec<_> = charlie.joined_rooms().into_iter().filter(shared).collect();
+    assert_eq!(rooms.len(), 3);
+    for room in rooms {
+        let name = async |of: &Client, to: &Room| {
+            let member = to.get_member_no_sync(of.user_id().unwrap()).await.unwrap()?;
+            member.display_name().map(str::to_owned)
+        };
+        let handle = name(&alice, &room).await.expect("alice's handle");
+        assert!(handle.starts_with('@') && !handle.contains(':'), "{handle}");
+        let acct = name(&bob, &room).await.expect("bob's handle");
+        let (user, _) = bob.user_id().unwrap().localpart().split_once('.').unwrap();
+        assert!(acct.starts_with(&format!("@{user}@")), "{acct}");
+        let there = alice.get_room(room.room_id()).unwrap();
+        assert_eq!(name(&charlie, &there).await, None);
+    }
     alice.photon().disconnect_portable();
     bob.photon().disconnect_portable();
 }

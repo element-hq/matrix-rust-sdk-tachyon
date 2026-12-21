@@ -46,6 +46,10 @@ Terms used below:
   is written `/` (`alice.localhost/3000`). The first dot ends the user
   name, so a user name with a dot of its own has no user id (Mastodon
   makes none; other software does).
+- **Display names.** A client puts its handle, `@alice@example.social`,
+  as the `displayname` of its own `m.room.member` events, so that apps
+  of other networks show it and not the user id. It is a claim like any
+  Matrix display name: the user id is what is proven.
 - **Devices.** The Matrix device id is used unchanged.
 
 ### 2. Objects

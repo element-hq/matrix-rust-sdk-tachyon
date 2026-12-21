@@ -965,6 +965,10 @@ impl Transport for ActivityPubTransport {
         Ok(json!({}))
     }
 
+    async fn display_name(&self) -> Option<String> {
+        Some(format!("@{}", self.config.acct.trim_start_matches('@')))
+    }
+
     fn disconnect(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.mail.notify_one();
