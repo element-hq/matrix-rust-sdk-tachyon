@@ -1309,6 +1309,14 @@ impl super::Photon {
     /// Our own member content for `membership`.
     pub(crate) async fn my_member_content(&self, membership: MembershipState) -> Result<Value> {
         let key = self.account_key().await?;
-        Ok(member_content(membership, key.as_deref(), &self.my_locators()))
+        #[allow(unused_mut)]
+        let mut content = member_content(membership, key.as_deref(), &self.my_locators());
+        #[cfg(feature = "experimental-portable")]
+        if let Some(transport) = self.portable()
+            && let Some(name) = transport.display_name().await
+        {
+            content["displayname"] = name.into();
+        }
+        Ok(content)
     }
 }

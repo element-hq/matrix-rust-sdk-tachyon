@@ -172,6 +172,14 @@ pub trait Transport: Any + fmt::Debug + SendOutsideWasm + SyncOutsideWasm {
     ) -> Result<Option<Value>, TransportError>;
     /// Stop for good: sends after this fail.
     fn disconnect(&self);
+    /// What our own network calls us (`@alice.bsky.social`,
+    /// `@alice@example.social`), where our Matrix user id is not it: the
+    /// `displayname` of our member events, so that other networks' apps
+    /// show a name a person would know. Ours to claim, as any Matrix
+    /// display name is: nobody checks it against the id.
+    async fn display_name(&self) -> Option<String> {
+        None
+    }
 
     /// Whether this transport carries rooms itself: a room made over it
     /// has no MLS group, and its events go to [`Self::room_post`] as they

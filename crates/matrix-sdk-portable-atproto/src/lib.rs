@@ -89,6 +89,15 @@ const WATCH: Duration = Duration::from_secs(10);
 /// Credentials live for ten minutes; get a new one after eight.
 const CREDENTIAL_AGE: Duration = Duration::from_secs(480);
 
+/// The handle a DID document claims, as `@alice.bsky.social`.
+// ponytail: not checked the other way (that the handle resolves to the
+// DID), as a Bluesky app would; do that if the name is ever trusted.
+fn handle_of(doc: &Value) -> Option<String> {
+    let known = doc["alsoKnownAs"].as_array()?;
+    let handle = known.iter().find_map(|a| a.as_str()?.strip_prefix("at://"))?;
+    Some(format!("@{handle}"))
+}
+
 /// Where and as whom to connect.
 #[derive(Clone, Debug)]
 pub struct AtprotoConfig {
@@ -1082,6 +1091,11 @@ impl Transport for AtprotoTransport {
             }
         }
         Ok(json!({}))
+    }
+
+    async fn display_name(&self) -> Option<String> {
+        let url = format!("{}/{}", self.config.plc, self.config.did);
+        handle_of(&self.finish("plc", self.http.get(url)).await.ok()?)
     }
 
     fn disconnect(&self) {
