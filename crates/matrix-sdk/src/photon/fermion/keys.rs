@@ -101,7 +101,10 @@ impl Photon {
             .with_loaded(|mls| Ok(mls.key_packages.iter().filter(|p| !p.fallback).count() as u64))
             .await?;
         if count > ours {
-            info!(on_the_server = count, ours, "hadron: the server has key packages we cannot open; replacing them");
+            info!(
+                on_the_server = count,
+                ours, "hadron: the server has key packages we cannot open; replacing them"
+            );
             return self.republish().await;
         }
         if count * 2 < WANTED {
@@ -196,8 +199,7 @@ impl Photon {
                 // halves, with the key the leaves sign with.
                 let bundles = match shared {
                     true => Some(
-                        rmp_serde::to_vec(&(bundles, state.current_leaf_key()?))
-                            .map_err(mls)?,
+                        rmp_serde::to_vec(&(bundles, state.current_leaf_key()?)).map_err(mls)?,
                     ),
                     false => None,
                 };

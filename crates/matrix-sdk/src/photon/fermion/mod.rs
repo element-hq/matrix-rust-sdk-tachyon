@@ -36,8 +36,6 @@ use std::{
 
 use openmls::{group::dmls::dmls_group::DmlsGroup, prelude::*};
 use openmls_basic_credential::SignatureKeyPair;
-#[cfg(feature = "experimental-hadron-pq")]
-use openmls_libcrux_crypto::CryptoProvider as RustCrypto;
 use openmls_memory_storage::DmlsMemoryStorage;
 #[cfg(not(feature = "experimental-hadron-pq"))]
 use openmls_rust_crypto::RustCrypto;
@@ -139,10 +137,15 @@ fn row_key(partition: &[u8], key: &[u8]) -> Vec<u8> {
     format!("fermion/mls/{}/{}", encode(partition), encode(key)).into_bytes()
 }
 
+#[cfg(feature = "experimental-hadron-pq")]
+use self::guard::Crypto as RustCrypto;
+
 /// The backend of [`CIPHERSUITE`]: RustCrypto has no X-Wing.
 pub(crate) fn new_crypto() -> RustCrypto {
     #[cfg(feature = "experimental-hadron-pq")]
-    return RustCrypto::new().expect("the system has randomness");
+    return guard::Crypto(
+        openmls_libcrux_crypto::CryptoProvider::new().expect("the system has randomness"),
+    );
     #[cfg(not(feature = "experimental-hadron-pq"))]
     RustCrypto::default()
 }
@@ -1612,6 +1615,8 @@ pub mod blob;
 mod commit_model;
 #[cfg(test)]
 mod epochs_model;
+#[cfg(feature = "experimental-hadron-pq")]
+mod guard;
 pub mod hadron;
 pub mod inbox;
 pub mod keys;
