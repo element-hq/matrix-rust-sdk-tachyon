@@ -915,6 +915,60 @@ async fn test_a_fork_from_a_netsplit_is_resolved_on_the_canonical_branch() {
     assert_eq!(timeline_bodies(&alice, &room_id).await.last().unwrap(), "healed");
 }
 
+/// Two members each commit while cut off from the other, and each retires
+/// the epoch they shared before the other's commit arrives (a split longer
+/// than the retirement window). Neither can apply the other's commit, so no
+/// commit closes the fork; events still cross by repair
+/// (`docs/boson/KNOWN_ISSUES.md`).
+#[async_test]
+#[cfg_attr(
+    feature = "experimental-hadron",
+    ignore = "written for joins by Welcome; not ported to joins by external commit"
+)]
+async fn test_a_split_longer_than_retirement_is_not_closed() {
+    let server = MatrixMockServer::new().await;
+    let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
+    let (alice, bob, room_id, arbiter) = joined_pair_with(&server, &queue).await;
+    let cut = arbiter.cut;
+    let bob_room = bob.get_room(&room_id).unwrap();
+    let extremities =
+        async |client: &Client| client.photon().extremities_for_testing(&room_id).await;
+    let both = [alice.user_id().unwrap(), bob.user_id().unwrap()];
+
+    cut.lock().unwrap().push(bob.user_id().unwrap().to_owned());
+    let traffic = server.capture_put_to_device_traffic_from(&both, queue.clone()).await;
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    bob.photon().rotate_leaf(&room_id).await.unwrap();
+    // Each retires the shared base before hearing from the other.
+    alice.photon().set_retire_ms(0);
+    bob.photon().set_retire_ms(0);
+    let (a, b) = (extremities(&alice).await, extremities(&bob).await);
+    assert_ne!(a, b);
+
+    // The split heals: everything is delivered and both reconcile, again
+    // and again.
+    cut.lock().unwrap().clear();
+    alice.photon().set_commit_delay_ms(0);
+    bob.photon().set_commit_delay_ms(0);
+    for _ in 0..4 {
+        relay(&server, &queue, &bob).await;
+        relay(&server, &queue, &alice).await;
+        for client in [&alice, &bob] {
+            client.photon().reconcile(&room_id).await.unwrap();
+            client.photon().resync().await.unwrap();
+        }
+    }
+    bob_room.send(RoomMessageEventContent::text_plain("after")).await.unwrap();
+    for _ in 0..4 {
+        relay(&server, &queue, &alice).await;
+        relay(&server, &queue, &bob).await;
+    }
+    drop(traffic);
+    assert_eq!(timeline_bodies(&alice, &room_id).await, ["after"]);
+    assert_eq!(extremities(&alice).await, a);
+    assert_eq!(extremities(&bob).await, b);
+}
+
 /// As in a plain photon room, an event whose parents were lost is held back
 /// until the parents have been requested from the sender and received.
 #[async_test]

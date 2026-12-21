@@ -48,6 +48,7 @@ rely on them beyond it (`KNOWN_ISSUES.md` has the detail):
 
 | Row | The limit |
 |---|---|
+| T3 | An epoch is dropped by this device's clock, an hour after it leaves the extremity set, with no way to know that a member cut off from us has yet to commit on it. Their commit then cannot be applied. They come back by a ticket, but only once a commit is built on an epoch they never knew: after one commit on each side, that is the next commit by either. |
 | E5 | A removed device can still write the user's messages positioned before its removal, and whoever still holds that epoch reads them as the user's. Its move of the *leaf* from there loses (S15), and so does its member event (E8). |
 | G1, G2 | Locators are self-asserted: a member who lists another's address is told apart from them only by the key their homeserver serves. |
 | S3 (rotation on removal) | Starting the rotation depends on one device being up (the lowest id left), and on the server's device list saying who left. A room it did not reach is moved by any device of ours that holds the new key, at its next reconcile. |
