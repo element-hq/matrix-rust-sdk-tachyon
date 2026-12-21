@@ -515,15 +515,11 @@ async fn test_an_answer_is_sealed_to_a_key_kept_in_memory_only() {
     };
     assert!(!sealed_to.is_empty());
     assert!(sealed_to.iter().all(|to| bob.photon().holds_reply_key_for_testing(to)));
-    // As if bob had restarted before the answer arrived: he has lost the
-    // key, and has no open request holding back a new one.
-    bob.photon().set_ask_timeout_ms(0);
-    bob.photon().set_ask_patience_ms(0);
+    // The message itself is not sealed to that key: it comes as a message
+    // of the group, as it first did. So bob reads it though he has lost the
+    // key (as if he had restarted before the answer arrived).
     bob.photon().forget_reply_keys_for_testing();
     relay(&server, &queue, &bob).await;
-    assert!(bodies(&bob, &room_id).await.is_empty());
-    alice.photon().resync().await.unwrap();
-    settle(&server, &queue, &[&alice, &bob]).await;
     assert_eq!(bodies(&bob, &room_id).await, ["lost"]);
 }
 

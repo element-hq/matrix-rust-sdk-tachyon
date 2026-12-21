@@ -132,8 +132,10 @@ they shared an hour after committing on it
 A device asks for a ticket only when a peer's commit is built on an
 epoch it never knew (`hadron.rs: stranded`), and here each knew the
 base: it is taken for a commit the device refused, or a peer that is
-behind. So nobody asks. Events cross by repair, a heads round late, and
-are not read as they arrive. The next commit on either side (a
+behind. So nobody asks. State and commits cross by repair, a heads
+round late; messages do not cross at all (they are re-sent only under
+an epoch both hold, `DESIGN.md` §6.6) and are read once the groups are
+one again. The next commit on either side (a
 membership change, or the weekly move of a leaf's key) is built on an
 epoch the other side never held, and that side then comes back by a
 ticket. Where one side made two commits or more, this already happens

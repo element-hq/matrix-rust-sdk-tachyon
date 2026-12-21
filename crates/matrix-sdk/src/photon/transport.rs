@@ -117,6 +117,11 @@ pub enum SyncBody {
         // if rooms park thousands.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         parked: Vec<OwnedEventId>,
+        /// The MLS epoch extremities the requester holds (fermion), where
+        /// users share a leaf: the answer is an MLS message of one of
+        /// them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        epochs: Vec<ruma::serde::Base64>,
     },
     /// The answer to [`SyncBody::GetMissing`], nearest first.
     Events {

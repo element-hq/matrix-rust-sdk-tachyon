@@ -414,8 +414,12 @@ async fn test_hadron_scale() {
         snapshot: Default::default(),
         fetched: Default::default(),
     };
-    // A media repository for payloads too large for a to-device event. A
-    // file is deleted once fetched: each has one reader here.
+    // A media repository for payloads too large for a to-device event. It
+    // keeps the last few files only (a file is read within the step that
+    // uploaded it), so that it does not hold every Welcome of the run. A
+    // file may have more than one reader: a commit sent as a file is read
+    // by every member still listening.
+    const KEPT: usize = 16;
     jig.server.mock_authenticated_media_config().ok_default().mount().await;
     let files: Arc<Mutex<HashMap<String, Vec<u8>>>> = Default::default();
     let (stored, counted) = (files.clone(), jig.uploads.clone());
@@ -429,6 +433,9 @@ async fn test_hadron_scale() {
             entry.1 += request.body.len();
             let id = format!("f{}", entry.0);
             stored.insert(id.clone(), request.body.clone());
+            if let Some(old) = entry.0.checked_sub(KEPT) {
+                stored.remove(&format!("f{old}"));
+            }
             ResponseTemplate::new(200).set_body_json(
                 serde_json::json!({"content_uri": format!("mxc://example.org/{id}")}),
             )
@@ -440,7 +447,7 @@ async fn test_hadron_scale() {
         .and(path_regex("/download/example.org/f[0-9]+"))
         .respond_with(move |request: &Request| {
             let id = request.url.path().rsplit('/').next().unwrap_or_default().to_owned();
-            match files.lock().unwrap().remove(&id) {
+            match files.lock().unwrap().get(&id).cloned() {
                 Some(bytes) => {
                     let mut fetched = fetched.lock().unwrap();
                     fetched.0 += 1;
