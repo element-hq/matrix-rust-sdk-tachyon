@@ -138,7 +138,9 @@ other; a device joins with a voucher handed out of band to one already
 in. Everything is a JSON file posted to the group: a device's `keys` (its
 directory item and fallback keys, a last-resort KeyPackage among them),
 a `to-device` letter naming its recipient, an `account-data` item. The
-format is the crate's module documentation; there is no MSC for it yet.
+format is the crate's module documentation; the rooms of "Rooms the
+transport carries" below, which need none of the tunnelling described
+here, are specified in `../transports/MSC-pigeonhole.md`.
 
 What the mixnet's latency (minutes a post) changes:
 
