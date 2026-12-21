@@ -682,6 +682,29 @@ fn build_tracing_filter(config: &TracingConfiguration) -> String {
 /// lightweight tokio runtime, for processes that have memory limitations (like
 /// the NSE process on iOS). Otherwise, this can remain false, in which case a
 /// multithreaded tokio runtime will be set up.
+/// Buffers one formatted tracing event and logs it to the browser console.
+#[cfg(all(feature = "js", target_family = "wasm"))]
+struct ConsoleWriter(Vec<u8>);
+
+#[cfg(all(feature = "js", target_family = "wasm"))]
+impl std::io::Write for ConsoleWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "js", target_family = "wasm"))]
+impl Drop for ConsoleWriter {
+    fn drop(&mut self) {
+        web_sys::console::log_1(&String::from_utf8_lossy(&self.0).trim_end().into());
+    }
+}
+
 #[matrix_sdk_ffi_macros::export]
 pub fn init_platform(
     config: TracingConfiguration,
@@ -690,6 +713,14 @@ pub fn init_platform(
     #[cfg(all(feature = "js", target_family = "wasm"))]
     {
         console_error_panic_hook::set_once();
+        // Shortcut: fixed filter to the browser console; honour `config` if
+        // this outlives the photon experiment.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("info,matrix_sdk::photon=debug,matrix_sdk_crypto=info")
+            .without_time()
+            .with_ansi(false)
+            .with_writer(|| ConsoleWriter(Vec::new()))
+            .try_init();
         // OpenMLS logs through `log`; forward it to the console too.
         let _ = tracing_log::LogTracer::init();
     }

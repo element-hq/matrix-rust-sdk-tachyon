@@ -68,7 +68,7 @@ rcgen = { version = "0.14.12", default-features = false }
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-perl"] }
 reqwest = { version = "0.13.5", default-features = false }
 rmp-serde = { version = "1.3.1", default-features = false }
-ruma = { version = "0.18.0", features = [
+ruma = { path = "../ruma-0.18-uniffi-0.31/crates/ruma", features = [
     "client-api-c",
     "compat-unset-avatar",
     "compat-upload-signatures",
@@ -112,13 +112,13 @@ tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
 tokio-stream = { version = "0.1.19", default-features = false }
 tokio-util = "0.7.20"
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-tracing-appender = { version = "0.2.5", default-features = false }
+tracing-appender = { version = "=0.2.4", default-features = false }
 tracing-core = { version = "0.1.36", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "smallvec", "fmt"] }
 unicode-normalization = { version = "0.1.26", default-features = false }
 unicode-segmentation = { version = "1.13.3", default-features = false }
-uniffi = { version = "0.32.2", default-features = false, features = ["cargo-metadata"] }
-uniffi_bindgen = { version = "0.32.2", default-features = false, features = ["cargo-metadata"] }
+uniffi = { version = "0.31", default-features = false, features = ["cargo-metadata"] }
+uniffi_bindgen = { version = "0.31", default-features = false, features = ["cargo-metadata"] }
 url = { version = "2.5.9", default-features = false }
 uuid = { version = "1.29.3", default-features = false }
 vergen-gitcl = { version = "10.1.0", default-features = false }

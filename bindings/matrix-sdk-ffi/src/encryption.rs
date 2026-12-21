@@ -710,6 +710,13 @@ impl Encryption {
         path: String,
         mut passphrase: String,
     ) -> Result<(), ClientError> {
+        // Files are not there on wasm (nor is the SDK's export to one).
+        #[cfg(target_family = "wasm")]
+        let result: Result<(), matrix_sdk::Error> = {
+            let _ = &path;
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+        };
+        #[cfg(not(target_family = "wasm"))]
         let result = self.inner.export_room_keys(path.into(), &passphrase, |_| true).await;
         // Wipe the passphrase from memory as soon as it is no longer needed.
         passphrase.zeroize();
@@ -721,6 +728,14 @@ impl Encryption {
         path: String,
         mut passphrase: String,
     ) -> Result<RoomKeyImportSummary, matrix_sdk::encryption::RoomKeyImportError> {
+        #[cfg(target_family = "wasm")]
+        let result: Result<matrix_sdk::encryption::RoomKeyImportResult, _> = {
+            let _ = &path;
+            Err(matrix_sdk::encryption::RoomKeyImportError::Io(
+                std::io::ErrorKind::Unsupported.into(),
+            ))
+        };
+        #[cfg(not(target_family = "wasm"))]
         let result = self.inner.import_room_keys(path.into(), &passphrase).await;
         passphrase.zeroize();
         let r = result?;

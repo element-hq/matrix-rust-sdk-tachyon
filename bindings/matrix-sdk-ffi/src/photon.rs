@@ -336,18 +336,8 @@ impl Client {
     }
 }
 
-#[cfg(all(feature = "experimental-portable", not(target_family = "wasm")))]
-#[matrix_sdk_ffi_macros::export]
-impl Client {
-    /// Carry this client's hadron traffic through a directory shared with
-    /// everyone it talks to, instead of a homeserver. The restored
-    /// session's user id names the user's folder. Call before
-    /// `photon_enable`.
-    pub async fn photon_connect_folder(&self, root: String) -> Result<(), ClientError> {
-        matrix_sdk_portable_fs::connect(&self.inner, root.into()).await?;
-        Ok(())
-    }
-}
+// (No folder transport here: the bindings are generated from a native build
+// and would name a function the wasm build lacks.)
 
 #[cfg(all(feature = "experimental-iroh", not(target_family = "wasm")))]
 #[matrix_sdk_ffi_macros::export]
@@ -426,4 +416,19 @@ pub struct PhotonDelivery {
     pub relayed: Vec<String>,
     /// Nothing has taken it for them yet.
     pub pending: Vec<String>,
+}
+
+// The export macro registers a method whatever its own cfg says, so the
+// fermion-only ones live in a block gated as a whole.
+#[cfg(feature = "experimental-fermion")]
+#[matrix_sdk_ffi_macros::export]
+impl Client {
+    /// Fermion: rotate our leaf, a commit changing no membership. Lets a
+    /// harness make members commit concurrently, so the room forks and the
+    /// arbiter's rulings are exercised.
+    pub async fn photon_rotate_leaf(&self, room_id: String) -> Result<(), ClientError> {
+        let room_id = ruma::RoomId::parse(&room_id)?;
+        self.inner.photon().rotate_leaf(&room_id).await.map_err(matrix_sdk::Error::from)?;
+        Ok(())
+    }
 }

@@ -141,7 +141,7 @@ use super::{
     room::{RequestConfigOverride, Room, room_info::RoomInfo},
     session_verification::SessionVerificationController,
 };
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", feature = "js")))]
 use crate::http_client::HttpClient;
 use crate::{
     ClientError,
@@ -622,7 +622,7 @@ impl Client {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", feature = "js")))]
 #[matrix_sdk_ffi_macros::export]
 impl Client {
     /// The [`HttpClient`] used by this client, sharing its HTTP settings,

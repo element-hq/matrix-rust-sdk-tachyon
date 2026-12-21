@@ -14,7 +14,7 @@ mod encryption;
 mod error;
 mod event;
 mod helpers;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", feature = "js")))]
 mod http_client;
 mod identity_status_change;
 mod live_locations_observer;

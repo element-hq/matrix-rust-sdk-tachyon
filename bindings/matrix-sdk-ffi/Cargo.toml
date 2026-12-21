@@ -92,7 +92,6 @@ matrix-sdk = { workspace = true, features = [
     "socks",
     "uniffi",
     "federation-api",
-    "experimental-search"
 ] }
 matrix-sdk-base.workspace = true
 matrix-sdk-common.workspace = true
@@ -155,6 +154,7 @@ oauth2.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 console_error_panic_hook = { version = "0.1.7", default-features = false }
+web-sys = { version = "0.3", features = ["console"] }
 tracing-log = "0.2.0"
 tokio = { workspace = true, features = ["sync", "macros"] }
 uniffi = { workspace = true, features = ["wasm-unstable-single-threaded"] }

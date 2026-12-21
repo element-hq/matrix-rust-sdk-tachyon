@@ -48,7 +48,7 @@ use tracing::debug;
 use super::client::Client;
 #[cfg(feature = "experimental-x509-identity-verification")]
 use super::client::{RawX509Signer, RawX509Verifier};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", feature = "js")))]
 use crate::http_client::HttpSettings;
 #[cfg(any(feature = "sqlite", feature = "indexeddb"))]
 use crate::store;
@@ -164,7 +164,7 @@ pub struct ClientBuilder {
     #[cfg(feature = "experimental-search")]
     search_index_store: Option<SearchIndexStoreKind>,
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", feature = "js")))]
     http_settings: HttpSettings,
 
     threading_support: ThreadingSupport,
@@ -192,7 +192,7 @@ impl ClientBuilder {
             store: None,
             system_is_memory_constrained: false,
             homeserver_cfg: None,
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(any(target_family = "wasm", feature = "js")))]
             http_settings: Default::default(),
             sliding_sync_version_builder: SlidingSyncVersionBuilder::None,
             disable_automatic_token_refresh: false,
@@ -563,7 +563,7 @@ impl ClientBuilder {
             }
         };
 
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", feature = "js")))]
         {
             let http_settings = matrix_sdk::HttpSettings::from(builder.http_settings);
 
@@ -770,7 +770,7 @@ impl ClientBuilder {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", feature = "js")))]
 #[matrix_sdk_ffi_macros::export]
 impl ClientBuilder {
     /// Configure the HTTP client: proxy, user agent, TLS settings and extra

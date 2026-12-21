@@ -19,3 +19,8 @@ IPHONEOS_DEPLOYMENT_TARGET = "16.0"
 # overflow the 2 MiB default stack of a test thread, which is where
 # `block_on` polls them.
 RUST_MIN_STACK = "8388608"
+
+[target.wasm32-unknown-unknown]
+# Debug-build futures outgrow the 1 MiB default stack in the browser (seen
+# as "memory access out of bounds" under the event cache during sync).
+rustflags = ["-C", "link-arg=-zstack-size=8388608"]
