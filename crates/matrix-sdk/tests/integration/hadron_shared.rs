@@ -1203,6 +1203,39 @@ async fn test_a_recovery_with_no_rooms_can_be_invited() {
     assert!(in_group(&bob2, &room_id).await);
 }
 
+/// Recovery was set up by a client that knows nothing of hadron, so secret
+/// storage holds no succession key. The first hadron device given the
+/// recovery key makes one, stores it, and can be invited; the next device
+/// finds it there.
+#[async_test]
+async fn test_a_recovery_with_no_succession_key_makes_one() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob) = shared_pair(&server, &queue).await;
+    let name = matrix_sdk::photon::Photon::SUCCESSION_SECRET;
+    let store = bob.encryption().secret_storage().create_secret_store().await.unwrap();
+    assert_eq!(store.get_secret(name).await.unwrap(), None);
+    let recovery_key = store.secret_storage_key();
+
+    let bob2 = signed_device(&server, &bob, vec![&alice], "D3V2").await;
+    let store = bob2.encryption().secret_storage().open_secret_store(&recovery_key).await.unwrap();
+    bob2.photon().recover_with(&store, false).await;
+    let secret = store.get_secret(name).await.unwrap().expect("made and stored");
+
+    let room_id = alice.photon().create_room(Some("after")).await.unwrap();
+    alice.get_room(&room_id).unwrap().invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
+    relay(&server, &queue, &bob2).await;
+    bob2.join_room_by_id(&room_id).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob2]).await;
+    assert!(in_group(&bob2, &room_id).await);
+
+    // A later device is given the same one, and makes no other.
+    let bob3 = signed_device(&server, &bob, vec![&alice], "D3V3").await;
+    let store = bob3.encryption().secret_storage().open_secret_store(&recovery_key).await.unwrap();
+    bob3.photon().recover_with(&store, true).await;
+    assert_eq!(store.get_secret(name).await.unwrap(), Some(secret));
+}
+
 /// Setting up recovery creates the succession key and stores it in secret
 /// storage. The recovery key then lets a new device replace the leaf,
 /// changing the recovery key carries the succession key over, and a
