@@ -320,6 +320,12 @@ messages (never events) carry between the user's devices:
   any device can open a Welcome, and a device that arrives later is
   given what the others hold.
 
+An invite is accepted once for the user, not once per device: the join
+is sent to the user's other devices like any event of the room, and a
+device that holds the invite and sees its own user's join in the room's
+state shows the room as joined (it holds the group already, by the
+Welcome, and takes a slot when it first sends).
+
 **Admission.** A device joins the device group by an external commit
 that carries a say-so: the signature of a device that has a leaf in the
 epoch the commit is built on. Holding the cross-signing keys is not

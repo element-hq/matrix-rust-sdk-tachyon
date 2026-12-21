@@ -359,13 +359,13 @@ async fn test_every_device_opens_the_welcome() {
         relay(&server, &queue, client).await;
         assert_eq!(group(client, &room_id).await, (1, both.clone()));
     }
-    // The mock server does not tell one device that the other has joined,
-    // so each device accepts the invite.
+    // One device accepts the invite. The other is sent the join and shows
+    // the room as joined: nobody has to accept there too.
     let all = [&alice, &bob, &bob2];
-    for client in [&bob, &bob2] {
-        client.get_room(&room_id).unwrap().join().await.unwrap();
-        settle(&server, &queue, &all).await;
-    }
+    assert_eq!(bob2.get_room(&room_id).unwrap().state(), matrix_sdk::RoomState::Invited);
+    bob.get_room(&room_id).unwrap().join().await.unwrap();
+    settle(&server, &queue, &all).await;
+    assert_eq!(bob2.get_room(&room_id).unwrap().state(), matrix_sdk::RoomState::Joined);
     // Each device can send once it has a slot in the leaf, which it takes
     // by a commit of its own.
     say(&bob, &room_id, "from the first").await;
