@@ -1691,6 +1691,28 @@ impl Photon {
         }
     }
 
+    /// Whether the room's resolved state says we have joined.
+    async fn joined_elsewhere(&self, room_id: &RoomId) -> Result<bool> {
+        // A room the transport carries is somewhere a device has to get
+        // to: it is joined there by the user, not by hearing of a join.
+        #[cfg(feature = "experimental-portable")]
+        if self.carried(room_id).await {
+            return Ok(false);
+        }
+        let me = self.my_member_in(room_id).await?;
+        Ok(self
+            .with_dag(room_id, |dag| {
+                let state = dag.current_state()?;
+                let Some(id) = state.get(&("m.room.member".to_owned(), me.to_string())) else {
+                    return Ok(false);
+                };
+                Ok(dag.get(id)?.and_then(|pdu| membership_of(&pdu.wire.content))
+                    == Some(MembershipState::Join))
+            })
+            .await?
+            .unwrap_or(false))
+    }
+
     /// Inject newly accepted events if we're joined (an invited room shows
     /// only its invite shell), keeping the timeline in canonical order: if
     /// one sorts before events already shown (fetched history, or a
@@ -1703,10 +1725,26 @@ impl Photon {
     pub(crate) async fn show(&self, room_id: &RoomId, pdus: &[Pdu]) -> Result<()> {
         #[cfg(feature = "experimental-fermion")]
         self.note_files(room_id, pdus).await;
-        if pdus.is_empty()
-            || !self.client.get_room(room_id).is_some_and(|r| r.state() == RoomState::Joined)
-        {
+        if pdus.is_empty() {
             return Ok(());
+        }
+        match self.client.get_room(room_id).map(|r| r.state()) {
+            Some(RoomState::Joined) => {}
+            // Another device of ours accepted the invite: our join is in
+            // the room's state, so the room is shown here as joined too,
+            // with everything we hold of it.
+            Some(RoomState::Invited) if self.joined_elsewhere(room_id).await? => {
+                info!(%room_id, "photon: another device of ours joined");
+                let all: Vec<Pdu> = self
+                    .with_dag(room_id, |dag| Ok(dag.linearize()?.into_iter().cloned().collect()))
+                    .await?
+                    .unwrap_or_default();
+                self.inject(room_id, &all.iter().collect::<Vec<_>>()).await?;
+                #[cfg(feature = "experimental-fermion")]
+                self.save_snapshots_later();
+                return Ok(());
+            }
+            _ => return Ok(()),
         }
         let new: HashSet<&OwnedEventId> = pdus.iter().map(|p| &p.event_id).collect();
         let tail = self
