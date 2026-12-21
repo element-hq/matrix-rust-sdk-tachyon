@@ -963,12 +963,12 @@ mod tests {
 
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let weak_room = WeakRoom::new(WeakClient::from_client(&client), room_id.clone());
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.clone());
 
         let registered_rooms = RwLock::new(HashMap::new());
         registered_rooms.write().await.insert(
             room_id.clone(),
-            With::inner(RoomLatestEvents::new(weak_room, client.event_cache())),
+            With::inner(RoomLatestEvents::new(weak_room, client.event_cache().unwrap())),
         );
         let (room_event_cache_generic_update_sender, mut room_event_cache_generic_update_receiver) =
             broadcast::channel(1);
