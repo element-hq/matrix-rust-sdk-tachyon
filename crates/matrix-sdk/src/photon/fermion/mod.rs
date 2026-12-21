@@ -1395,6 +1395,8 @@ impl Mls {
             let Some(group) = displaced.or_else(load) else { return Ok(None) };
             loaded.insert(group)
         };
+        // (One a build of the other ciphersuite left in this store.)
+        Self::right_suite(group)?;
         // Our leaf in our device group is this device's own, and a
         // shared leaf may be under a key another device of ours made.
         let own = group.own_leaf_node().map(|leaf| leaf.signature_key().as_slice().to_vec());
