@@ -459,7 +459,10 @@ commit on that extremity that lists the others in `resolves` and changes
 no membership. Members who were in the group before the fork hold every
 branch, because they applied each of the forking commits on the epoch it
 was built on, so they can apply this commit whichever extremity it
-picks. Two members closing the same fork at once fork again, and the
+picks. That holds while they still have the epoch the fork started from
+(§6): members who each committed on it and deleted it before receiving
+the other's commit cannot apply that commit, and the fork stays open
+(*Potential issues*, 4). Two members closing the same fork at once fork again, and the
 next such commit closes the smaller fork.
 
 When the arbiter is reachable again, the next commit gets a ruling like
@@ -759,7 +762,12 @@ Such a change is void for one round trip and then applies again.
 4. **A re-added device starts over** from its Welcome and cannot read
    messages that slower members encrypted under epochs it held before.
    Keeping its old epochs across the new Welcome would fix that. The
-   events still reach it by repair.
+   events still reach it by repair. Being added again is also the only
+   way back for members on two sides of a split who each committed and
+   then deleted the epoch they shared (§6) before the other's commit
+   arrived: neither can apply the other's commits, and nothing in this
+   proposal re-adds them. *Proposed*: such a member asks to be added
+   again, as in a sequenced room (§5.8).
 5. **A change of seal can rebuild the room** from every event the device
    holds (§7): a walk of all state events and a fresh check of every
    event. This happens only when the new seal changes whether some state

@@ -127,6 +127,24 @@ which includes events on other branches, so a concurrent kick on a
 sibling branch can refuse an add that was valid where it was made.
 The refusal is resolved away like any other.
 
+**A split longer than the retirement window is not closed.** A partition
+is deleted an hour after its epoch leaves the extremity set (§1). If
+members on both sides of a split commit, and the split outlasts that
+hour, each side has deleted the epoch the other's commit is built on:
+neither can apply the other's commits, so no member holds both branches
+and no commit can close the fork. The commits stay in the room and are
+retried in vain, a heads exchange only logs that the peer is on an epoch
+out of reach, and reconcile sees nothing to do, since every leaf is
+still in each tree. Events still cross by repair, a heads round late,
+so a kick still reaches both sides and each removes the leaf from its
+own tree; a leaf key replaced on one side stays the old one in the
+other's tree. Nothing re-adds the stranded devices: the way back is to kick and
+invite again. A side that did not commit keeps the shared epoch as an
+extremity and is not affected. Hadron's remedy is a ticket
+(`docs/hadron/KNOWN_ISSUES.md`); a longer window (`set_retire_ms`)
+trades forward secrecy for it. Test:
+`fermion::test_a_split_longer_than_retirement_is_not_closed`.
+
 **A re-added device starts over.** A device kicked and added again starts
 from its Welcome, with none of the epochs it held before, so messages
 that lagging members encrypt under those epochs are lost to it until

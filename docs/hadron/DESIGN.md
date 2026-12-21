@@ -247,7 +247,11 @@ external commit on a GroupInfo it was handed (a *ticket*):
 - an invitee, on the ticket in its invite;
 - a user's new device, on the ticket saved in account data (§7);
 - a device the group moved on without, on a fresh ticket it asks a
-  member for, replacing its own old leaf and nothing else.
+  member for, replacing its own old leaf and nothing else. (It asks
+  when a member is on an epoch whose commit is built on one it never
+  knew. **open**: not when that base is one it held and has deleted,
+  as after a split of over an hour with a commit on each side; the
+  next commit by either mends that, `KNOWN_ISSUES.md` §3.)
 
 The joiner holds no epoch the members hold, so its commit goes to them
 directly, not as an MLS message. Members check the leaf it adds as they

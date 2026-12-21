@@ -125,6 +125,22 @@ cross-signing identity gets no leaf (MSC4153; read from the code,
 
 ## 3. Open
 
+**A split longer than an hour, with one commit on each side, stays open
+until the next commit** (found 2026-12-21). Each side deletes the epoch
+they shared an hour after committing on it
+(`docs/boson/KNOWN_ISSUES.md`), so neither can apply the other's commit.
+A device asks for a ticket only when a peer's commit is built on an
+epoch it never knew (`hadron.rs: stranded`), and here each knew the
+base: it is taken for a commit the device refused, or a peer that is
+behind. So nobody asks. Events cross by repair, a heads round late, and
+are not read as they arrive. The next commit on either side (a
+membership change, or the weekly move of a leaf's key) is built on an
+epoch the other side never held, and that side then comes back by a
+ticket. Where one side made two commits or more, this already happens
+when the split ends. Not fixed: `stranded` could count a base the
+device has deleted (`Epochs::left`) as out of reach. Test:
+`hadron::test_a_split_longer_than_retirement_waits_for_the_next_commit`.
+
 **An invite straight after a join can strand the newcomer** (found
 2026-12-20). A joiner's first act is a commit for its own leaf. If the
 inviter commits the next invite at the same moment, the room forks at

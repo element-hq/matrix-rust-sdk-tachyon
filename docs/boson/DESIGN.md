@@ -341,7 +341,9 @@ deterministically: the author of the lexicographically lowest extremity
 builds the resolution on it, and any other member on that branch does so
 after its rank's delay if the author stays silent. Members from before
 the fork hold every branch, so whichever extremity the resolver chose,
-they can apply the resolution. When the arbiter is back, the next commit
+they can apply the resolution. (For as long as they hold the epoch the
+fork started from: a split in which both sides commit, and which lasts
+longer than partitions are kept, cannot be closed; `KNOWN_ISSUES.md`.) When the arbiter is back, the next commit
 is receipted like any other, and a branch made while cut off loses any
 fork to a ruled one.
 

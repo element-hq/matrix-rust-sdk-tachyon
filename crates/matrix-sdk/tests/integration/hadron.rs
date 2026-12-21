@@ -835,3 +835,64 @@ async fn test_an_invite_shows_in_the_inviters_timeline() {
         .collect();
     assert!(shown.iter().any(|(_, membership)| membership == "\"invite\""), "{shown:?}");
 }
+
+/// Two members each commit while cut off from the other, and each retires
+/// the epoch they shared before the other's commit arrives (a split longer
+/// than the retirement window). Neither can apply the other's commit, and
+/// neither asks for a ticket, as each knew the epoch the other's commit is
+/// built on. Messages cross by repair only, until either commits again: the
+/// other then finds itself out of reach and comes back by a ticket
+/// (`docs/hadron/KNOWN_ISSUES.md`).
+#[async_test]
+async fn test_a_split_longer_than_retirement_waits_for_the_next_commit() {
+    let server = MatrixMockServer::new().await;
+    let queue: Queue = Default::default();
+    let (alice, bob, room_id) = joined(&server, &queue).await;
+    let heads = async |client: &Client| client.photon().extremities_for_testing(&room_id).await;
+    let round = async || {
+        settle(&server, &queue, &[&alice, &bob]).await;
+        for client in [&alice, &bob] {
+            client.photon().reconcile(&room_id).await.unwrap();
+            client.photon().resync().await.unwrap();
+        }
+        settle(&server, &queue, &[&alice, &bob]).await;
+    };
+
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    bob.photon().rotate_leaf(&room_id).await.unwrap();
+    alice.photon().set_retire_ms(0);
+    bob.photon().set_retire_ms(0);
+    let (a, b) = (heads(&alice).await, heads(&bob).await);
+    assert_ne!(a, b);
+
+    // The split heals, and nothing closes the fork.
+    alice.photon().set_commit_delay_ms(0);
+    bob.photon().set_commit_delay_ms(0);
+    for _ in 0..4 {
+        round().await;
+    }
+    assert_eq!((&heads(&alice).await, &heads(&bob).await), (&a, &b));
+
+    // What bob says is not read as it arrives, and comes by repair.
+    let text = RoomMessageEventContent::text_plain("one");
+    bob.get_room(&room_id).unwrap().send(text).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    assert!(bodies(&alice, &room_id).await.is_empty());
+    round().await;
+    assert_eq!(bodies(&alice, &room_id).await, ["one"]);
+    assert_eq!((&heads(&alice).await, &heads(&bob).await), (&a, &b));
+
+    // Alice commits again: bob never held the epoch that commit is built
+    // on, and joins her branch.
+    alice.photon().rotate_leaf(&room_id).await.unwrap();
+    for _ in 0..3 {
+        round().await;
+    }
+    assert_eq!(heads(&alice).await.len(), 1);
+    assert_eq!(heads(&alice).await, heads(&bob).await);
+    assert_eq!(group(&alice, &room_id).await, group(&bob, &room_id).await);
+    let text = RoomMessageEventContent::text_plain("two");
+    bob.get_room(&room_id).unwrap().send(text).await.unwrap();
+    settle(&server, &queue, &[&alice, &bob]).await;
+    assert_eq!(bodies(&alice, &room_id).await, ["one", "two"]);
+}
