@@ -451,7 +451,9 @@ impl Photon {
             let joined = self
                 .with_dag(&room_id, |dag| Ok(super::members(dag, &[MembershipState::Join])?))
                 .await?
-                .is_some_and(|users| self.client.user_id().is_some_and(|me| users.iter().any(|u| u == me)));
+                .is_some_and(|users| {
+                    self.client.user_id().is_some_and(|me| users.iter().any(|u| u == me))
+                });
             if invited && joined {
                 let all: Vec<Pdu> = self
                     .with_dag(&room_id, |dag| Ok(dag.linearize()?.into_iter().cloned().collect()))

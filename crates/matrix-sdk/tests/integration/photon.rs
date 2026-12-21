@@ -100,7 +100,8 @@ async fn test_two_clients_create_invite_join_chat_kick() {
 
     // Bob joins; alice learns it.
     drop(traffic);
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     bob_room.join().await.unwrap();
     assert_eq!(bob_room.state(), RoomState::Joined);
     // Bob's Megolm key, then the join.
@@ -159,8 +160,9 @@ async fn joined_pair(
         client.photon().set_require_cross_signed_devices(false);
     }
     let room_id = {
-        let _traffic =
-            server.capture_put_to_device_traffic_from(&[alice.user_id().unwrap()], queue.clone()).await;
+        let _traffic = server
+            .capture_put_to_device_traffic_from(&[alice.user_id().unwrap()], queue.clone())
+            .await;
         let room_id = alice.photon().create_room(Some("photon")).await.unwrap();
         let alice_room = alice.get_room(&room_id).unwrap();
         alice_room.invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
@@ -168,8 +170,9 @@ async fn joined_pair(
         room_id
     };
     {
-        let _traffic =
-            server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+        let _traffic = server
+            .capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone())
+            .await;
         bob.get_room(&room_id).unwrap().join().await.unwrap();
         relay(server, queue, &alice).await;
     }
@@ -219,8 +222,9 @@ async fn test_rejoin_after_kick_shows_the_whole_state() {
     let alice_room = alice.get_room(&room_id).unwrap();
     let bob_id = bob.user_id().unwrap().to_owned();
     {
-        let _traffic =
-            server.capture_put_to_device_traffic_from(&[alice.user_id().unwrap()], queue.clone()).await;
+        let _traffic = server
+            .capture_put_to_device_traffic_from(&[alice.user_id().unwrap()], queue.clone())
+            .await;
         alice_room.set_name("renamed".to_owned()).await.unwrap();
         alice_room.kick_user(&bob_id, None).await.unwrap();
         alice_room.invite_user_by_id(&bob_id).await.unwrap();
@@ -229,8 +233,9 @@ async fn test_rejoin_after_kick_shows_the_whole_state() {
     let bob_room = bob.get_room(&room_id).unwrap();
     assert_eq!(bob_room.state(), RoomState::Invited);
     {
-        let _traffic =
-            server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+        let _traffic = server
+            .capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone())
+            .await;
         bob_room.join().await.unwrap();
     }
 
@@ -267,7 +272,8 @@ async fn test_lost_events_are_fetched_when_a_child_arrives() {
     alice_room.send(RoomMessageEventContent::text_plain("three")).await.unwrap();
     drop(traffic);
     // Bob asks alice for the parents.
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     assert_eq!(relay(&server, &queue, &bob).await, 1);
     assert!(timeline_bodies(&bob, &room_id).await.is_empty());
     drop(traffic);
@@ -296,7 +302,8 @@ async fn test_kick_that_outran_its_parents_still_lands() {
     assert_eq!(lose(&queue, &bob), 1);
     alice_room.kick_user(bob.user_id().unwrap(), None).await.unwrap();
     drop(traffic);
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     // The kick, and the key of the fresh Megolm session it is encrypted
     // under.
     assert_eq!(relay(&server, &queue, &bob).await, 2);
@@ -335,7 +342,8 @@ async fn test_resync_heads_repair_a_quiet_room() {
     // Her periodic resync tells bob her heads.
     alice.photon().resync().await.unwrap();
     drop(traffic);
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     assert_eq!(relay(&server, &queue, &bob).await, 1);
     drop(traffic);
     // Bob asked for the unknown head (his own heads are behind, so no reply);
@@ -365,14 +373,16 @@ async fn test_second_repair_ask_follows_the_first_answer() {
     // Two lost messages, each announced by a resync; bob asks for each
     // before either answer arrives.
     for body in ["lost1", "lost2"] {
-        let traffic =
-            server.capture_put_to_device_traffic_from(&[alice.user_id().unwrap()], queue.clone()).await;
+        let traffic = server
+            .capture_put_to_device_traffic_from(&[alice.user_id().unwrap()], queue.clone())
+            .await;
         alice_room.send(RoomMessageEventContent::text_plain(body)).await.unwrap();
         assert_eq!(lose(&queue, &bob), 1);
         alice.photon().resync().await.unwrap();
         drop(traffic);
-        let traffic =
-            server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+        let traffic = server
+            .capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone())
+            .await;
         assert_eq!(relay(&server, &queue, &bob).await, 1);
         drop(traffic);
     }
@@ -382,7 +392,8 @@ async fn test_second_repair_ask_follows_the_first_answer() {
         server.capture_put_to_device_traffic_from(&[alice.user_id().unwrap()], queue.clone()).await;
     assert_eq!(relay(&server, &queue, &alice).await, 1);
     drop(traffic);
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     assert_eq!(relay(&server, &queue, &bob).await, 1);
     drop(traffic);
     let traffic =
@@ -420,7 +431,8 @@ async fn test_new_device_bootstraps_room_and_fetches_history() {
         server.capture_put_to_device_traffic_from(&[alice.user_id().unwrap()], queue.clone()).await;
     alice.photon().resync().await.unwrap();
     drop(traffic);
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     assert_eq!(relay(&server, &queue, &bob2).await, 1);
     drop(traffic);
     let traffic =
@@ -435,7 +447,8 @@ async fn test_new_device_bootstraps_room_and_fetches_history() {
     // device fetches it.
     alice_room.send(RoomMessageEventContent::text_plain("hello")).await.unwrap();
     drop(traffic);
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     // Alice's Megolm key, then the event.
     assert_eq!(relay(&server, &queue, &bob2).await, 2);
     drop(traffic);
@@ -470,7 +483,8 @@ async fn test_typing_and_read_receipts() {
 
     // Bob types, then reads alice's message.
     let (_guard, mut typing) = alice_room.subscribe_to_typing_notifications();
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     bob_room.typing_notice(true).await.unwrap();
     assert_eq!(relay(&server, &queue, &alice).await, 1);
     assert_eq!(typing.try_recv().unwrap(), [bob.user_id().unwrap().to_owned()]);
@@ -495,7 +509,8 @@ async fn test_typing_and_read_receipts() {
     assert_eq!(read(bob_room.clone()).await, Some(event_id.clone()));
 
     // A private receipt stays local.
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     bob_room
         .send_single_receipt(SendReceiptType::ReadPrivate, ReceiptThread::Unthreaded, event_id)
         .await
@@ -519,7 +534,8 @@ async fn test_concurrent_events_show_in_canonical_order_everywhere() {
     alice.get_room(&room_id).unwrap().send(RoomMessageEventContent::text_plain("a")).await.unwrap();
     drop(traffic);
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     bob.get_room(&room_id).unwrap().send(RoomMessageEventContent::text_plain("b")).await.unwrap();
     assert_eq!(timeline_bodies(&bob, &room_id).await, ["b"]);
     relay(&server, &queue, &alice).await;

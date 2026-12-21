@@ -210,7 +210,8 @@ async fn test_members_join_from_the_welcome_and_follow_commits() {
     drop(traffic);
 
     // Bob joins; nothing changes in the group (he was added when invited).
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     let bob_room = bob.get_room(&room_id).unwrap();
     bob_room.join().await.unwrap();
     relay(&server, &queue, &alice).await;
@@ -354,8 +355,9 @@ pub(crate) async fn joined_pair_in(
     bob.photon().set_commit_delay_ms(u64::MAX / 2);
     bob.photon().top_up_key_packages().await.unwrap();
     let room_id = {
-        let _traffic =
-            server.capture_put_to_device_traffic_from(&[alice.user_id().unwrap()], queue.clone()).await;
+        let _traffic = server
+            .capture_put_to_device_traffic_from(&[alice.user_id().unwrap()], queue.clone())
+            .await;
         let room_id = alice.photon().create_room_with(Some("fermion"), vanilla_mls).await.unwrap();
         let alice_room = alice.get_room(&room_id).unwrap();
         alice_room.invite_user_by_id(bob.user_id().unwrap()).await.unwrap();
@@ -364,8 +366,9 @@ pub(crate) async fn joined_pair_in(
         room_id
     };
     {
-        let _traffic =
-            server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+        let _traffic = server
+            .capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone())
+            .await;
         bob.get_room(&room_id).unwrap().join().await.unwrap();
         relay(server, queue, &alice).await;
     }
@@ -426,7 +429,8 @@ async fn test_two_clients_chat_and_kick_over_mls() {
     assert_eq!(*bob_as_seen_by_alice.membership(), MembershipState::Join);
 
     // Both chat: one MLS message each way, nothing else (no key shares).
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     bob_room.send(RoomMessageEventContent::text_plain("hi alice")).await.unwrap();
     assert_eq!(relay(&server, &queue, &alice).await, 1);
     drop(traffic);
@@ -567,7 +571,8 @@ async fn test_concurrent_commits_fork_and_the_lowest_extremity_resolves() {
     alice.photon().rotate_leaf(&room_id).await.unwrap();
     alice_room.send(RoomMessageEventContent::text_plain("from alice's branch")).await.unwrap();
     drop(traffic);
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     arbiter.cut.lock().unwrap().push(bob.user_id().unwrap().to_owned());
     bob.photon().rotate_leaf(&room_id).await.unwrap();
     arbiter.cut.lock().unwrap().clear();
@@ -623,7 +628,8 @@ async fn test_concurrent_commits_fork_and_the_lowest_extremity_resolves() {
     assert_eq!(resolution_base(resolver, &room_id).await, e2a[0]);
     assert_eq!(group(&alice, &room_id).await.0, 3);
     assert_eq!(bobs_group(&bob, &room_id).await, Some(3));
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     bob_room.send(RoomMessageEventContent::text_plain("merged")).await.unwrap();
     drop(traffic);
     assert_eq!(relay(&server, &queue, &alice).await, 1);
@@ -647,7 +653,8 @@ async fn test_a_commit_adding_a_device_the_room_does_not_want_is_refused() {
 
     // Bob adds carl, whom nobody invited: alice refuses the commit and stays
     // where she was, and does not hold bob's branch.
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     let carls_device = bob
         .encryption()
         .get_device(carl.user_id().unwrap(), carl.device_id().unwrap())
@@ -688,7 +695,8 @@ async fn test_a_leaf_not_bound_to_its_device_is_refused() {
     // Bob plants a leaf in carl's name under his own MLS key, with his own
     // device's signature: carl's device never vouched for it, so alice
     // refuses the commit.
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     let carls_device = bob
         .encryption()
         .get_device(carl.user_id().unwrap(), carl.device_id().unwrap())
@@ -704,7 +712,8 @@ async fn test_a_leaf_not_bound_to_its_device_is_refused() {
 
     // A second leaf for a device already in the tree is refused too, even
     // though alice's device is wanted.
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     let alices_device = bob
         .encryption()
         .get_device(alice.user_id().unwrap(), alice.device_id().unwrap())
@@ -770,7 +779,8 @@ async fn test_a_refused_commit_at_the_arbiters_head_is_resolved_away() {
 
     // Bob adds carl, whom nobody invited. The arbiter cannot tell and makes
     // bob's commit its head; alice refuses it.
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     let carls_device = bob
         .encryption()
         .get_device(carl.user_id().unwrap(), carl.device_id().unwrap())
@@ -819,7 +829,8 @@ async fn test_a_refused_branch_two_deep_is_resolved_and_readable() {
     // chats: the arbiter's head is two commits deep into a branch alice
     // refused. She keeps both epochs, marked as refused, so that she can
     // still read what was sent in them.
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     let carls_device = bob
         .encryption()
         .get_device(carl.user_id().unwrap(), carl.device_id().unwrap())
@@ -850,7 +861,8 @@ async fn test_a_refused_branch_two_deep_is_resolved_and_readable() {
     assert_eq!(extremities.len(), 1);
     assert_eq!(bob.photon().extremities_for_testing(&room_id).await, extremities);
     assert_eq!(group(&alice, &room_id).await.0, 2);
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     bob.photon().rotate_leaf(&room_id).await.unwrap();
     drop(traffic);
     assert_eq!(relay(&server, &queue, &alice).await, 1);
@@ -881,7 +893,8 @@ async fn test_a_fork_from_a_netsplit_is_resolved_on_the_canonical_branch() {
         server.capture_put_to_device_traffic_from(&[alice.user_id().unwrap()], queue.clone()).await;
     alice.photon().rotate_leaf(&room_id).await.unwrap();
     drop(traffic);
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     bob.photon().rotate_leaf(&room_id).await.unwrap();
     drop(traffic);
     let (e2a, e2b) = (extremities(&alice).await, extremities(&bob).await);
@@ -889,8 +902,9 @@ async fn test_a_fork_from_a_netsplit_is_resolved_on_the_canonical_branch() {
     // The author of the lowest extremity will resolve, possibly as soon as
     // it sees the fork: capture its traffic from here.
     let (resolver, other) = if e2a[0] < e2b[0] { (&alice, &bob) } else { (&bob, &alice) };
-    let traffic =
-        server.capture_put_to_device_traffic_from(&[resolver.user_id().unwrap()], queue.clone()).await;
+    let traffic = server
+        .capture_put_to_device_traffic_from(&[resolver.user_id().unwrap()], queue.clone())
+        .await;
     assert_eq!(relay(&server, &queue, &bob).await, 1);
     assert_eq!(relay(&server, &queue, &alice).await, 1);
 
@@ -908,7 +922,8 @@ async fn test_a_fork_from_a_netsplit_is_resolved_on_the_canonical_branch() {
     assert_eq!(extremities(other).await, e3);
     assert_eq!(group(&alice, &room_id).await.0, 3);
     assert_eq!(bobs_group(&bob, &room_id).await, Some(3));
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     bob_room.send(RoomMessageEventContent::text_plain("healed")).await.unwrap();
     drop(traffic);
     assert_eq!(relay(&server, &queue, &alice).await, 1);
@@ -991,7 +1006,8 @@ async fn test_lost_events_are_fetched_when_a_child_arrives() {
     alice_room.send(RoomMessageEventContent::text_plain("three")).await.unwrap();
     drop(traffic);
     // Bob asks alice for the parents (over Olm, as in a plain photon room).
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     assert_eq!(relay(&server, &queue, &bob).await, 1);
     assert!(timeline_bodies(&bob, &room_id).await.is_empty());
     drop(traffic);
@@ -1024,7 +1040,8 @@ async fn test_typing_and_read_receipts_over_mls() {
     drop(traffic);
 
     let (_guard, mut typing) = alice_room.subscribe_to_typing_notifications();
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     bob_room.typing_notice(true).await.unwrap();
     assert_eq!(relay(&server, &queue, &alice).await, 1);
     assert_eq!(typing.try_recv().unwrap(), [bob.user_id().unwrap().to_owned()]);
@@ -1134,7 +1151,8 @@ async fn test_a_welcome_not_from_the_rooms_group_is_dropped() {
     bob.photon().set_commit_delay_ms(u64::MAX / 2);
     alice.photon().top_up_key_packages().await.unwrap();
     let queue: Arc<Mutex<PendingToDeviceMessages>> = Default::default();
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
 
     // Alice's room, where bob is no member; bob's, where he invites her,
     // labelling his Welcome as alice's room. Its signer is a device that is
@@ -1197,7 +1215,8 @@ async fn test_a_retired_epoch_takes_its_leaf_key_with_it() {
     assert_eq!(keys(&alice).await, 1);
 
     // Which is the one bob's commit encrypts to, and her ratchets still run.
-    let traffic = server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
+    let traffic =
+        server.capture_put_to_device_traffic_from(&[bob.user_id().unwrap()], queue.clone()).await;
     bob_room.send(RoomMessageEventContent::text_plain("before")).await.unwrap();
     assert_eq!(relay(&server, &queue, &alice).await, 1);
     bob.photon().set_commit_delay_ms(0);
