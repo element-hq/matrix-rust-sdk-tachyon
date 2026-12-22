@@ -557,6 +557,13 @@ impl Photon {
     /// Members accept no leaf without one ([`super::verify_shared`]), so
     /// every leaf has one key that can replace it, and the cross-signing
     /// keys never can (`docs/hadron/INVARIANTS.md` S6).
+    /// Whether this device holds a leaf of ours pinned to the succession key
+    /// (so can create, join and be invited to hadron rooms). If not,
+    /// recovery has to be set up, or the recovery key given.
+    pub async fn ready(&self) -> bool {
+        self.require_pin().await.is_ok()
+    }
+
     pub(crate) async fn require_pin(&self) -> Result<()> {
         if !self.shared_leaf() || self.with_loaded(|mls| Ok(mls.succession_seal())).await?.is_some()
         {
