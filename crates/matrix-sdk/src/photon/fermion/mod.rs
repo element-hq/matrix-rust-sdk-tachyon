@@ -2891,6 +2891,7 @@ impl Photon {
     /// with hadron, always; without it (fermion alone), never.
     pub(crate) fn shared_leaf(&self) -> bool {
         cfg!(feature = "experimental-hadron")
+            && !self.state().off.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether the room is our device group

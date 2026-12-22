@@ -160,6 +160,9 @@ struct Asking {
 /// Per-client photon state, hung off `ClientInner`.
 #[derive(Default)]
 pub(crate) struct PhotonState {
+    /// Photon is off for this client ([`Client::set_photon_off`]): no
+    /// handlers, and recovery makes and takes no succession key.
+    pub(crate) off: std::sync::atomic::AtomicBool,
     /// The transport standing in for the homeserver, if any (`portable`).
     #[cfg(feature = "experimental-portable")]
     pub(crate) portable: OnceLock<Arc<dyn portable::Transport>>,
@@ -393,9 +396,20 @@ pub struct Photon {
 }
 
 impl Client {
+    /// Leave photon off for this client: [`Self::photon`] registers no
+    /// handlers (what arrives for photon rooms is ignored, so none appear),
+    /// and setting recovery up or recovering makes and takes no succession
+    /// key. Call before anything else is asked of the client; on by default.
+    pub fn set_photon_off(&self, off: bool) {
+        self.inner.photon.off.store(off, Ordering::Relaxed);
+    }
+
     /// Photon: client-side rooms over to-device messages.
     pub fn photon(&self) -> Photon {
         let photon = Photon { client: self.clone() };
+        if photon.state().off.load(Ordering::Relaxed) {
+            return photon;
+        }
         photon.state().handler.get_or_init(|| {
             let events = self.add_event_handler(
                 |event: ToDeviceEvent<PhotonEncryptedContent>, client: Client| async move {
