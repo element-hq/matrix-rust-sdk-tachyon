@@ -6,8 +6,8 @@
 // `validate.rs` and from neutrino-event's `validate.rs`. neutrino is licensed
 // under the GNU Affero General Public License v3.0 only (AGPL-3.0-only), and
 // the four files of this module remain under that licence, not the Apache
-// licence of the rest of this repository; see LICENSE-AGPL-3.0 in the
-// neutrino repository.
+// licence of the rest of this repository; see LICENSE-AGPL-3.0 at the root
+// of this repository.
 //
 // Changes from the originals:
 // - module paths, and `Event` being the photon `Pdu` (which derefs to its wire

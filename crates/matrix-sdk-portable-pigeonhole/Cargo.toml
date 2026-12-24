@@ -6,7 +6,8 @@ edition = "2024"
 repository = "https://github.com/matrix-org/matrix-rust-sdk"
 # This crate's own code. What it links, `pigeonhole_protocols`, is
 # AGPL-3.0-only, and so is any binary built with this crate in it: which is
-# why nothing else in the workspace depends on it.
+# why nothing else in the workspace depends on it. See LICENSE-AGPL-3.0 at the
+# root of this repository.
 license = "Apache-2.0"
 rust-version.workspace = true
 publish = false

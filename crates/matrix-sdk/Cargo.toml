@@ -3,6 +3,8 @@ authors = ["Damir Jelić <poljar@termina.org.uk>"]
 description = "A high level Matrix client-server library."
 edition = "2024"
 keywords = ["matrix", "chat", "messaging", "ruma", "nio"]
+# Except `src/photon/neutrino/`, which is AGPL-3.0-only and compiled only with
+# `experimental-photon`: see the License section of the repository's README.
 license = "Apache-2.0"
 name = "matrix-sdk"
 repository = "https://github.com/matrix-org/matrix-rust-sdk"

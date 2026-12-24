@@ -95,7 +95,19 @@ into your language of choice.
 
 ## License
 
-[Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)
+[Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) ([LICENSE](./LICENSE)),
+with two exceptions, both under the GNU Affero General Public License v3.0 only
+([LICENSE-AGPL-3.0](./LICENSE-AGPL-3.0)):
+
+- the four files of `crates/matrix-sdk/src/photon/neutrino/`, vendored from
+  [neutrino](https://github.com/element-hq/neutrino) and compiled only with the
+  `experimental-photon` feature (and the features that enable it);
+- what `crates/matrix-sdk-portable-pigeonhole` links: Katzenpost's
+  `pigeonhole_protocols` and `thin_client`. The crate's own code is Apache-2.0,
+  and nothing else in the workspace depends on it.
+
+A binary built with either is a combined work under AGPL-3.0-only. Built
+without them, the SDK is Apache-2.0 alone.
 
 [Matrix]: https://matrix.org/
 [Rust]: https://www.rust-lang.org/
