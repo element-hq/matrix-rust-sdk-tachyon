@@ -21,8 +21,9 @@ every other. Two ways, chosen by `Config::rooms`:
   and all, with one group standing in for the homeserver for everyone
   in it.
 
-The design and what a device posts are in `docs/hadron/TRANSPORTS.md`
-§2.4 and the crate's module documentation.
+Rooms the transport carries are specified in
+`docs/transports/MSC-pigeonhole.md`; the design of both, and how it came
+about, are in `docs/hadron/TRANSPORTS.md` §2.4.
 
 This crate links `pigeonhole_protocols`, which is AGPL-3.0-only.
 
